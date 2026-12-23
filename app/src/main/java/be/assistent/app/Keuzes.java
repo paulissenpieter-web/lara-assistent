@@ -1,0 +1,53 @@
+package be.assistent.app;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import java.util.ArrayList;
+import java.util.List;
+
+/** Instellingen van dit toestel. */
+final class Keuzes {
+    private final SharedPreferences p;
+    Keuzes(Context c) { p = c.getSharedPreferences("keuzes", Context.MODE_PRIVATE); }
+
+    /** Eerste adres eerst; het tweede is de uitwijk. */
+    List<String> adressen() {
+        List<String> uit = new ArrayList<>();
+        for (String s : new String[]{"adres1", "adres2"}) {
+            String a = Adres.maakNet(p.getString(s, ""));
+            if (a != null && !uit.contains(a)) uit.add(a);
+        }
+        return uit;
+    }
+    String adres(int n) { return p.getString("adres" + n, ""); }
+    void zetAdres(int n, String a) { p.edit().putString("adres" + n, a == null ? "" : a).apply(); }
+
+    String naam() { return p.getString("naam", "Lara"); }
+    void zetNaam(String n) { if (!n.isEmpty() && n.length() <= 40) p.edit().putString("naam", n).apply(); }
+
+    String trigger() { String t = Tekst.trigger(p.getString("trigger", "")); return t.isEmpty() ? "hallo lara" : t; }
+    void zetTrigger(String t) { p.edit().putString("trigger", t).apply(); }
+
+    boolean thuis() { return p.getBoolean("thuis", false); }
+    void zetThuis(boolean aan) { p.edit().putBoolean("thuis", aan).apply(); }
+    boolean vlot() { return p.getBoolean("vlot", false); }
+    void zetVlot(boolean aan) { p.edit().putBoolean("vlot", aan).apply(); }
+
+    String auto() { return p.getString("auto", ""); }
+    String autoNaam() { return p.getString("auto_naam", ""); }
+    void zetAuto(String adres, String naam) { p.edit().putString("auto", adres).putString("auto_naam", naam).apply(); }
+
+    String stem() { return p.getString("stem", ""); }
+    void zetStem(String s) { p.edit().putString("stem", s).apply(); }
+
+    boolean zelfBijwerken() { return p.getBoolean("bijwerken", true); }
+    void zetZelfBijwerken(boolean aan) { p.edit().putBoolean("bijwerken", aan).apply(); }
+    String updateStand() { return p.getString("update_stand", ""); }
+    void zetUpdateStand(String s) { p.edit().putString("update_stand", s).apply(); }
+
+    // Voor de veilige stand: hoe vaak deze versie na elkaar vroegtijdig stopte.
+    int valpartijen() { return p.getInt("val_code", 0) == BuildConfig.VERSION_CODE ? p.getInt("val", 0) : 0; }
+    void zetValpartijen(int n) { p.edit().putInt("val_code", BuildConfig.VERSION_CODE).putInt("val", n).commit(); }
+    String laatsteFout() { return p.getString("fout", ""); }
+    void zetLaatsteFout(String f) { p.edit().putString("fout", f).commit(); }
+}

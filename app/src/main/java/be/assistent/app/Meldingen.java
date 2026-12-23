@@ -1,0 +1,32 @@
+package be.assistent.app;
+
+import android.app.Notification;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.Context;
+import android.content.Intent;
+
+final class Meldingen {
+    private Meldingen() {}
+
+    /** Eén tik start het luisteren. Android geeft de microfoon enkel na zo'n tik, niet vanzelf vanuit de achtergrond. */
+    static void vraagStart(Context c, String tekst) { vraag(c, tekst, GesprekDienst.LUISTER, 10); }
+    static void vraagAuto(Context c, String auto) { vraag(c, "Verbonden met " + auto + ". Tik om te luisteren tijdens de rit.", GesprekDienst.AUTO, 11); }
+
+    private static void vraag(Context c, String tekst, String wat, int nr) {
+        PendingIntent tik = PendingIntent.getForegroundService(c, nr, new Intent(c, GesprekDienst.class).setAction(wat), PendingIntent.FLAG_IMMUTABLE);
+        toon(c, App.NR_VRAAG, new Notification.Builder(c, App.VRAAG).setContentTitle(new Keuzes(c).naam()).setContentText(tekst)
+                .setStyle(new Notification.BigTextStyle().bigText(tekst)).setContentIntent(tik).setAutoCancel(true));
+    }
+
+    static void update(Context c, String titel, String tekst, Intent bij) {
+        Intent doel = bij != null ? bij : new Intent(c, InstellingenActivity.class);
+        PendingIntent tik = PendingIntent.getActivity(c, 20, doel, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        toon(c, App.NR_UPDATE, new Notification.Builder(c, App.UPDATE).setContentTitle(titel).setContentText(tekst)
+                .setStyle(new Notification.BigTextStyle().bigText(tekst)).setContentIntent(tik).setAutoCancel(true));
+    }
+
+    private static void toon(Context c, int nr, Notification.Builder b) {
+        c.getSystemService(NotificationManager.class).notify(nr, b.setSmallIcon(R.drawable.melding).build());
+    }
+}

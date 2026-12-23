@@ -1,0 +1,216 @@
+package be.assistent.app;
+
+import android.Manifest;
+import android.annotation.SuppressLint;
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothManager;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.net.Uri;
+import android.os.Bundle;
+import android.provider.Settings;
+import android.speech.tts.Voice;
+import android.text.InputType;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.Switch;
+import android.widget.TextView;
+import android.widget.Toast;
+import java.util.ArrayList;
+import java.util.List;
+
+/** Instellingen van dit toestel. Dient ook als eerste scherm en als veilige stand na herhaalde fouten. */
+public class InstellingenActivity extends Activity {
+    private static final int MIC_THUIS = 1, AUTO = 2, ALGEMEEN = 3;
+    private Keuzes k;
+    private Spreker spreker;
+    private EditText adres1, adres2, trigger;
+    private TextView updateStand;
+    private Button auto;
+    private Switch thuis;
+
+    @Override protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        k = new Keuzes(this);
+        LinearLayout l = Scherm.kolom(this);
+        ScrollView rol = new ScrollView(this);
+        rol.addView(l);
+        Scherm.binnenRanden(rol);
+        setContentView(rol);
+
+        boolean eerste = k.adressen().isEmpty();
+        Scherm.tekst(l, eerste ? "Welkom" : "Instellingen van de app", 26);
+        if (App.veiligeStand(this)) {
+            Scherm.tekst(l, "De app stopte enkele keren na elkaar. Kijk hieronder of er een update is, of probeer gewoon opnieuw. Je gegevens staan veilig op de assistent zelf.", 16);
+            Scherm.knop(l, "Opnieuw proberen", () -> { k.zetValpartijen(0); startActivity(new Intent(this, HoofdActivity.class)); finish(); });
+            Scherm.knop(l, "Toon de fout", () -> new AlertDialog.Builder(this).setMessage(k.laatsteFout()).setPositiveButton("Sluiten", null).show());
+        }
+
+        Scherm.kop(l, "Adres van je assistent");
+        Scherm.tekst(l, "Het adres dat je nu in de browser gebruikt. Met het Tailscale-adres (begint met 100.) werkt de app thuis en onderweg. Op de OnePlus 10 Pro zelf is het 127.0.0.1.", 14);
+        adres1 = invoer(l, "bv. 100.101.102.103", k.adres(1), true);
+        Scherm.tekst(l, "Tweede adres (niet verplicht), als het eerste niet antwoordt", 14);
+        adres2 = invoer(l, "bv. 192.168.0.252", k.adres(2), true);
+        Scherm.knop(l, eerste ? "Verbinden" : "Adres bewaren", this::bewaarAdres);
+        if (eerste) return;
+
+        Scherm.kop(l, "Stem");
+        Scherm.knop(l, "Kies en beluister een stem", this::kiesStem);
+
+        Scherm.kop(l, "Bellen");
+        schakel(l, "Vlot bellen via Groq", k.vlot(), aan -> k.zetVlot(aan));
+        Scherm.tekst(l, "Uit: verstaan gebeurt op je OnePlus 10 Pro, met enkele seconden pauze. Aan: je stemopname en je vragen gaan naar Groq (VS), hoogstens 100 opnames per dag. Een verslag inspreken na \"nieuw verslag\" blijft altijd op je telefoon, behalve als je alles in één zin zegt.", 14);
+
+        Scherm.kop(l, "Triggerwoord");
+        Scherm.tekst(l, "Neem twee of meer gewone Nederlandse woorden, zoals \"hallo lara\". Een te kort woord geeft valse starts.", 14);
+        trigger = invoer(l, "hallo lara", k.trigger(), false);
+        Scherm.knop(l, "Triggerwoord bewaren", () -> {
+            String t = Tekst.trigger(trigger.getText().toString());
+            if (t.replace(" ", "").length() < 6) { toon("Kies iets langers, dat geeft minder valse starts."); return; }
+            k.zetTrigger(t); trigger.setText(t);
+            GesprekDienst.stopLuisteren();
+            toon("Bewaard. Zet het luisteren opnieuw aan.");
+        });
+        thuis = schakel(l, "Altijd luisteren op dit toestel (thuis)", k.thuis(), aan -> { if (aan) vraagMic(MIC_THUIS); else { k.zetThuis(false); GesprekDienst.stopLuisteren(); } });
+        Scherm.tekst(l, "Bedoeld voor de OnePlus 10 Pro aan de lader. Alles blijft op het toestel tot je het triggerwoord zegt.", 14);
+        Scherm.knop(l, "Vanzelf hervatten na herstart of update", () ->
+                startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()))));
+        Scherm.tekst(l, "Zet daar \"Weergeven over andere apps\" aan. Anders krijg je een melding waar je op moet tikken.", 14);
+
+        Scherm.kop(l, "Auto");
+        auto = Scherm.knop(l, "", this::kiesAuto);
+        toonAuto();
+        Scherm.tekst(l, "Zodra je telefoon met je auto verbindt, krijg je een melding. Eén tik en ik luister tot je uitstapt.", 14);
+        Scherm.knop(l, "Nu luisteren naar het triggerwoord", () -> { if (magMic()) GesprekDienst.start(this, GesprekDienst.LUISTER); else vraagMic(ALGEMEEN); });
+
+        Scherm.kop(l, "Updates");
+        Scherm.tekst(l, "Versie " + BuildConfig.VERSION_NAME, 16);
+        updateStand = Scherm.tekst(l, k.updateStand(), 14);
+        schakel(l, "Vanzelf bijwerken op wifi", k.zelfBijwerken(), aan -> { k.zetZelfBijwerken(aan); UpdateTaak.plan(this); });
+        Scherm.knop(l, "Kijk nu en installeer", () -> {
+            if (!getPackageManager().canRequestPackageInstalls()) {
+                toon("Sta eerst toe dat deze app updates installeert.");
+                startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName())));
+                return;
+            }
+            updateStand.setText("Even kijken…");
+            new Thread(() -> { String s = Bijwerker.kijk(getApplicationContext(), true); runOnUiThread(() -> updateStand.setText(s)); }).start();
+        });
+        Scherm.knop(l, "Terug naar je assistent", this::finish);
+    }
+
+    private EditText invoer(LinearLayout l, String hint, String waarde, boolean adres) {
+        EditText e = new EditText(this);
+        e.setHint(hint);
+        e.setText(waarde);
+        e.setSingleLine(true);
+        e.setInputType(InputType.TYPE_CLASS_TEXT | (adres ? InputType.TYPE_TEXT_VARIATION_URI : InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS));
+        l.addView(e);
+        return e;
+    }
+
+    private interface Aan { void zet(boolean aan); }
+    private Switch schakel(LinearLayout l, String t, boolean aan, Aan doe) {
+        Switch s = new Switch(this);
+        s.setText(t);
+        s.setTextSize(16);
+        s.setChecked(aan);
+        s.setMinHeight(Scherm.dp(s, 48));
+        s.setOnCheckedChangeListener((v, w) -> doe.zet(w));
+        l.addView(s);
+        return s;
+    }
+
+    private void bewaarAdres() {
+        String t1 = adres1.getText().toString(), t2 = adres2.getText().toString();
+        String a1 = Adres.maakNet(t1), a2 = Adres.maakNet(t2);
+        if (a1 == null || (a2 == null && !t2.trim().isEmpty())) {
+            toon("Dat is geen adres van je eigen netwerk of Tailscale. Voorbeeld: 192.168.0.252");
+            return;
+        }
+        k.zetAdres(1, a1);
+        k.zetAdres(2, a2);
+        startActivity(new Intent(this, HoofdActivity.class));
+        finish();
+    }
+
+    // --- Stem ---
+
+    private void kiesStem() {
+        if (spreker == null) spreker = new Spreker(this);
+        new Thread(() -> {
+            List<Voice> er = spreker.stemmen();
+            runOnUiThread(() -> {
+                if (isDestroyed()) return;
+                if (er.isEmpty()) {
+                    toon("Er staat nog geen Nederlandse stem op dit toestel. Kies er een in het volgende scherm.");
+                    try { startActivity(new Intent("com.android.settings.TTS_SETTINGS")); } catch (RuntimeException e) { /* bestaat niet overal */ }
+                    return;
+                }
+                String[] namen = new String[er.size()];
+                int nu = 0;
+                for (int i = 0; i < namen.length; i++) {
+                    boolean be = er.get(i).getLocale().getCountry().startsWith("BE");
+                    namen[i] = "Stem " + (i + 1) + (be ? " (Vlaams)" : " (Nederlands)");
+                    if (er.get(i).getName().equals(k.stem())) nu = i;
+                }
+                new AlertDialog.Builder(this).setTitle("Tik om te beluisteren").setSingleChoiceItems(namen, nu, (d, i) -> {
+                    k.zetStem(er.get(i).getName());
+                    new Thread(() -> spreker.zeg("Hallo, ik ben " + k.naam() + ". Morgen heb je om 9 uur een afspraak.", false, null)).start();
+                }).setPositiveButton("Klaar", null).show();
+            });
+        }).start();
+    }
+
+    // --- Auto ---
+
+    private void toonAuto() { auto.setText(k.auto().isEmpty() ? "Kies je auto" : "Auto: " + k.autoNaam()); }
+
+    @SuppressLint("MissingPermission")
+    private void kiesAuto() {
+        if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED || !magMic()) {
+            requestPermissions(new String[]{Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS}, AUTO);
+            return;
+        }
+        BluetoothManager m = getSystemService(BluetoothManager.class);
+        List<BluetoothDevice> er = new ArrayList<>();
+        if (m != null && m.getAdapter() != null && m.getAdapter().isEnabled()) er.addAll(m.getAdapter().getBondedDevices());
+        if (er.isEmpty()) { toon("Ik vind geen gekoppelde toestellen. Zet bluetooth aan en koppel eerst je auto."); return; }
+        String[] namen = new String[er.size() + 1];
+        for (int i = 0; i < er.size(); i++) namen[i] = er.get(i).getName() == null ? er.get(i).getAddress() : er.get(i).getName();
+        namen[er.size()] = "Geen auto";
+        new AlertDialog.Builder(this).setTitle("Welk toestel is je auto?").setItems(namen, (d, i) -> {
+            if (i == er.size()) k.zetAuto("", ""); else k.zetAuto(er.get(i).getAddress(), namen[i]);
+            toonAuto();
+        }).show();
+    }
+
+    // --- Toestemmingen ---
+
+    private boolean magMic() { return checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED; }
+    private void vraagMic(int nr) {
+        if (magMic()) { naMic(nr); return; }
+        requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS}, nr);
+    }
+    private void naMic(int nr) {
+        if (nr == MIC_THUIS) k.zetThuis(true);
+        GesprekDienst.start(this, GesprekDienst.LUISTER);
+    }
+
+    @Override public void onRequestPermissionsResult(int nr, String[] w, int[] u) {
+        super.onRequestPermissionsResult(nr, w, u);
+        if (nr == AUTO) {
+            if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED && magMic()) kiesAuto();
+            else toon("Zonder die toestemmingen werkt de auto-modus niet.");
+        } else if (magMic()) naMic(nr);
+        else { if (nr == MIC_THUIS) thuis.setChecked(false); toon("Zonder microfoon kan ik niet luisteren."); }
+    }
+
+    private void toon(String t) { Toast.makeText(this, t, Toast.LENGTH_LONG).show(); }
+
+    @Override protected void onDestroy() { if (spreker != null) spreker.sluit(); super.onDestroy(); }
+}

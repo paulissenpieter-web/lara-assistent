@@ -1,0 +1,6168 @@
+#!/usr/bin/env python3
+"""Persoonlijke assistent: homepagina, gesprekken, spraak, geheugen, boodschappen, agenda's, taken en herinneringen.
+
+Plaats:   ~/assistent/assistent.py (in Termux op de OnePlus 10 Pro)
+Starten:  python ~/assistent/assistent.py
+Sleutel:  python ~/assistent/assistent.py sleutel   (cloudmodel instellen)
+Spraak:   python ~/assistent/assistent.py spraak    (spraakherkenning installeren)
+Wachtwoord: kies je de eerste keer op de pagina zelf. Vergeten? Dan stel je een nieuw in met
+          python ~/assistent/assistent.py wachtwoord
+Openen:   het adres dat bij het starten verschijnt, op pc of telefoon
+Gegevens: ~/assistent/assistent.db (blijft bewaard na een herstart)
+Agenda's: koppelen op de pagina zelf, tabblad Agenda
+Modellen: ollama pull qwen3.5:4b   (of gemma4:e4b), daarna kiezen op de pagina
+Back-up:  elke dag vanzelf in ~/assistent/backups, ophalen op de pagina bij het tandwiel
+
+Nodig: Python en Ollama. Voor spraak komt daar whisper.cpp bij; de opdracht
+'spraak' installeert dat zelf in ~/assistent/spraak.
+
+Opbouw:
+  1. Instellingen
+  2. Database
+  3. Actielaag: de enige plek waar de boodschappenlijst gewijzigd wordt.
+     De AI stelt acties voor; deze laag controleert, voert uit en registreert.
+  4. Agenda's: Google, Outlook en Smartschool lezen via hun geheime agendalink
+  5. Taken en herinneringen, met meldingen op de telefoon via ntfy, en het geheugen
+  6. AI (lokaal met Ollama, moeilijke vragen via de cloud)
+  7. Spraak: opnames omzetten naar tekst, op de telefoon zelf (whisper.cpp)
+  8. Toegang: wachtwoord en aangemelde toestellen
+  9. Back-up: dagelijkse kopie, ophalen en terugzetten
+ 10. Webserver
+ 11. Webpagina
+ 12. Starten
+"""
+
+import calendar
+import getpass
+import hashlib
+import hmac
+import http.client
+import io
+import ipaddress
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+import wave
+from collections import deque
+from datetime import date, datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+# ---------------------------------------------------------------- 1. Instellingen
+
+UITGAVE = 12  # het updateprogramma leest deze regel
+MAP = Path(__file__).resolve().parent
+DATABASE = Path(os.environ.get("ASSISTENT_DB", MAP / "assistent.db"))
+CLOUD_BESTAND = Path(os.environ.get("ASSISTENT_CLOUD", MAP / "cloud.json"))
+POORT = int(os.environ.get("ASSISTENT_POORT", "8080"))
+OLLAMA_URL = os.environ.get("ASSISTENT_OLLAMA", "http://127.0.0.1:11434")
+MODEL = os.environ.get("ASSISTENT_MODEL", "gemma4:e2b")
+# Bekende modellen voor op de telefoon. Een ander model dat je met "ollama pull" ophaalt,
+# verschijnt ook in het menu, onder zijn eigen naam.
+BEKENDE_MODELLEN = {
+    "gemma4:e2b": ("Gemma 4 E2B", ""),
+    "qwen3.5:4b": ("Qwen3.5 4B", "3,3 GB"),
+    "gemma4:e4b": ("Gemma 4 E4B", "6,6 GB"),
+    "deepseek-r1:7b": ("DeepSeek R1 7B", "4,7 GB"),
+}
+# Deze modellen denken lang na en maken fouten in de vaste antwoordvorm. Ze krijgen daarom
+# alleen gewone vragen; MODEL blijft je lijst, agenda, taken en geheugen doen.
+DENKMODELLEN = {"deepseek-r1:7b"}
+NA_STOP_WACHTTIJD = 100  # seconden; vlak na een onderbreking merken we zo sneller dat Ollama vasthangt
+AI_WACHTTIJD = 240  # seconden; de eerste vraag moet het model nog laden
+MAX_BERICHT = 2000
+MAX_ACTIES = 30
+
+# ---------------------------------------------------------------- 2. Database
+
+db_slot = threading.RLock()
+HOME = 1  # het vaste gesprek van de homepagina; hier komen ook de herinneringen
+MAX_NAAM = 60
+STANDAARD_NAAM = "Lara Croft"  # aan te passen bij Instellingen
+# In welk gesprek de vraag loopt die nu beantwoord wordt. Elke vraag heeft een eigen thread,
+# en alles buiten een vraag (zoals herinneringen) hoort bij Home.
+lopend = threading.local()
+
+
+def dit_gesprek():
+    return getattr(lopend, "gesprek", HOME)
+
+
+def open_database():
+    verbinding = sqlite3.connect(DATABASE, check_same_thread=False)
+    verbinding.row_factory = sqlite3.Row
+    verbinding.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS boodschappen (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            product TEXT NOT NULL,
+            hoeveelheid TEXT NOT NULL DEFAULT '',
+            afgevinkt INTEGER NOT NULL DEFAULT 0,
+            toegevoegd_op TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE TABLE IF NOT EXISTS berichten (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            rol TEXT NOT NULL,
+            tekst TEXT NOT NULL,
+            tijd TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE TABLE IF NOT EXISTS gesprekken (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            naam TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS actielogboek (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            bron TEXT NOT NULL,
+            actie TEXT NOT NULL,
+            resultaat TEXT NOT NULL,
+            tijd TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE TABLE IF NOT EXISTS cloudgebruik (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            verstuurd TEXT NOT NULL,
+            gelukt INTEGER NOT NULL,
+            euro REAL NOT NULL DEFAULT 0,
+            tijd TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE TABLE IF NOT EXISTS afspraken (
+            agenda INTEGER NOT NULL,
+            uid TEXT NOT NULL,
+            titel TEXT NOT NULL,
+            plaats TEXT NOT NULL,
+            begin TEXT NOT NULL,
+            einde TEXT NOT NULL,
+            heledag INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS afspraken_begin ON afspraken (begin);
+        CREATE TABLE IF NOT EXISTS taken (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            titel TEXT NOT NULL,
+            dag TEXT NOT NULL DEFAULT '',
+            uur TEXT NOT NULL DEFAULT '',
+            herhaling TEXT NOT NULL DEFAULT '',
+            dagnummer INTEGER NOT NULL DEFAULT 0,
+            herinner TEXT NOT NULL DEFAULT '',
+            gemeld TEXT NOT NULL DEFAULT '',
+            soort TEXT NOT NULL DEFAULT '',
+            klaar INTEGER NOT NULL DEFAULT 0,
+            toegevoegd_op TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE TABLE IF NOT EXISTS geheugen (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tekst TEXT NOT NULL,
+            toegevoegd_op TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE TABLE IF NOT EXISTS verslagen (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tekst TEXT NOT NULL,
+            titel TEXT NOT NULL DEFAULT '',
+            plaats TEXT NOT NULL DEFAULT '',
+            begin TEXT NOT NULL DEFAULT '',
+            einde TEXT NOT NULL DEFAULT '',
+            heledag INTEGER NOT NULL DEFAULT 0,
+            agenda TEXT NOT NULL DEFAULT '',
+            soort TEXT NOT NULL DEFAULT '',
+            voorstellen TEXT NOT NULL DEFAULT '[]',
+            gemaakt TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS wachtrij (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            titel TEXT NOT NULL,
+            pogingen INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS instellingen (
+            naam TEXT PRIMARY KEY,
+            waarde TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS agendastatus (
+            agenda INTEGER PRIMARY KEY,
+            bijgewerkt TEXT NOT NULL,
+            fout TEXT NOT NULL
+        );
+        """
+    )
+    # Bestaande gegevens van een oudere versie blijven behouden.
+    kolommen = [rij["name"] for rij in verbinding.execute("PRAGMA table_info(berichten)")]
+    for kolom in ("bron", "melding", "spoor"):
+        if kolom not in kolommen:
+            verbinding.execute(f"ALTER TABLE berichten ADD COLUMN {kolom} TEXT NOT NULL DEFAULT ''")
+    if "gesprek" not in kolommen:
+        # Alles van voor versie 10 komt in de chat van Home.
+        verbinding.execute(f"ALTER TABLE berichten ADD COLUMN gesprek INTEGER NOT NULL DEFAULT {HOME}")
+    verbinding.execute("CREATE INDEX IF NOT EXISTS berichten_gesprek ON berichten (gesprek, id)")
+    verbinding.execute("INSERT OR IGNORE INTO gesprekken (id, naam) VALUES (?, 'Home')", (HOME,))
+    # Oude herinneringen niet opnieuw tonen op de homepagina.
+    verbinding.execute("INSERT OR IGNORE INTO instellingen (naam, waarde) "
+                       "SELECT 'herinnering_gezien', COALESCE(MAX(id), 0) FROM berichten")
+    verbinding.commit()
+    return verbinding
+
+
+db = None  # wordt geopend in start()
+
+
+def lees_lijst():
+    with db_slot:
+        rijen = db.execute(
+            "SELECT id, product, hoeveelheid, afgevinkt FROM boodschappen "
+            "ORDER BY afgevinkt, id"
+        ).fetchall()
+    return [dict(rij) for rij in rijen]
+
+
+def lees_berichten(aantal=60, gesprek=None):
+    with db_slot:
+        rijen = db.execute(
+            "SELECT id, rol, tekst, bron, melding, spoor != '' AS terug FROM berichten WHERE gesprek = ? ORDER BY id DESC LIMIT ?",
+            (dit_gesprek() if gesprek is None else gesprek, aantal),
+        ).fetchall()
+    return [dict(rij) for rij in reversed(rijen)]
+
+
+def lees_instelling(naam, standaard=""):
+    with db_slot:
+        rij = db.execute("SELECT waarde FROM instellingen WHERE naam = ?", (naam,)).fetchone()
+    return rij["waarde"] if rij else standaard
+
+
+def zet_instelling(naam, waarde):
+    with db_slot, db:
+        db.execute("INSERT OR REPLACE INTO instellingen (naam, waarde) VALUES (?, ?)", (naam, waarde))
+
+
+def lees_naam():
+    return lees_instelling("naam") or STANDAARD_NAAM
+
+
+def zet_naam(naam):
+    """Geeft een foutmelding of ''."""
+    naam = re.sub(r"[^\w .'’-]", "", maak_schoon(naam, 40)).strip()
+    if not re.search(r"[^\W\d_]", naam):
+        return "Geef een naam in, met letters."
+    zet_instelling("naam", naam)
+    return ""
+
+
+def bewaar_bericht(rol, tekst, bron="", melding="", spoor=""):
+    with db_slot, db:
+        # Is het gesprek intussen verwijderd, dan bewaren we het antwoord ook niet meer.
+        db.execute(
+            "INSERT INTO berichten (rol, tekst, bron, melding, spoor, gesprek) SELECT ?, ?, ?, ?, ?, id FROM gesprekken WHERE id = ?",
+            (rol, tekst, bron, melding, spoor, dit_gesprek()),
+        )
+
+
+# --- Gesprekken ---
+
+def lees_gesprekken():
+    """Home eerst, daarna het gesprek met het nieuwste bericht."""
+    with db_slot:
+        rijen = db.execute(
+            "SELECT g.id, g.naam, b.tijd FROM gesprekken g "
+            "LEFT JOIN berichten b ON b.id = (SELECT MAX(id) FROM berichten WHERE gesprek = g.id) "
+            "ORDER BY g.id != ?, b.id DESC, g.id DESC", (HOME,)
+        ).fetchall()
+    return [{"id": r["id"], "naam": r["naam"], "tijd": r["tijd"] + "Z" if r["tijd"] else ""} for r in rijen]
+
+
+def bestaat_gesprek(gesprek):
+    with db_slot:
+        return db.execute("SELECT 1 FROM gesprekken WHERE id = ?", (gesprek,)).fetchone() is not None
+
+
+def naam_uit(tekst):
+    """Een korte naam uit het eerste bericht. Je kunt hem daarna zelf wijzigen."""
+    if is_prive(lees_cloud() or {}, tekst):
+        return "Nieuw gesprek"
+    tekst = re.sub(r"\s+", " ", tekst).strip()
+    kort = re.sub(r"(?i)^((hallo|hoi|dag|hey)\b[ ,!.]*)?((kun|kan|wil|zou) (je|jij)( me| mij)?( eens| even)? )?", "", tekst) or tekst
+    if len(kort) > 42:
+        kort = kort[:42].rsplit(" ", 1)[0] + "…"
+    kort = kort.rstrip(" .,;:?!") or "Nieuw gesprek"
+    return kort[:1].upper() + kort[1:]
+
+
+def maak_gesprek(naam):
+    with db_slot, db:
+        return db.execute("INSERT INTO gesprekken (naam) VALUES (?)", (naam,)).lastrowid
+
+
+def hernoem_gesprek(gesprek, naam):
+    naam = maak_schoon(naam, MAX_NAAM)
+    if not naam:
+        return "Geef een naam in."
+    if gesprek == HOME:
+        return "Home houdt zijn naam."
+    with db_slot, db:
+        db.execute("UPDATE gesprekken SET naam = ? WHERE id = ?", (naam, gesprek))
+    return ""
+
+
+def verwijder_gesprek(gesprek):
+    if gesprek == HOME:
+        return "Home kun je niet verwijderen."
+    with db_slot, db:
+        db.execute("DELETE FROM berichten WHERE gesprek = ?", (gesprek,))
+        db.execute("DELETE FROM gesprekken WHERE id = ?", (gesprek,))
+    return ""
+
+
+def zet_apart():
+    """Verplaatst het laatste stuk van Home naar een eigen gesprek. Geeft het nummer, of 0.
+
+    Het laatste stuk begint na de laatste pauze van een halfuur. Herinneringen blijven op Home."""
+    with db_slot, db:
+        rijen = db.execute("SELECT id, rol, tekst, tijd FROM berichten WHERE gesprek = ? AND rol != 'herinnering' "
+                           "ORDER BY id DESC LIMIT 100", (HOME,)).fetchall()
+        stuk = rijen[:1]
+        for rij in rijen[1:]:
+            if datetime.fromisoformat(stuk[-1]["tijd"]) - datetime.fromisoformat(rij["tijd"]) > timedelta(minutes=30):
+                break
+            stuk.append(rij)
+        eerste = next((r["tekst"] for r in reversed(stuk) if r["rol"] == "ik"), "")
+        if not eerste:
+            return 0
+        nieuw = db.execute("INSERT INTO gesprekken (naam) VALUES (?)", (naam_uit(eerste),)).lastrowid
+        db.executemany("UPDATE berichten SET gesprek = ? WHERE id = ?", [(nieuw, r["id"]) for r in stuk])
+    return nieuw
+
+
+def zet_op_home(gesprek):
+    """Maakt zet_apart ongedaan: de berichten gaan terug naar Home, op hun oude plaats."""
+    if gesprek == HOME:
+        return
+    with db_slot, db:
+        db.execute("UPDATE berichten SET gesprek = ? WHERE gesprek = ?", (HOME, gesprek))
+        db.execute("DELETE FROM gesprekken WHERE id = ?", (gesprek,))
+
+
+def zoek_gesprekken(tekst):
+    """Gesprekken met deze tekst in de naam of in een bericht: nummer en een stukje van het nieuwste bericht."""
+    tekst = maak_schoon(tekst, 80)
+    if not tekst:
+        return []
+    patroon = "%" + re.sub(r"([\\%_])", r"\\\1", tekst) + "%"
+    with db_slot:
+        gevonden = {r["id"]: "" for r in db.execute(
+            "SELECT id FROM gesprekken WHERE naam LIKE ? ESCAPE '\\'", (patroon,))}
+        for r in db.execute("SELECT gesprek, tekst, MAX(id) FROM berichten WHERE tekst LIKE ? ESCAPE '\\' GROUP BY gesprek", (patroon,)):
+            plek = max(0, r["tekst"].casefold().find(tekst.casefold()) - 25)
+            gevonden[r["gesprek"]] = ("…" if plek else "") + re.sub(r"\s+", " ", r["tekst"][plek:plek + 90])
+    return [{"id": g, "stuk": stuk} for g, stuk in gevonden.items()]
+
+
+def lees_herinneringen():
+    """Herinneringen en storingen die nog niet weggetikt zijn. Ze blijven op elk toestel staan tot je op een toestel reageert."""
+    with db_slot:
+        rijen = db.execute("SELECT id, tekst FROM berichten WHERE (rol = 'herinnering' OR bron = 'storing') AND id > ? ORDER BY id DESC LIMIT 20",
+                           (int(lees_instelling("herinnering_gezien", "0")),)).fetchall()
+    return [dict(rij) for rij in rijen]
+
+
+# ---------------------------------------------------------------- 3. Actielaag
+
+SOORTEN = ("toevoegen", "verwijderen", "afvinken")
+
+
+def maak_schoon(waarde, maximum):
+    if isinstance(waarde, (int, float)) and not isinstance(waarde, bool):
+        waarde = str(waarde)
+    if not isinstance(waarde, str):
+        return ""
+    return re.sub(r"\s+", " ", waarde).strip(" .,;:-")[:maximum]
+
+
+def met_hoeveelheid(product, hoeveelheid):
+    return f"{product} ({hoeveelheid})" if hoeveelheid else product
+
+
+def zoek_product(naam):
+    """Geeft (gevonden rij of None, lijst met twijfelgevallen)."""
+    rijen = db.execute("SELECT * FROM boodschappen ORDER BY afgevinkt, id").fetchall()
+    gezocht = naam.casefold()
+    for rij in rijen:
+        if rij["product"].casefold() == gezocht:
+            return rij, []
+    woorden = set(gezocht.split())
+    lijkt_op = [
+        rij for rij in rijen
+        if woorden <= set(rij["product"].casefold().split())
+        or set(rij["product"].casefold().split()) <= woorden
+    ]
+    if len(lijkt_op) == 1:
+        return lijkt_op[0], []
+    return None, [rij["product"] for rij in lijkt_op]
+
+
+KLEINE_WOORDEN = set("de het een en er ik je is op in af te ze ook nog dat die van mijn".split())
+
+
+def is_genoemd(product, bericht):
+    """Komt minstens een woord van het product voor in het bericht? (ei ~ eieren)"""
+    def woorden(tekst):
+        return set(re.findall(r"\w{2,}", tekst.casefold())) - KLEINE_WOORDEN
+
+    return any(
+        os.path.commonprefix([p, b]) == p[: min(4, len(p), len(b))]
+        or len(os.path.commonprefix([p, b])) >= 4
+        for p in woorden(product) for b in woorden(bericht)
+    )
+
+
+def aantal_uit_bericht(product, bericht):
+    """Het aantal dat vlak voor een product staat, als de AI het vergat: "zes eieren" geeft 6."""
+    g = re.search(rf"\b(\d{{1,3}}|{'|'.join(GETALLEN)}) {re.escape(product.casefold())}\b", bericht.casefold())
+    if not g or g[1] in ("een", "één"):
+        return ""
+    return g[1] if g[1].isdigit() else str(GETALLEN[g[1]])
+
+
+def voer_ai_actie_uit(actie, bericht):
+    """Extra rem op de AI: verwijderen mag alleen als de gebruiker het product noemde."""
+    if isinstance(actie, dict) and actie.get("soort") == "verwijderen":
+        product = maak_schoon(actie.get("product"), 80)
+        if product and not is_genoemd(product, bericht):
+            tekst = f"Niet verwijderd: {product}. Noem het product zelf als het weg mag."
+            with db_slot, db:
+                _log("ai", actie, tekst)
+            return {"ok": False, "tekst": tekst}
+    if isinstance(actie, dict) and actie.get("soort") == "toevoegen" and not actie.get("hoeveelheid"):
+        actie = {**actie, "hoeveelheid": aantal_uit_bericht(str(actie.get("product") or "-"), bericht)}
+    return voer_actie_uit(actie, "ai")
+
+
+def voer_actie_uit(actie, bron):
+    """Controleert en voert een actie uit. Geeft {'ok': bool, 'tekst': str}."""
+    with db_slot, db:
+        ok, tekst = _voer_uit(actie)
+        _log(bron, actie, tekst)
+    return {"ok": ok, "tekst": tekst}
+
+
+def _log(bron, actie, resultaat):
+    db.execute(
+        "INSERT INTO actielogboek (bron, actie, resultaat) VALUES (?, ?, ?)",
+        (bron, json.dumps(actie, ensure_ascii=False)[:1000], resultaat),
+    )
+
+
+def _voer_uit(actie):
+    if not isinstance(actie, dict) or actie.get("soort") not in SOORTEN:
+        return False, "Onbekende actie overgeslagen"
+    soort = actie["soort"]
+    product = maak_schoon(actie.get("product"), 80)
+    hoeveelheid = maak_schoon(actie.get("hoeveelheid"), 40)
+    if not product:
+        return False, "Actie zonder product overgeslagen"
+
+    if soort == "toevoegen":
+        # Bij toevoegen telt alleen exact dezelfde naam: "melk" is geen "kokosmelk".
+        rij = next(
+            (r for r in db.execute("SELECT * FROM boodschappen").fetchall()
+             if r["product"].casefold() == product.casefold()),
+            None,
+        )
+        if rij is None:
+            db.execute(
+                "INSERT INTO boodschappen (product, hoeveelheid) VALUES (?, ?)",
+                (product, hoeveelheid),
+            )
+            return True, f"Toegevoegd: {met_hoeveelheid(product, hoeveelheid)}"
+        if rij["afgevinkt"]:
+            db.execute(
+                "UPDATE boodschappen SET afgevinkt = 0, hoeveelheid = ? WHERE id = ?",
+                (hoeveelheid, rij["id"]),
+            )
+            return True, f"Terug op de lijst: {met_hoeveelheid(rij['product'], hoeveelheid)}"
+        if hoeveelheid and hoeveelheid != rij["hoeveelheid"]:
+            db.execute(
+                "UPDATE boodschappen SET hoeveelheid = ? WHERE id = ?",
+                (hoeveelheid, rij["id"]),
+            )
+            was = f", was {rij['hoeveelheid']}" if rij["hoeveelheid"] else ""
+            return True, f"Aangepast: {rij['product']} ({hoeveelheid}{was})"
+        return True, f"Stond er al op: {met_hoeveelheid(rij['product'], rij['hoeveelheid'])}"
+
+    rij, twijfel = zoek_product(product)
+    if rij is None:
+        if twijfel:
+            return False, f"Welke bedoel je met {product}: {', '.join(twijfel)}?"
+        return False, f"Niet gevonden op je lijst: {product}"
+    if soort == "verwijderen":
+        db.execute("DELETE FROM boodschappen WHERE id = ?", (rij["id"],))
+        return True, f"Verwijderd: {rij['product']}"
+    db.execute("UPDATE boodschappen SET afgevinkt = 1 WHERE id = ?", (rij["id"],))
+    return True, f"Afgevinkt: {rij['product']}"
+
+
+# De knoppen op de pagina werken op id, zodat er nooit twijfel is over het product.
+
+def knop_vink(rij_id, afgevinkt):
+    with db_slot, db:
+        db.execute(
+            "UPDATE boodschappen SET afgevinkt = ? WHERE id = ?",
+            (1 if afgevinkt else 0, rij_id),
+        )
+        _log_knop("vink", rij_id, afgevinkt)
+
+
+def knop_verwijder(rij_id):
+    with db_slot, db:
+        db.execute("DELETE FROM boodschappen WHERE id = ?", (rij_id,))
+        _log_knop("verwijder", rij_id, None)
+
+
+def knop_wis_afgevinkt():
+    with db_slot, db:
+        db.execute("DELETE FROM boodschappen WHERE afgevinkt = 1")
+        _log_knop("wis_afgevinkt", None, None)
+
+
+def _log_knop(naam, rij_id, waarde):
+    _log("knop", {"knop": naam, "id": rij_id, "waarde": waarde}, "ok")
+
+
+# --- Ongedaan maken ---
+# Bij elk antwoord dat iets wijzigde, bewaren we het spoor: per rij hoe ze was en hoe ze werd.
+
+SPOOR_TABELLEN = {"boodschappen": "product", "taken": "titel", "geheugen": "tekst", "verslagen": "titel"}  # met de kolom die de naam geeft
+
+
+def maak_foto():
+    return {(t, rij["id"]): dict(rij) for t in SPOOR_TABELLEN for rij in db.execute(f"SELECT * FROM {t}")}
+
+
+def met_spoor(uitvoeren):
+    """Voert acties uit. Geeft (uitslagen, spoor)."""
+    with db_slot:
+        voor = maak_foto()
+        uitslagen = uitvoeren()
+        na = maak_foto()
+    spoor = [[t, i, voor.get((t, i)), na.get((t, i))] for t, i in dict.fromkeys([*voor, *na]) if voor.get((t, i)) != na.get((t, i))]
+    return uitslagen, json.dumps(spoor, ensure_ascii=False) if spoor else ""
+
+
+def maak_ongedaan(bericht_id):
+    """Draait terug wat bij dit antwoord gewijzigd werd. Wat intussen opnieuw wijzigde, blijft staan."""
+    gelukt, mis = [], []
+    with db_slot, db:
+        rij = db.execute("SELECT spoor FROM berichten WHERE id = ?", (bericht_id,)).fetchone()
+        if not rij or not rij["spoor"]:
+            return "Er is niets om ongedaan te maken."
+        for tabel, nummer, oud, nieuw in reversed(json.loads(rij["spoor"])):
+            kolom = SPOOR_TABELLEN[tabel]
+            naam = (oud or nieuw)[kolom]
+            if tabel == "verslagen":
+                naam = f"het verslag {naam}".strip()
+            nu = db.execute(f"SELECT * FROM {tabel} WHERE id = ?", (nummer,)).fetchone()
+            dubbel = not nieuw and tabel != "verslagen" and any(
+                r[0].casefold() == naam.casefold() for r in db.execute(f"SELECT {kolom} FROM {tabel}"))
+            if (dict(nu) if nu else None) != nieuw or dubbel:
+                mis.append(naam)
+                continue
+            db.execute(f"DELETE FROM {tabel} WHERE id = ?", (nummer,))
+            if oud:
+                db.execute(f"INSERT INTO {tabel} ({', '.join(oud)}) VALUES ({', '.join('?' * len(oud))})", list(oud.values()))
+            gelukt.append(f"{naam} is weer weg" if not oud else f"{naam} staat er weer" if not nieuw else f"{naam} is weer zoals voordien")
+        db.execute("UPDATE berichten SET spoor = '', melding = melding || CASE melding WHEN '' THEN '' ELSE ', ' END || ? WHERE id = ?",
+                   ("ongedaan gemaakt" if gelukt else "niet ongedaan gemaakt", bericht_id))
+        tekst = "\n".join((["↩ Ongedaan gemaakt: " + ", ".join(gelukt) + "."] if gelukt else [])
+                         + ([f"⚠ Intussen gewijzigd, dus niet aangeraakt: {', '.join(mis)}."] if mis else []))
+        _log("ongedaan", {"bericht": bericht_id}, tekst)
+    return tekst
+
+
+def laatste_wijziging():
+    """Het laatste antwoord in dit gesprek dat iets wijzigde en nog terug kan."""
+    return next((b for b in reversed(lees_berichten(20)) if b["terug"]), None)
+
+
+# ---------------------------------------------------------------- 4. Agenda's
+#
+# Elke agenda wordt gekoppeld met een geheime agendalink (iCal/ICS). Die links geven
+# alleen leesrecht: de assistent kan in je agenda's niets wijzigen of verwijderen.
+# De links staan in agendas.json, de afspraken in de database (ook zonder internet).
+# De AI herkent alleen dat het om je agenda gaat. Dit deel zoekt de afspraken zelf op,
+# zodat er geen uren verzonnen worden. Afspraken gaan nooit naar de cloud.
+
+AGENDA_BESTAND = Path(os.environ.get("ASSISTENT_AGENDAS", MAP / "agendas.json"))
+AGENDA_SOORTEN = ("School", "Zelfstandig", "Privé")
+AGENDA_VERVERS = 15 * 60  # seconden
+AGENDA_TERUG, AGENDA_VOORUIT = 100, 400  # dagen die bewaard worden
+MAX_ICS = 30_000_000
+MAX_AFSPRAKEN = 40  # per antwoord in de chat
+AGENDA_SCHERM = 14  # dagen in de lijst op het tabblad Agenda
+
+DAGEN = ("maandag", "dinsdag", "woensdag", "donderdag", "vrijdag", "zaterdag", "zondag")
+
+agenda_slot = threading.RLock()
+
+
+class AgendaFout(Exception):
+    """Fout met een tekst die de gebruiker begrijpt. Bevat nooit de link."""
+
+
+# --- Agendabestand lezen (iCalendar, RFC 5545) ---
+
+WEEKDAG_CODES = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
+WINDOWS_ZONES = {
+    "Romance Standard Time": "Europe/Brussels",
+    "W. Europe Standard Time": "Europe/Amsterdam",
+    "Central Europe Standard Time": "Europe/Budapest",
+    "Central European Standard Time": "Europe/Warsaw",
+    "GMT Standard Time": "Europe/London",
+    "Greenwich Standard Time": "UTC",
+}
+
+
+def ics_regels(tekst):
+    """Plakt afgebroken regels aaneen en geeft (naam, parameters, waarde)."""
+    for regel in re.sub(r"\r?\n[ \t]", "", tekst).split("\n"):
+        gevonden = re.match(r'([\w-]+)((?:;[\w-]+=(?:"[^"]*"|[^;:"]*)*)*):(.*)', regel.rstrip("\r"))
+        if gevonden:
+            naam, params, waarde = gevonden.groups()
+            params = {
+                p.upper(): w.strip('"')
+                for p, w in re.findall(r';([\w-]+)=((?:"[^"]*"|[^;"])*)', params)
+            }
+            yield naam.upper(), params, waarde
+
+
+def ics_onderdelen(tekst):
+    """Geeft (afspraken, tijdzones, naam). Een onderdeel is een lijst van regels."""
+    afspraken, zones, naam, stapel = [], {}, "", []
+    for regel in ics_regels(tekst):
+        if regel[0] == "BEGIN":
+            stapel.append({"soort": regel[2].upper(), "regels": [], "delen": []})
+        elif regel[0] == "END" and stapel:
+            deel = stapel.pop()
+            if deel["soort"] == "VEVENT":
+                afspraken.append(deel["regels"])
+            elif deel["soort"] == "VTIMEZONE":
+                tzid = next((w for n, _, w in deel["regels"] if n == "TZID"), "")
+                zones[tzid] = deel["delen"]
+            elif stapel:
+                stapel[-1]["delen"].append(deel["regels"])
+        elif stapel:
+            stapel[-1]["regels"].append(regel)
+            if len(stapel) == 1 and regel[0] == "X-WR-CALNAME":
+                naam = ics_tekst(regel[2])
+    return afspraken, zones, naam
+
+
+def ics_tekst(waarde):
+    waarde = re.sub(r"\\(.)", lambda m: "\n" if m[1] in "nN" else m[1], waarde)
+    return re.sub(r"\s+", " ", waarde).strip()
+
+
+def ics_tijd(waarde):
+    """Geeft een date, of een datetime zonder zone. De Z wordt apart bekeken."""
+    waarde = waarde.strip()
+    if len(waarde) == 8:
+        return datetime.strptime(waarde, "%Y%m%d").date()
+    return datetime.strptime(waarde.rstrip("Z")[:15], "%Y%m%dT%H%M%S")
+
+
+def ics_verschil(waarde):
+    teken = -1 if waarde.startswith("-") else 1
+    cijfers = waarde.lstrip("+-").ljust(6, "0")
+    return teken * timedelta(
+        hours=int(cijfers[:2]), minutes=int(cijfers[2:4]), seconds=int(cijfers[4:6])
+    )
+
+
+def ics_duur(waarde):
+    g = re.fullmatch(
+        r"([+-]?)P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?", waarde.strip()
+    )
+    if not g:
+        return timedelta(0)
+    w, d, u, m, s = (int(x or 0) for x in g.groups()[1:])
+    return max(timedelta(0), (-1 if g[1] == "-" else 1) * timedelta(
+        weeks=w, days=d, hours=u, minutes=m, seconds=s))
+
+
+class Tijdzones:
+    """Rekent tijden uit een agendabestand om naar UTC (zonder zone-informatie)."""
+
+    def __init__(self, zones):
+        self.zones = zones
+        self.bewaard = {}
+
+    def naar_utc(self, tijd, tzid):
+        if tzid == "UTC":
+            return tijd
+        if self.zones.get(tzid):
+            return tijd - self._uit_bestand(tijd, tzid)
+        naam = WINDOWS_ZONES.get(tzid, tzid)
+        if naam:
+            try:
+                return tijd.replace(tzinfo=ZoneInfo(naam)).astimezone(timezone.utc).replace(tzinfo=None)
+            except Exception:  # onbekende zone: neem de tijd van de telefoon
+                pass
+        return tijd.astimezone(timezone.utc).replace(tzinfo=None)
+
+    def _uit_bestand(self, tijd, tzid):
+        """Het tijdsverschil volgens de zomer- en winteruurregels in het bestand zelf."""
+        sleutel = (tzid, tijd.year)
+        if sleutel not in self.bewaard:
+            wissels = []
+            for regels in self.zones[tzid]:
+                deel = {n: w for n, _, w in regels}
+                begin, verschil = ics_tijd(deel["DTSTART"]), ics_verschil(deel["TZOFFSETTO"])
+                wissels.append((begin, verschil))
+                if "RRULE" in deel:
+                    for wissel in herhaal(begin, deel["RRULE"], datetime(max(begin.year, tijd.year - 1), 1, 1),
+                                          datetime(tijd.year + 1, 1, 1)):
+                        wissels.append((wissel, verschil))
+                for n, _, w in regels:
+                    if n == "RDATE":
+                        wissels += [(ics_tijd(x), verschil) for x in w.split(",")]
+            self.bewaard[sleutel] = sorted(wissels)
+        wissels = self.bewaard[sleutel]
+        eerder = [verschil for wissel, verschil in wissels if wissel <= tijd]
+        return eerder[-1] if eerder else wissels[0][1]
+
+
+def herhaal(begin, regel, vanaf, tot, naar_utc=None):
+    """Geeft de herhalingen van een afspraak tussen vanaf en tot (lokale tijd)."""
+    r = dict(deel.split("=", 1) for deel in regel.upper().split(";") if "=" in deel)
+    freq, stap = r.get("FREQ"), max(1, int(r.get("INTERVAL", 1)))
+    aantal = int(r["COUNT"]) if "COUNT" in r else None
+    getallen = lambda naam: [int(x) for x in r[naam].split(",")] if r.get(naam) else []
+    maanden, maanddagen, posities = getallen("BYMONTH"), getallen("BYMONTHDAY"), getallen("BYSETPOS")
+    dagen = [
+        (int(d[:-2] or 0), WEEKDAG_CODES.index(d[-2:])) for d in r.get("BYDAY", "").split(",") if d
+    ]
+    einde = r.get("UNTIL")
+
+    def voorbij(moment):
+        if not einde:
+            return False
+        grens = ics_tijd(einde)
+        if not isinstance(grens, datetime):
+            return moment.date() > grens
+        return (naar_utc(moment) if einde.endswith("Z") and naar_utc else moment) > grens
+
+    def maanddag_past(dag):
+        lengte = calendar.monthrange(dag.year, dag.month)[1]
+        return dag.day in maanddagen or dag.day - lengte - 1 in maanddagen
+
+    def weekdag_past(dag, eerste, laatste):
+        for nummer, weekdag in dagen:
+            if dag.weekday() != weekdag:
+                continue
+            if not nummer or nummer == (dag - eerste).days // 7 + 1 \
+                    or -nummer == (laatste - dag).days // 7 + 1:
+                return True
+        return False
+
+    def dagen_van(eerste, laatste):
+        """Alle passende dagen in een maand of jaar."""
+        alle = (eerste + timedelta(days=i) for i in range((laatste - eerste).days + 1))
+        return [
+            d for d in alle
+            if (not maanden or d.month in maanden)
+            and (not maanddagen or maanddag_past(d))
+            and (not dagen or weekdag_past(d, eerste, laatste))
+        ]
+
+    def maand(jaar, nummer):
+        return date(jaar, nummer, 1), date(jaar, nummer, calendar.monthrange(jaar, nummer)[1])
+
+    dag0 = begin.date()
+    weekbegin = WEEKDAG_CODES.index(r.get("WKST", "MO"))
+    maandag0 = dag0 - timedelta(days=(dag0.weekday() - weekbegin) % 7)
+
+    def periode(k):
+        """De kandidaat-dagen van de k-de herhaling."""
+        if freq == "DAILY":
+            dag = dag0 + timedelta(days=k * stap)
+            goed = (not maanden or dag.month in maanden) and (not maanddagen or maanddag_past(dag)) \
+                and (not dagen or dag.weekday() in [w for _, w in dagen])
+            return [dag] if goed else []
+        if freq == "WEEKLY":
+            start = maandag0 + timedelta(days=7 * k * stap)
+            weekdagen = [w for _, w in dagen] or [dag0.weekday()]
+            week = [start + timedelta(days=i) for i in range(7)]
+            return [d for d in week if d.weekday() in weekdagen and (not maanden or d.month in maanden)]
+        if freq == "MONTHLY":
+            nummer = dag0.year * 12 + dag0.month - 1 + k * stap
+            eerste, laatste = maand(nummer // 12, nummer % 12 + 1)
+            if maanddagen or dagen:
+                return dagen_van(eerste, laatste)
+            if dag0.day > laatste.day or (maanden and eerste.month not in maanden):
+                return []
+            return [eerste.replace(day=dag0.day)]
+        jaar = dag0.year + k * stap
+        if dagen and not maanden:
+            return dagen_van(date(jaar, 1, 1), date(jaar, 12, 31))
+        gekozen = maanden or (range(1, 13) if maanddagen else [dag0.month])
+        if dagen or maanddagen:
+            return [d for m in sorted(gekozen) for d in dagen_van(*maand(jaar, m))]
+        return [
+            date(jaar, m, dag0.day) for m in sorted(gekozen)
+            if dag0.day <= calendar.monthrange(jaar, m)[1]
+        ]
+
+    if vanaf <= begin < tot:
+        yield begin
+    if freq not in ("DAILY", "WEEKLY", "MONTHLY", "YEARLY"):
+        return
+    k = 0
+    if aantal is None and vanaf > begin:  # oude reeksen: sla de voorbije jaren over
+        lengte = {"DAILY": 1, "WEEKLY": 7, "MONTHLY": 31, "YEARLY": 366}[freq] * stap
+        k = max(0, (vanaf - begin).days // lengte - 1)
+    geteld = 1
+    while True:
+        try:
+            kandidaten = periode(k)
+            volgende = dag0 + timedelta(days={"DAILY": 1, "WEEKLY": 7, "MONTHLY": 28, "YEARLY": 365}[freq] * k * stap)
+        except (ValueError, OverflowError):
+            return
+        k += 1
+        if posities:
+            kandidaten = sorted({kandidaten[p - 1 if p > 0 else p] for p in posities
+                                 if 0 < abs(p) <= len(kandidaten)})
+        for dag in kandidaten:
+            moment = datetime.combine(dag, begin.time())
+            if moment <= begin:
+                continue
+            if moment >= tot or voorbij(moment) or (aantal is not None and geteld >= aantal):
+                return
+            geteld += 1
+            if moment >= vanaf:
+                yield moment
+        if volgende > tot.date() + timedelta(days=7):
+            return
+
+
+def lees_ics(tekst, vanaf, tot):
+    """Geeft (afspraken, naam) met alle afspraken tussen twee datums, in lokale tijd."""
+    onderdelen, zones, naam = ics_onderdelen(tekst)
+    zones = Tijdzones(zones)
+    ruim_vanaf = datetime.combine(vanaf, datetime.min.time()) - timedelta(days=1)
+    ruim_tot = datetime.combine(tot, datetime.min.time()) + timedelta(days=1)
+
+    def moment(params, waarde):
+        """(ruwe tijd, zone) van een tijdveld."""
+        return ics_tijd(waarde), "UTC" if waarde.strip().endswith("Z") else params.get("TZID", "")
+
+    def sleutel(tijd, tzid):
+        return zones.naar_utc(tijd, tzid) if isinstance(tijd, datetime) else tijd
+
+    reeksen, vervangen = [], {}
+    for regels in onderdelen:
+        try:
+            veld = {}
+            for n, p, w in regels:
+                veld.setdefault(n, []).append((p, w))
+            if "DTSTART" not in veld:
+                continue
+            uid = veld.get("UID", [({}, str(id(regels)))])[0][1]
+            if "RECURRENCE-ID" in veld:
+                vervangen.setdefault(uid, set()).add(sleutel(*moment(*veld["RECURRENCE-ID"][0])))
+            reeksen.append((uid, veld))
+        except (ValueError, KeyError):
+            continue  # een kapotte afspraak mag de rest niet tegenhouden
+
+    uit = []
+    for uid, veld in reeksen:
+        try:
+            if veld.get("STATUS", [({}, "")])[0][1].strip().upper() == "CANCELLED":
+                continue
+            begin, tzid = moment(*veld["DTSTART"][0])
+            heledag = not isinstance(begin, datetime)
+            wandklok = False  # eindigt om hetzelfde uur, ook in de nacht van de uurwissel
+            if "DTEND" in veld:
+                eind, eind_tz = moment(*veld["DTEND"][0])
+                wandklok = eind_tz == tzid
+                duur = eind - begin if wandklok else sleutel(eind, eind_tz) - sleutel(begin, tzid)
+            elif "DURATION" in veld:
+                duur = ics_duur(veld["DURATION"][0][1])
+            else:
+                duur = timedelta(days=1 if heledag else 0)
+            duur = max(duur, timedelta(days=1 if heledag else 0))
+            start = datetime.combine(begin, datetime.min.time()) if heledag else begin
+            omzetten = (lambda t: t) if heledag else (lambda t, z=tzid: zones.naar_utc(t, z))
+            momenten = {start}
+            if "RECURRENCE-ID" not in veld:
+                for _, regel in veld.get("RRULE", []):
+                    momenten |= set(herhaal(start, regel, ruim_vanaf - duur, ruim_tot, omzetten))
+                for p, w in veld.get("RDATE", []):
+                    for x in w.split(","):
+                        extra = ics_tijd(x.split("/")[0])
+                        if isinstance(extra, datetime) and not heledag:
+                            bron = "UTC" if x.strip().endswith("Z") else p.get("TZID", tzid)
+                            if bron != tzid:  # zet om naar de zone van de reeks
+                                extra = extra - (omzetten(extra) - extra) + (zones.naar_utc(extra, bron) - extra)
+                        elif not isinstance(extra, datetime):
+                            extra = datetime.combine(extra, start.time())
+                        momenten.add(extra)
+            weg = set()
+            for p, w in veld.get("EXDATE", []):
+                for x in w.split(","):
+                    weg.add(sleutel(*moment({"TZID": tzid, **p}, x)))
+            if "RECURRENCE-ID" not in veld:
+                weg |= vervangen.get(uid, set())
+            titel = ics_tekst(veld.get("SUMMARY", [({}, "")])[0][1])[:200] or "Zonder titel"
+            plaats = ics_tekst(veld.get("LOCATION", [({}, "")])[0][1])[:200]
+            for m in momenten:
+                if heledag:
+                    if m.date() in weg or m in weg:
+                        continue
+                    van, einde = m, m + duur
+                else:
+                    utc = zones.naar_utc(m, tzid)
+                    if utc in weg or m.date() in weg:
+                        continue
+                    van, einde = lokaal(utc), lokaal(zones.naar_utc(m + duur, tzid) if wandklok else utc + duur)
+                if van.date() < tot and (einde.date() > vanaf or van.date() >= vanaf):
+                    uit.append({"uid": uid, "titel": titel, "plaats": plaats, "heledag": int(heledag),
+                                "begin": van.isoformat(" ", "minutes"), "einde": einde.isoformat(" ", "minutes")})
+        except (ValueError, KeyError, IndexError, OverflowError, TypeError):
+            continue
+    return uit, naam
+
+
+def lokaal(utc):
+    return utc.replace(tzinfo=timezone.utc).astimezone().replace(tzinfo=None)
+
+
+# --- Koppelen en bijwerken ---
+
+
+class AlleenHttps(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not newurl.startswith("https://"):
+            raise AgendaFout("Die link stuurt door naar een onveilig adres.")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def haal_ics(link):
+    verzoek = urllib.request.Request(link, headers={"User-Agent": "assistent/1.0", "Accept": "text/calendar, */*"})
+    try:
+        with urllib.request.build_opener(AlleenHttps).open(verzoek, timeout=45) as antwoord:
+            inhoud = antwoord.read(MAX_ICS + 1)
+    except urllib.error.HTTPError as fout:
+        if fout.code in (401, 403, 404, 410):
+            raise AgendaFout("De link werkt niet (meer). Kopieer hem opnieuw uit je agenda.") from None
+        raise AgendaFout(f"De agendadienst gaf fout {fout.code}. Probeer het later opnieuw.") from None
+    except (OSError, ValueError, http.client.HTTPException):
+        raise AgendaFout("De agenda is niet bereikbaar. Controleer de link en je internet.") from None
+    if len(inhoud) > MAX_ICS:
+        raise AgendaFout("Deze agenda is te groot.")
+    tekst = inhoud.decode("utf-8-sig", "replace")
+    if not tekst.lstrip().upper().startswith("BEGIN:VCALENDAR"):
+        raise AgendaFout("Dit is een gewone webpagina, geen agendalink. Kies de iCal- of ICS-link.")
+    return tekst
+
+
+def lees_agendas():
+    """De gekoppelde agenda's, met hun geheime link."""
+    try:
+        agendas = json.loads(AGENDA_BESTAND.read_text(encoding="utf-8"))
+        return [a for a in agendas if {"id", "naam", "soort", "link"} <= set(a)]
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def bewaar_agendas(agendas):
+    schrijf_geheim(AGENDA_BESTAND, agendas)
+
+
+def schrijf_geheim(pad, gegevens):
+    """Schrijft een bestand dat alleen deze app kan lezen."""
+    nieuw = pad.with_suffix(".nieuw")
+    with os.fdopen(os.open(nieuw, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as bestand:
+        json.dump(gegevens, bestand, indent=2, ensure_ascii=False)
+    os.replace(nieuw, pad)
+
+
+def agendas_zonder_link():
+    """Voor de webpagina: de link zelf verlaat de telefoon nooit."""
+    with db_slot:
+        status = {r["agenda"]: r for r in db.execute("SELECT * FROM agendastatus")}
+    uit = []
+    for a in lees_agendas():
+        s = status.get(a["id"])
+        uit.append({"id": a["id"], "naam": a["naam"], "soort": a["soort"],
+                    "bijgewerkt": s["bijgewerkt"] if s else "", "fout": s["fout"] if s else ""})
+    return uit
+
+
+def werk_agenda_bij(agenda, tekst=None):
+    """Haalt een agenda op. Mislukt dat, dan blijven de vorige afspraken staan."""
+    nu = datetime.now()
+    try:
+        afspraken, _ = lees_ics(
+            haal_ics(agenda["link"]) if tekst is None else tekst,
+            nu.date() - timedelta(days=AGENDA_TERUG), nu.date() + timedelta(days=AGENDA_VOORUIT),
+        )
+    except AgendaFout as fout:
+        with db_slot, db:
+            db.execute(
+                "INSERT INTO agendastatus (agenda, bijgewerkt, fout) VALUES (?, '', ?) "
+                "ON CONFLICT(agenda) DO UPDATE SET fout = excluded.fout", (agenda["id"], str(fout)))
+        return
+    with db_slot, db:
+        if agenda["id"] not in [a["id"] for a in lees_agendas()]:
+            return  # intussen ontkoppeld
+        db.execute("DELETE FROM afspraken WHERE agenda = ?", (agenda["id"],))
+        db.executemany(
+            "INSERT INTO afspraken (agenda, uid, titel, plaats, begin, einde, heledag) "
+            "VALUES (:agenda, :uid, :titel, :plaats, :begin, :einde, :heledag)",
+            [{**a, "agenda": agenda["id"]} for a in afspraken])
+        db.execute("INSERT OR REPLACE INTO agendastatus (agenda, bijgewerkt, fout) VALUES (?, ?, '')",
+                   (agenda["id"], nu.isoformat(" ", "minutes")))
+
+
+def werk_alles_bij():
+    for agenda in lees_agendas():
+        try:
+            werk_agenda_bij(agenda)
+        except Exception as fout:  # een agenda mag de andere niet tegenhouden
+            print(f"Agenda {agenda['naam']} niet bijgewerkt ({type(fout).__name__}).", flush=True)
+
+
+def agenda_lus():
+    while True:
+        werk_alles_bij()
+        time.sleep(AGENDA_VERVERS)
+
+
+def koppel_agenda(naam, soort, link):
+    """Test de link en bewaart hem. Geeft een foutmelding, of '' als het lukte."""
+    naam, link = maak_schoon(naam, 40), re.sub(r"\s", "", str(link))
+    link = re.sub(r"^webcals?://", "https://", link, flags=re.I)
+    if soort not in AGENDA_SOORTEN:
+        return "Kies School, Zelfstandig of Privé."
+    if not re.match(r"https://[^/]+/.+", link, flags=re.I) or not link.isascii():
+        return "Dat is geen volledige link. Hij moet beginnen met https:// of webcal://"
+    if any(a["link"] == link for a in lees_agendas()):
+        return "Deze agenda is al gekoppeld."
+    try:
+        tekst = haal_ics(link)
+    except AgendaFout as fout:
+        return str(fout)
+    with agenda_slot:
+        agendas = lees_agendas()
+        agenda = {"id": max([a["id"] for a in agendas], default=0) + 1,
+                  "naam": naam or maak_schoon(ics_onderdelen(tekst)[2], 40) or soort,
+                  "soort": soort, "link": link}
+        with db_slot, db:  # resten van een vroegere agenda met hetzelfde nummer
+            db.execute("DELETE FROM afspraken WHERE agenda = ?", (agenda["id"],))
+            db.execute("DELETE FROM agendastatus WHERE agenda = ?", (agenda["id"],))
+        bewaar_agendas(agendas + [agenda])
+    werk_agenda_bij(agenda, tekst)
+    return ""
+
+
+def ontkoppel_agenda(agenda_id):
+    with agenda_slot, db_slot, db:
+        bewaar_agendas([a for a in lees_agendas() if a["id"] != agenda_id])
+        db.execute("DELETE FROM afspraken WHERE agenda = ?", (agenda_id,))
+        db.execute("DELETE FROM agendastatus WHERE agenda = ?", (agenda_id,))
+
+
+# --- Opzoeken ---
+
+
+def zoekwoorden(zoek):
+    """De woorden die ertoe doen: "verjaardag van Lotte" wordt verjaardag + lotte."""
+    return [w for w in re.findall(r"\w+", zoek.casefold())
+            if w not in KLEINE_WOORDEN | {"van", "met", "bij", "naar", "voor", "volgende", "afspraak", "afspraken"}]
+
+
+def zoek_afspraken(van, tot, soort="", zoek="", alleen=()):
+    """Alle afspraken van dag 'van' tot en met dag 'tot', van alle agenda's samen."""
+    agendas = {a["id"]: a for a in lees_agendas()}
+    with db_slot:
+        rijen = db.execute(
+            "SELECT * FROM afspraken WHERE begin < ? AND (einde > ? OR begin >= ?) ORDER BY begin, heledag DESC, titel",
+            (f"{tot + timedelta(days=1)} 00:00", f"{van} 00:00", f"{van} 00:00"),
+        ).fetchall()
+    uit, gezien = [], set()
+    for rij in rijen:
+        agenda = agendas.get(rij["agenda"])
+        # Dezelfde uitnodiging in twee accounts toon je maar een keer.
+        if not agenda or (rij["uid"], rij["begin"]) in gezien:
+            continue
+        if soort and agenda["soort"] != soort or alleen and agenda["id"] not in alleen:
+            continue
+        if zoek and not all(w in f"{rij['titel']} {rij['plaats']}".casefold() for w in zoekwoorden(zoek)):
+            continue
+        gezien.add((rij["uid"], rij["begin"]))
+        uit.append({"titel": rij["titel"], "plaats": rij["plaats"], "begin": rij["begin"], "einde": rij["einde"],
+                    "heledag": rij["heledag"], "agenda": agenda["naam"], "soort": agenda["soort"]})
+    return uit
+
+
+MAANDEN = ("januari", "februari", "maart", "april", "mei", "juni", "juli", "augustus",
+           "september", "oktober", "november", "december")
+
+
+def noem_dag(dag):
+    jaar = f" {dag.year}" if dag.year != date.today().year else ""
+    return f"{DAGEN[dag.weekday()]} {dag.day} {MAANDEN[dag.month - 1]}{jaar}"
+
+
+def zoek_periode(tekst, vandaag):
+    """Leest de bedoelde dagen uit de vraag. Geeft (van, tot) of None."""
+    t = tekst.casefold()
+    dagen = []
+    maandag = vandaag - timedelta(days=vandaag.weekday())
+    volgende_week = re.search(r"\b(volgende week|week erna)\b", t)
+    maandnamen = "|".join(MAANDEN)
+
+    def datum(dag, maand, jaar):
+        try:
+            if jaar:
+                return date(int(jaar) + (2000 if int(jaar) < 100 else 0), maand, dag)
+            gekozen = date(vandaag.year, maand, dag)
+            # Zonder jaartal: een datum die al lang voorbij is, is die van volgend jaar.
+            return gekozen if gekozen >= vandaag - timedelta(days=AGENDA_TERUG) else gekozen.replace(year=vandaag.year + 1)
+        except ValueError:
+            return None
+
+    for d, m, j in re.findall(rf"\b(\d{{1,2}})(?:e|ste|de)? ({maandnamen})\b(?: (\d{{4}}))?", t):
+        dagen.append(datum(int(d), MAANDEN.index(m) + 1, j))
+    for d, m, j in re.findall(r"\b(\d{1,2})[/-](\d{1,2})(?:[/-](\d{4}|\d{2}))?\b", t):
+        dagen.append(datum(int(d), int(m), j) if 1 <= int(m) <= 12 else None)
+    dagen = [d for d in dagen if d]
+    if not dagen:
+        g = re.search(rf"\b(?<!\d )({maandnamen})\b(?: (\d{{4}}))?", t)
+        if g:
+            m = MAANDEN.index(g[1]) + 1
+            jaar = int(g[2] or vandaag.year + (m < vandaag.month))
+            return date(jaar, m, 1), date(jaar, m, calendar.monthrange(jaar, m)[1])
+    if re.search(r"\bgisteren", t):
+        dagen.append(vandaag - timedelta(days=1))
+    if re.search(r"\b(vandaag|vanavond|vanmiddag|vanmorgen|vanochtend|vannamiddag|straks|deze (avond|namiddag|voormiddag|middag))\b", t):
+        dagen.append(vandaag)
+    if re.search(r"\bovermorgen", t):
+        dagen.append(vandaag + timedelta(days=2))
+    # "goede morgen" is een groet, geen dag
+    if re.search(r"(?<!goede )(?<!goeie )\bmorgen(vroeg|avond|middag|namiddag|ochtend|voormiddag)?\b", t):
+        dagen.append(vandaag + timedelta(days=1))
+    for nummer, naam in enumerate(DAGEN):
+        if re.search(rf"\b{naam}(s|morgen|voormiddag|middag|namiddag|avond|ochtend)?\b", t):
+            if volgende_week:
+                dagen.append(maandag + timedelta(days=7 + nummer))
+            else:
+                dagen.append(vandaag + timedelta(days=(nummer - vandaag.weekday()) % 7))
+    if dagen:
+        van, tot = min(dagen), max(dagen)
+        # "van vrijdag tot maandag": de tweede dag ligt na de eerste
+        if len(dagen) == 2 and re.search(r"\b(tot|t/m)\b", t) and not volgende_week:
+            namen = [DAGEN.index(d) for d in re.findall("|".join(DAGEN), t)]
+            if len(namen) == 2:
+                van = vandaag + timedelta(days=(namen[0] - vandaag.weekday()) % 7)
+                tot = van + timedelta(days=(namen[1] - namen[0]) % 7)
+        return van, tot
+    g = re.search(r"\b(\d{1,3}|twee|drie|vier|vijf|zes|tien) (dagen|weken)\b", t)
+    if g:
+        aantal = {"twee": 2, "drie": 3, "vier": 4, "vijf": 5, "zes": 6, "tien": 10}.get(g[1]) or int(g[1])
+        aantal *= 7 if g[2] == "weken" else 1
+        return vandaag, vandaag + timedelta(days=max(0, min(aantal, AGENDA_VOORUIT) - 1))
+    if re.search(r"\bweekend\b", t):
+        zaterdag = maandag + timedelta(days=5 + (7 if re.search(r"\bvolgend weekend\b", t) else 0))
+        return max(zaterdag, vandaag), zaterdag + timedelta(days=1)
+    if volgende_week:
+        return maandag + timedelta(days=7), maandag + timedelta(days=13)
+    if re.search(r"\b(komende|aankomende) week\b", t):
+        return vandaag, vandaag + timedelta(days=6)
+    if re.search(r"\bweek\b", t):
+        return vandaag, maandag + timedelta(days=6)
+    g = re.search(r"\b(deze|volgende) maand\b", t)
+    if g:
+        eerste = vandaag.replace(day=1)
+        if g[1] == "volgende":
+            eerste = (eerste + timedelta(days=32)).replace(day=1)
+        return max(eerste, vandaag), eerste.replace(day=calendar.monthrange(eerste.year, eerste.month)[1])
+    return None
+
+
+NACHT_TOT = 5  # uur; tot dan bedoelt "morgen" meestal de dag die nog moet beginnen
+
+
+def noemt_morgen(tekst):
+    return re.search(r"(?<!goede )(?<!goeie )\b(over)?morgen(vroeg|avond|middag|namiddag|ochtend|voormiddag)?\b", tekst.casefold())
+
+
+def zoek_periode_vraag(tekst, nu):
+    """Zoals zoek_periode, voor een vraag. Geeft (periode, uitleg)."""
+    periode = zoek_periode(tekst, nu.date())
+    if periode and nu.hour < NACHT_TOT and noemt_morgen(tekst) and periode[0] > nu.date():
+        # Na middernacht is "morgen" dubbelzinnig: toon beide dagen, met hun datum.
+        return (periode[0] - timedelta(days=1), periode[1]), "Het is na middernacht, dus ik toon beide dagen.\n"
+    return periode, ""
+
+
+SOORT_WOORDEN = (
+    ("School", r"\b(school\w*|les|lessen|lesuren|lesdag|klas\w*)\b"),
+    ("Zelfstandig", r"\b(zelfstandig\w*|klant|klanten|mijn zaak)\b"),
+    ("Privé", r"\b(priv[eé]\w*)\b"),
+)
+
+
+vorige_periode = {}  # per gesprek: (tijdstip, periode) van de vorige agendavraag, voor "en vrijdag?" of "en op school?"
+
+
+def genoemde_agendas(tekst, agendas):
+    """De agenda's die bij naam genoemd worden, zoals in "Jan zijn agenda"."""
+    t = tekst.casefold()
+    over_agenda = re.search(r"\b(agenda|kalender)", t)
+
+    def woorden(naam):
+        return [w for w in re.findall(r"\w+", naam.casefold())
+                if w not in KLEINE_WOORDEN | {"agenda", "agendas", "kalender", "mijn", "onze"} | set(DAGEN)
+                # "op school" gaat over alle schoolagenda's, niet over de ene die toevallig zo heet
+                and not any(re.fullmatch(p, w) for _, p in SOORT_WOORDEN)]
+
+    def staat_er(woord):
+        # "Jans agenda" telt ook. Zonder "agenda" in de vraag moet er "in" of "op" voor staan,
+        # want "wanneer zie ik Jan?" gaat over een persoon.
+        return re.search(rf"\b{'' if over_agenda else '(?:in|op|uit) (?:de |het |mijn )?'}{re.escape(woord)}['’]?s?\b", t)
+
+    volledig = [(len(woorden(a["naam"])), a) for a in agendas
+                if woorden(a["naam"]) and all(re.search(rf"\b{re.escape(w)}", t) for w in woorden(a["naam"]))
+                and any(staat_er(w) for w in woorden(a["naam"]))]
+    if volledig:  # "jan smartschool" gaat voor op "jan"
+        meest = max(n for n, _ in volledig)
+        return [a for n, a in volledig if n == meest]
+    return [a for a in agendas if any(len(w) > 2 and staat_er(w) for w in woorden(a["naam"]))]
+
+
+def antwoord_agenda(tekst, zoek=""):
+    """Beantwoordt een agendavraag met de echte afspraken."""
+    agendas = agendas_zonder_link()
+    if not agendas:
+        return ("Er is nog geen agenda gekoppeld. Open het tabblad Agenda en kies \"Agenda koppelen\".\n\n"
+                + antwoord_taken(tekst))
+    vandaag = date.today()
+    zoek = maak_schoon(zoek, 60)
+    # Alleen zoeken op woorden die de gebruiker zelf gebruikte en die geen dag of agenda zijn.
+    if not zoekwoorden(zoek) or any(w not in tekst.casefold() for w in zoekwoorden(zoek)) \
+            or zoek_periode(zoek, vandaag) \
+            or re.fullmatch(r"(?i)(mijn |de |een )?(agenda\S*|planning|iets|vrij|rooster|week|dag|doen)", zoek):
+        zoek = ""
+    genoemd = genoemde_agendas(tekst, agendas)
+    if genoemd:  # de naam van een agenda is geen zoekwoord
+        namen = " ".join(a["naam"] for a in genoemd).casefold()
+        if all(re.sub(r"['’]?s$", "", w) in namen or w in namen for w in zoekwoorden(zoek)):
+            zoek = ""
+    soort = ""
+    for naam, patroon in () if genoemd else SOORT_WOORDEN:
+        if re.search(patroon, tekst.casefold()):
+            soort = "" if soort else naam
+    if soort and soort not in [a["soort"] for a in agendas]:
+        soort = ""
+    if zoek and any(re.fullmatch(p, zoek.casefold()) for _, p in SOORT_WOORDEN):
+        if soort:
+            zoek = ""
+    periode, uitleg = zoek_periode_vraag(tekst, datetime.now())
+    if not periode and not zoek and re.match(r"(en|ook|of|maar)\b", tekst.casefold()) and time.monotonic() - vorige_periode.get(dit_gesprek(), (-600,))[0] < 600:
+        periode = vorige_periode[dit_gesprek()][1]  # "en in de agenda van Lotte?" gaat over dezelfde dagen
+    if periode:
+        vorige_periode[dit_gesprek()] = (time.monotonic(), periode)
+    alleen = [a["id"] for a in genoemd]
+    eerstvolgende = not periode and re.search(r"\b(eerst)?volgende\b", tekst.casefold())
+    van, tot = periode or (vandaag, vandaag + timedelta(days=AGENDA_VOORUIT if zoek or eerstvolgende else 6))
+    gevonden = zoek_afspraken(van, tot, soort, zoek, alleen)
+    if zoek and not gevonden and periode:
+        # Niets met dat woord: toon dan alles van die dagen, dat is altijd juist.
+        zoek, gevonden = "", zoek_afspraken(van, tot, soort, "", alleen)
+    if not periode:
+        nu = datetime.now().isoformat(" ", "minutes")
+        gevonden = [a for a in gevonden if a["einde"] > nu or a["begin"] >= nu]
+        if eerstvolgende:
+            gevonden = [a for a in gevonden if not a["heledag"]][:1] or gevonden[:1]
+        elif zoek:
+            gevonden = gevonden[:5]
+
+    waar = "je agenda" if not genoemd else "de agenda " + " en ".join(a["naam"] for a in genoemd)
+    waarover = (f" voor {soort}" if soort else "") + (f" met \"{zoek}\"" if zoek else "")
+    wanneer = f"op {noem_dag(van)}" if van == tot else f"van {noem_dag(van)} tot en met {noem_dag(tot)}"
+    if not gevonden:
+        regels = [f"Er staat niets in {waar}{waarover} {wanneer}."]
+    else:
+        regels = []
+        if soort:
+            regels.append(f"Alleen {soort}:")
+        if genoemd:
+            regels.append("Alleen de agenda " + " en ".join(a["naam"] for a in genoemd) + ":")
+        vorige = None
+        for a in gevonden[:MAX_AFSPRAKEN]:
+            # Een afspraak die eerder begon, hoort bij de eerste gevraagde dag.
+            dag = max(date.fromisoformat(a["begin"][:10]), van)
+            if dag != vorige:
+                regels.append(("\n" if regels else "") + noem_dag(dag).capitalize())
+                vorige = dag
+            regels.append(f"- {noem_uren(a)} {a['titel']}" + (f", {a['plaats']}" if a["plaats"] else "")
+                          + f" ({a['agenda']})")
+        if len(gevonden) > MAX_AFSPRAKEN:
+            regels.append(f"\nEn nog {len(gevonden) - MAX_AFSPRAKEN} andere. Vraag een kortere periode.")
+    if tot > vandaag + timedelta(days=AGENDA_VOORUIT) or van < vandaag - timedelta(days=AGENDA_TERUG):
+        regels.append(f"\nLet op: ik bewaar alleen de voorbije {AGENDA_TERUG} en de komende {AGENDA_VOORUIT} dagen.")
+    for a in agendas:
+        if a["fout"]:
+            sinds = f"Dit is de stand van {a['bijgewerkt']}." if a["bijgewerkt"] else "Die afspraken ontbreken hier."
+            regels.append(f"\nLet op: {a['naam']} kon niet bijgewerkt worden. {sinds}")
+    taken = [] if eerstvolgende or genoemd else kies_taken(tekst, van, tot, zoek)
+    if taken:
+        regels += ["\nTaken", *taakregels(taken)]
+    return uitleg + "\n".join(regels)
+
+
+def noem_uren(a):
+    begin_dag, eind_dag = a["begin"][:10], a["einde"][:10]
+    if a["heledag"]:
+        laatste = date.fromisoformat(eind_dag) - timedelta(days=1)
+        if laatste > date.fromisoformat(begin_dag):
+            return f"hele dag, tot en met {laatste.day} {MAANDEN[laatste.month - 1]}:"
+        return "hele dag:"
+    if a["begin"] == a["einde"]:
+        return a["begin"][11:]
+    if begin_dag == eind_dag or a["einde"][11:] == "00:00" and date.fromisoformat(eind_dag) - date.fromisoformat(begin_dag) == timedelta(days=1):
+        return f"{a['begin'][11:]}-{a['einde'][11:]}"
+    b, e = date.fromisoformat(begin_dag), date.fromisoformat(eind_dag)
+    return f"{b.day}/{b.month} {a['begin'][11:]} tot {e.day}/{e.month} {a['einde'][11:]}"
+
+
+ALLEEN_LEZEN = ("Ik kan je agenda's voorlopig alleen lezen, dus ik heb niets toegevoegd of gewijzigd. "
+                "Zet de afspraak zelf in je agenda, dan zie ik ze bij de volgende keer bijwerken. "
+                "Een herinnering kan ik wel maken: zeg bijvoorbeeld \"herinner me morgen om 14 uur aan de leverancier\".")
+
+
+# ---------------------------------------------------------------- 5. Taken en herinneringen
+#
+# De AI herkent de taak en de woorden over het tijdstip. Dit deel rekent de datum en het
+# uur zelf uit en meldt altijd terug wat er bewaard is. Taken gaan nooit naar de cloud.
+
+MELDING_BESTAND = Path(os.environ.get("ASSISTENT_MELDINGEN", MAP / "meldingen.json"))
+NTFY_URL = "https://ntfy.sh/"
+STANDAARD_UUR = "08:00"  # herinnering op een dag zonder uur
+MAX_POGINGEN = 60  # een per minuut, als het internet even weg is
+
+TAAK_SOORTEN = ("nieuw", "klaar", "verzetten", "verwijderen")
+GETALLEN = {w: i for i, w in enumerate(
+    "nul een twee drie vier vijf zes zeven acht negen tien elf twaalf".split())}
+GETALLEN |= {"één": 1, "vijftien": 15, "twintig": 20, "dertig": 30, "veertig": 40, "vijfenveertig": 45}
+GETAL = r"(\d{1,3}|" + "|".join(sorted(GETALLEN, key=len, reverse=True)) + ")"
+
+melding_fout = ""  # laatste probleem met meldingen, voor op de pagina
+
+
+def getal(woord):
+    return GETALLEN[woord] if woord in GETALLEN else int(woord)
+
+
+def zoek_uur(tekst):
+    """Leest een uur uit de tekst. Geeft (uur, minuut, zeker) of None."""
+    t = tekst.casefold()
+    avond = re.search(r"avond", t)
+    middag = re.search(r"middag", t) and "voormiddag" not in t
+    ochtend = re.search(r"ochtend|voormiddag|vanmorgen|morgenvroeg|dagmorgen|['’]s morgens|vroeg|nacht|(elke|iedere) morgen", t)
+    uur = minuut = None
+    g = re.search(rf"\b(half|kwart over|kwart voor) {GETAL}\b", t)
+    if g:
+        basis = getal(g[2])
+        uur, minuut = {"half": (basis - 1, 30), "kwart over": (basis, 15), "kwart voor": (basis - 1, 45)}[g[1]]
+        if uur == 0:
+            uur = 12
+    if uur is None:
+        g = re.search(r"\b(\d{1,2}) ?(?:[:.uh]|uur) ?(\d{2})\b", t)
+        if g and int(g[2]) < 60:
+            uur, minuut = int(g[1]), int(g[2])
+    if uur is None:
+        g = re.search(rf"\b{GETAL} ?(?:uur|u)\b", t) or re.search(r"\b(?:om|rond|tegen) (\d{1,2})\b(?! ?[/-]| ?\w)", t)
+        if g:
+            uur, minuut = getal(g[1]), 0
+    if uur is None:
+        for patroon, vast in ((r"namiddag", 14), (r"voormiddag|ochtend|morgenvroeg|vanmorgen|dagmorgen", 8),
+                              (r"avond", 19), (r"middag", 12)):
+            if re.search(patroon, t):
+                return vast, 0, True
+        return None
+    if uur > 24:
+        return None
+    uur %= 24
+    zeker = uur > 12 or bool(avond or middag or ochtend)
+    if avond and 5 <= uur < 12 or middag and 1 <= uur <= 6:
+        uur += 12
+    elif not ochtend and 1 <= uur <= 6:
+        uur += 12  # "om 3 uur" is bijna altijd 's namiddags
+        zeker = True
+    return uur, minuut, zeker
+
+
+def zoek_herhaling(tekst):
+    t = tekst.casefold()
+    if re.search(r"\b(elke|iedere) (werkdag|weekdag|schooldag)\b", t):
+        return "werkdag"
+    if re.search(r"\b(elke|iedere) (dag|avond|ochtend|morgen|middag|namiddag|voormiddag)\b|\bdagelijks\b", t):
+        return "dag"
+    if re.search(rf"\b(elke|iedere) (week|{'|'.join(DAGEN)})\w*\b|\bwekelijks\b", t):
+        return "week"
+    if re.search(r"\b(elke|iedere) maand\b|\bmaandelijks\b", t):
+        return "maand"
+    return ""
+
+
+def lees_wanneer(tekst, nu):
+    """Geeft (dag of None, 'UU:MM' of '', herhaling) voor woorden als 'morgen om 9 uur'."""
+    t = tekst.casefold()
+    herhaling = zoek_herhaling(t)
+    g = re.search(rf"\b(?:over|binnen) (?:{GETAL} )?(half ?uur|kwartier|minuut|minuten|min|uur|uren|dag|dagen|week|weken|maand|maanden)\b(?: en half)?", t)
+    if g and not re.search(r"\bkwart over\b", t[max(0, g.start() - 6):g.end()]):
+        n, eenheid = getal(g[1]) if g[1] else 1, g[2]
+        minuten = {"kwartier": 15, "min": 1, "minuut": 1, "minuten": 1, "uur": 60, "uren": 60}.get(eenheid)
+        if eenheid.startswith("half"):
+            minuten = 30
+        if minuten:
+            moment = nu + timedelta(minutes=n * minuten)
+            return moment.date(), moment.strftime("%H:%M"), herhaling
+        if eenheid.startswith("maand"):
+            dag = volgende_dag(nu.date(), "maand", nu.day, nu.date())
+            for _ in range(n - 1):
+                dag = volgende_dag(dag, "maand", nu.day, dag)
+        else:
+            dag = nu.date() + timedelta(days=n * (7 if eenheid.startswith("we") else 1))
+        tijd = zoek_uur(t)
+        return dag, f"{tijd[0]:02}:{tijd[1]:02}" if tijd else "", herhaling
+
+    # "elke morgen" en "'s morgens" zijn geen "morgen"
+    zonder = re.sub(r"\b(elke|iedere) (morgen|avond|ochtend|middag|namiddag|voormiddag|dag|week|maand|werkdag)\b|['’]s morgens", " ", t)
+    periode = zoek_periode(zonder, nu.date())
+    dag = None
+    if periode and nu.hour < NACHT_TOT and noemt_morgen(zonder) \
+            and not zoek_periode(re.sub(r"\b(over)?morgen\w*", " ", zonder), nu.date()):
+        # Na middernacht: "morgen" is de dag die nog moet beginnen, tenzij dat uur al voorbij is.
+        eerder, tijd = periode[0] - timedelta(days=1), zoek_uur(t)
+        if eerder > nu.date() or not tijd or tijd[:2] > (nu.hour, nu.minute):
+            periode = (eerder, eerder)
+    if periode:
+        dag = periode[1] if re.search(r"\bdeze (week|maand)\b", t) and periode[0] != periode[1] else periode[0]
+    tijd = zoek_uur(t)
+    if re.search(r"\bstraks\b", t) and not tijd:
+        moment = nu + timedelta(hours=1)
+        return moment.date(), moment.strftime("%H:%M"), herhaling
+    if herhaling and not dag:
+        dag = nu.date()
+        while herhaling == "werkdag" and dag.weekday() > 4:
+            dag += timedelta(days=1)
+    if not tijd:
+        return dag, "", herhaling
+    uur, minuut, zeker = tijd
+    gekozen = dag or nu.date()
+    moment = datetime.combine(gekozen, datetime.min.time()).replace(hour=uur, minute=minuut)
+    if moment <= nu and gekozen == nu.date():
+        if not zeker and not herhaling and not any(d in t for d in DAGEN) and uur < 12 and moment + timedelta(hours=12) > nu:
+            moment += timedelta(hours=12)  # het is 15 uur en je zegt "om 8 uur"
+        elif herhaling:
+            moment = datetime.combine(volgende_dag(gekozen, herhaling, gekozen.day, gekozen), moment.time())
+        elif not dag:
+            moment += timedelta(days=1)
+        elif any(d in t for d in DAGEN):
+            moment += timedelta(days=7)
+    return moment.date(), moment.strftime("%H:%M"), herhaling
+
+
+def volgende_dag(dag, herhaling, dagnummer, na):
+    """De eerste herhaling na de dag 'na'. Dagnummer bewaart bv. de 31e van de maand."""
+    if herhaling == "maand":
+        jaar, maand = na.year, na.month
+        while True:
+            kandidaat = date(jaar, maand, min(dagnummer, calendar.monthrange(jaar, maand)[1]))
+            if kandidaat > na:
+                return kandidaat
+            jaar, maand = jaar + maand // 12, maand % 12 + 1
+    if herhaling == "week":
+        return na + timedelta(days=(dag - na).days % 7 or 7)
+    volgende = na + timedelta(days=1)
+    while herhaling == "werkdag" and volgende.weekday() > 4:
+        volgende += timedelta(days=1)
+    return volgende
+
+
+HERHALING_TEKST = {"dag": "elke dag", "werkdag": "elke werkdag", "week": "elke week", "maand": "elke maand"}
+
+
+def noem_moment(taak):
+    delen = []
+    if taak["dag"]:
+        dag, vandaag = date.fromisoformat(taak["dag"]), date.today()
+        if datetime.now().hour < NACHT_TOT:  # na middernacht zou "morgen" verwarren
+            delen.append(("vandaag, " if dag == vandaag else "") + noem_dag(dag))
+        else:
+            delen.append({0: "vandaag", 1: "morgen"}.get((dag - vandaag).days, noem_dag(dag)))
+    if taak["uur"]:
+        delen.append(f"om {taak['uur']}")
+    if taak["herhaling"]:
+        delen.append(f"({HERHALING_TEKST[taak['herhaling']]})")
+    return " ".join(delen)
+
+
+def lees_taken(ook_klaar=False):
+    with db_slot:
+        rijen = db.execute(
+            "SELECT * FROM taken WHERE klaar = 0 OR ? ORDER BY klaar, dag = '', dag, uur = '', uur, id", (ook_klaar,)
+        ).fetchall()
+    return [dict(r) for r in rijen]
+
+
+def zoek_taak(naam):
+    """Geeft (taak of None, lijst met twijfelgevallen) onder de open taken."""
+    taken = lees_taken()
+    exact = [t for t in taken if t["titel"].casefold() == naam.casefold()]
+    if exact:
+        return exact[0], []
+    woorden = zoekwoorden(naam)
+    raak = [t for t in taken if woorden and all(w in t["titel"].casefold() for w in woorden)]
+    if not raak:
+        raak = [t for t in taken if any(len(w) > 3 and w in t["titel"].casefold() for w in woorden)]
+    return (raak[0], []) if len(raak) == 1 else (None, [t["titel"] for t in raak])
+
+
+def voer_taak_uit(actie, bericht, enige):
+    """Voert een taakactie van de AI uit. Geeft {'ok': bool, 'tekst': str}."""
+    with db_slot, db:
+        try:
+            ok, tekst = _voer_taak_uit(actie, bericht, enige, datetime.now().replace(second=0, microsecond=0))
+        except (ValueError, OverflowError):
+            ok, tekst = False, "Dat tijdstip begreep ik niet. Er is niets gewijzigd."
+        _log("ai", actie, tekst)
+    return {"ok": ok, "tekst": tekst}
+
+
+def _voer_taak_uit(actie, bericht, enige, nu):
+    if not isinstance(actie, dict) or actie.get("soort") not in TAAK_SOORTEN:
+        return False, "Onbekende actie overgeslagen"
+    soort, titel = actie["soort"], maak_schoon(actie.get("taak"), 120)
+    wanneer = maak_schoon(actie.get("wanneer"), 80)
+    if wanneer.casefold() not in bericht.casefold():
+        wanneer = ""
+    dag, uur, herhaling = lees_wanneer(wanneer, nu) if wanneer else (None, "", "")
+    if enige:
+        # De AI laat soms een stuk van het tijdstip weg: vul aan uit het hele bericht.
+        dag2, uur2, herhaling2 = lees_wanneer(bericht, nu)
+        if not dag and not uur:
+            dag, uur, herhaling = dag2, uur2, herhaling2
+        elif not uur and uur2:
+            dag, uur, _ = lees_wanneer(f"{wanneer} om {uur2}", nu)
+        herhaling = herhaling or herhaling2
+    if titel and not is_genoemd(titel, bericht):
+        return False, f"Ik begreep niet goed welke taak je bedoelt ({titel}). Er is niets gewijzigd."
+
+    if soort == "nieuw":
+        if not titel:
+            return False, "Welke taak bedoel je? Er is niets bewaard."
+        return bewaar_taak(titel, dag, uur, herhaling, bericht, nu)
+
+    if titel:
+        taak, twijfel = zoek_taak(titel)
+    else:  # "herinner me er over 10 minuten nog eens aan"
+        rij = db.execute("SELECT * FROM taken WHERE klaar = 0 AND gemeld != '' ORDER BY gemeld DESC LIMIT 1").fetchone()
+        taak, twijfel = dict(rij) if rij else None, []
+        if soort == "verwijderen" or not taak:
+            return False, "Welke taak bedoel je? Er is niets gewijzigd."
+    if not taak:
+        if twijfel:
+            return False, f"Welke taak bedoel je: {', '.join(twijfel)}?"
+        return False, f"Geen open taak gevonden: {titel}"
+    if soort == "verwijderen":
+        db.execute("DELETE FROM taken WHERE id = ?", (taak["id"],))
+        return True, f"Taak verwijderd: {taak['titel']}"
+    if soort == "klaar":
+        return True, vink_taak(taak["id"], True)
+    if not dag and not uur:
+        return False, f"Naar wanneer mag ik \"{taak['titel']}\" verzetten?"
+    if not uur and taak["uur"]:
+        uur = taak["uur"]
+    return bewaar_taak(taak["titel"], dag, uur, herhaling or taak["herhaling"], bericht, nu)
+
+
+def bewaar_taak(titel, dag, uur, herhaling, bericht, nu):
+    """Maakt een taak, of past de open taak met dezelfde naam aan."""
+    # Het tijdstip hoort niet in de naam: "lesvoorbereiding tegen donderdag" wordt "lesvoorbereiding".
+    titel = re.sub(rf"(?i)(?<=\w)\s+(tegen|op|voor)\s+(vandaag|morgen|overmorgen|{'|'.join(DAGEN)})$", "", titel)
+    titel = titel[0].upper() + titel[1:]
+    wil_melding = bool(uur) or bool(re.search(r"herinner|verwittig|waarschuw|meld |vergeet|seintje", bericht.casefold()))
+    if wil_melding and dag and not uur:
+        uur = STANDAARD_UUR
+        if dag == nu.date() and nu.strftime("%H:%M") >= uur:
+            later = nu + timedelta(hours=1)
+            dag, uur = later.date(), later.strftime("%H:%M")
+    herinner = f"{dag} {uur}" if dag and uur else ""
+    if dag and (dag < nu.date() or herinner and herinner <= nu.isoformat(" ", "minutes")):
+        return False, f"Dat moment is al voorbij ({noem_dag(dag)}{' om ' + uur if uur else ''}). Er is niets bewaard."
+    soort = next((n for n, p in SOORT_WOORDEN if re.search(p, bericht.casefold())), "")
+    velden = {"titel": titel, "dag": dag.isoformat() if dag else "", "uur": uur, "herhaling": herhaling,
+              "dagnummer": dag.day if dag else 0, "herinner": herinner, "soort": soort}
+    bestaat = next((t for t in lees_taken() if t["titel"].casefold() == titel.casefold()), None)
+    if bestaat:
+        velden.update(id=bestaat["id"], soort=soort or bestaat["soort"])
+        if not dag:
+            return True, f"Die taak had je al: {titel} {noem_moment(bestaat)}".strip()
+        db.execute("UPDATE taken SET dag=:dag, uur=:uur, herhaling=:herhaling, dagnummer=:dagnummer, "
+                   "herinner=:herinner, soort=:soort WHERE id=:id", velden)
+    else:
+        db.execute("INSERT INTO taken (titel, dag, uur, herhaling, dagnummer, herinner, soort) "
+                   "VALUES (:titel, :dag, :uur, :herhaling, :dagnummer, :herinner, :soort)", velden)
+    if herinner:
+        return True, f"Ik herinner je {noem_moment(velden)}: {titel}"
+    tekst = f"Taak bewaard: {titel}" + (f", tegen {noem_moment(velden)}" if dag else "")
+    if wil_melding:
+        tekst += ". Wanneer mag ik je eraan herinneren?"
+    return True, tekst
+
+
+def taak_op_dag(titel, dag, soort):
+    """Een taak vanuit de agenda, zonder herinnering. Geeft een foutmelding of ''."""
+    titel = maak_schoon(titel, 120)
+    if not titel:
+        return "Welke taak wil je bewaren?"
+    with db_slot, db:
+        db.execute("INSERT INTO taken (titel, dag, dagnummer, soort) VALUES (?, ?, ?, ?)",
+                   (titel[0].upper() + titel[1:], dag.isoformat(), dag.day, soort if soort in AGENDA_SOORTEN else ""))
+    return ""
+
+
+def agenda_tussen(van, tot):
+    """Afspraken en taken voor het dag-, week- of maandoverzicht."""
+    return {
+        "afspraken": [{**a, "uren": noem_uren(a).rstrip(":")} for a in zoek_afspraken(van, tot)],
+        "taken": [{"id": t["id"], "titel": t["titel"], "dag": t["dag"], "uur": t["uur"], "soort": t["soort"], "klaar": t["klaar"]}
+                  for t in lees_taken(ook_klaar=True) if str(van) <= t["dag"] <= str(tot)],
+    }
+
+
+def vink_taak(taak_id, klaar):
+    """Afgewerkt of toch niet. Een herhalende taak schuift door naar de volgende keer."""
+    with db_slot, db:
+        rij = db.execute("SELECT * FROM taken WHERE id = ?", (taak_id,)).fetchone()
+        if not rij:
+            return "Die taak bestaat niet meer"
+        if klaar and rij["herhaling"] and rij["dag"]:
+            dag = date.fromisoformat(rij["dag"])
+            nieuw = volgende_dag(dag, rij["herhaling"], rij["dagnummer"], max(dag, date.today()))
+            db.execute("UPDATE taken SET dag = ?, herinner = ? WHERE id = ?",
+                       (str(nieuw), f"{nieuw} {rij['uur']}" if rij["uur"] else "", taak_id))
+            return f"Afgewerkt: {rij['titel']}. Volgende keer: {noem_dag(nieuw)}"
+        db.execute("UPDATE taken SET klaar = ? WHERE id = ?", (1 if klaar else 0, taak_id))
+        return f"Afgewerkt: {rij['titel']}"
+
+
+def taakregels(taken):
+    vandaag = date.today().isoformat()
+    return [f"- {t['titel']}" + (f", {noem_moment(t)}" if t["dag"] else "")
+            + (" (te laat)" if t["dag"] and t["dag"] < vandaag else "") for t in taken]
+
+
+def kies_taken(tekst, van=None, tot=None, zoek=""):
+    """Open taken die bij de vraag passen. Wat te laat is, hoort bij vandaag."""
+    soort = next((n for n, p in SOORT_WOORDEN if re.search(p, tekst.casefold())), "")
+    return [
+        t for t in lees_taken()
+        if (not soort or t["soort"] == soort)
+        and (not zoek or all(w in t["titel"].casefold() for w in zoekwoorden(zoek)))
+        and (tot is None or t["dag"] and t["dag"] <= str(tot) and (t["dag"] >= str(van) or van <= date.today()))
+    ]
+
+
+def antwoord_taken(tekst):
+    periode, _ = zoek_periode_vraag(tekst, datetime.now())
+    taken = kies_taken(tekst, *(periode or ()))
+    if taken:
+        return "Je open taken:\n" + "\n".join(taakregels(taken))
+    return "Je hebt geen open taken" + (" voor die periode." if periode else ".")
+
+
+# --- Meldingen ---
+
+
+def lees_meldingen():
+    """Instellingen voor meldingen op de telefoon, of None als ze uit staan."""
+    try:
+        m = json.loads(MELDING_BESTAND.read_text(encoding="utf-8"))
+        return m if re.fullmatch(r"[\w-]{10,64}", m["kanaal"]) else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def zet_meldingen(aan, toon_taak):
+    global melding_fout
+    melding_fout = ""
+    if not aan:
+        MELDING_BESTAND.unlink(missing_ok=True)
+        return
+    m = lees_meldingen()
+    if not m:  # een geheime naam die niemand kan raden
+        tekens = "abcdefghjkmnpqrstuvwxyz23456789"
+        m = {"kanaal": "assistent-" + "-".join("".join(secrets.choice(tekens) for _ in range(4)) for _ in range(4))}
+    schrijf_geheim(MELDING_BESTAND, {**m, "toon_taak": bool(toon_taak)})
+
+
+def stuur_melding(titel):
+    """Stuurt een melding via ntfy. Geeft '' of een foutmelding."""
+    m = lees_meldingen()
+    if not m:
+        return ""
+    open_tonen = m.get("toon_taak") and not is_prive({}, titel)
+    verzoek = urllib.request.Request(NTFY_URL, data=json.dumps({
+        "topic": m["kanaal"], "title": "Herinnering", "priority": 4, "tags": ["alarm_clock"],
+        "message": titel if open_tonen else "Open je assistent om te zien waarover het gaat.",
+    }).encode(), headers={"Content-Type": "application/json", "User-Agent": "assistent/1.0"})
+    try:
+        with urllib.request.urlopen(verzoek, timeout=20):
+            return ""
+    except urllib.error.HTTPError as fout:
+        return "De meldingendienst heeft zijn limiet bereikt." if fout.code == 429 else f"De meldingendienst gaf fout {fout.code}."
+    except (OSError, http.client.HTTPException):
+        return "De meldingendienst is niet bereikbaar."
+
+
+def controleer_herinneringen(nu=None):
+    """Zet herinneringen waarvan het uur gekomen is in de chat en in de wachtrij."""
+    nu = nu or datetime.now()
+    grens = nu.isoformat(" ", "minutes")
+    with db_slot, db:
+        rijen = db.execute("SELECT * FROM taken WHERE klaar = 0 AND herinner != '' AND herinner <= ? ORDER BY herinner",
+                           (grens,)).fetchall()
+        for rij in rijen:
+            tekst = f"⏰ {rij['titel']}"
+            if nu - datetime.fromisoformat(rij["herinner"]) > timedelta(minutes=10):
+                # De assistent stond uit: meld het alsnog, maar zeg het erbij.
+                moment = datetime.fromisoformat(rij["herinner"])
+                tekst += f"\nDeze had moeten komen op {noem_dag(moment.date())} om {moment:%H:%M}, maar toen draaide ik niet."
+            volgende = ""
+            if rij["herhaling"]:
+                volgende = f"{volgende_dag(date.fromisoformat(rij['dag']), rij['herhaling'], rij['dagnummer'], nu.date())} {rij['uur']}"
+            db.execute("UPDATE taken SET herinner = ?, gemeld = ? WHERE id = ?",
+                       (volgende, nu.isoformat(" ", "seconds"), rij["id"]))
+            db.execute("INSERT INTO berichten (rol, tekst, bron) VALUES ('herinnering', ?, 'agenda')", (tekst,))
+            if lees_meldingen():
+                db.execute("INSERT INTO wachtrij (titel) VALUES (?)", (rij["titel"],))
+    return len(rijen)
+
+
+def verstuur_wachtrij():
+    global melding_fout
+    with db_slot:
+        rijen = db.execute("SELECT * FROM wachtrij ORDER BY id").fetchall()
+    for rij in rijen:
+        fout = stuur_melding(rij["titel"])
+        melding_fout = fout
+        with db_slot, db:
+            if not fout or rij["pogingen"] + 1 >= MAX_POGINGEN:
+                db.execute("DELETE FROM wachtrij WHERE id = ?", (rij["id"],))
+            else:
+                db.execute("UPDATE wachtrij SET pogingen = pogingen + 1 WHERE id = ?", (rij["id"],))
+        if fout:
+            return False
+    return True
+
+
+def herinner_lus():
+    wacht_tot = 0
+    while True:
+        try:
+            if controleer_herinneringen():
+                wacht_tot = 0
+            if time.time() >= wacht_tot and not verstuur_wachtrij():
+                wacht_tot = time.time() + 60
+        except Exception as fout:  # deze lus mag nooit stoppen
+            print(f"Herinneringen: {type(fout).__name__}", flush=True)
+        time.sleep(5)
+
+
+# --- Geheugen ---
+#
+# Dingen die de gebruiker over zichzelf vertelt en die blijven gelden. Elk feit is een
+# gewone zin die de gebruiker kan nalezen en wissen. Het geheugen gaat alleen naar de
+# cloud als de gebruiker dat zelf aanzet.
+
+FEIT_SOORTEN = ("nieuw", "aanpassen", "vergeten")
+MAX_FEITEN = 300
+MAX_FEIT = 250  # tekens
+GEHEUGEN_RUIMTE = 1800  # tekens die meegaan naar het model
+GEEN_WACHTWOORD = "Wachtwoorden en codes onthoud ik niet. Zet die in een wachtwoordbeheerder."
+VULWOORDEN = KLEINE_WOORDEN | set(
+    "heb hebt heeft hebben ben bent zijn was wat wie waar wanneer hoe welke moet moeten kan kun wil mij me voor met aan "
+    "naar bij om uur onthoud onthouden vergeet niet mag maar altijd vaste jouw jij over als dan daar dit deze wel geen "
+    "vandaag morgen week weet nog agenda planning afspraak afspraken staat doe doen gaat gaan heet".split())
+
+
+def lees_feiten():
+    with db_slot:
+        return [dict(rij) for rij in db.execute("SELECT id, tekst FROM geheugen ORDER BY id")]
+
+
+def kernwoorden(tekst):
+    return set(re.findall(r"\w{3,}|\d+", tekst.casefold())) - VULWOORDEN
+
+
+def lijkt_op(a, b):
+    """Hoeveel kernwoorden van a ook in b staan (les ~ lessen)."""
+    return sum(any(x == y or min(len(x), len(y)) >= 4 and len(os.path.commonprefix([x, y])) >= max(4, min(len(x), len(y)) - 1)
+                   for y in b) for x in a)
+
+
+def passende_feiten(tekst):
+    """Feiten die een kernwoord met deze tekst delen, beste eerst."""
+    woorden = kernwoorden(tekst)
+    punten = [(lijkt_op(kernwoorden(f["tekst"]), woorden), f) for f in lees_feiten()]
+    return [f for p, f in sorted(punten, key=lambda x: -x[0]) if p]
+
+
+def kies_feiten(tekst):
+    """Alles als het past, anders eerst wat bij de vraag past en dan het nieuwste."""
+    feiten = lees_feiten()
+    if sum(len(f["tekst"]) + 6 for f in feiten) <= GEHEUGEN_RUIMTE:
+        return feiten
+    gekozen, ruimte = [], GEHEUGEN_RUIMTE
+    for f in passende_feiten(tekst)[:15] + feiten[::-1]:
+        if f not in gekozen and ruimte >= len(f["tekst"]) + 6:
+            gekozen.append(f)
+            ruimte -= len(f["tekst"]) + 6
+    return sorted(gekozen, key=lambda f: f["id"])
+
+
+def uit_geheugen(tekst):
+    """Lijkt deze tekst op iets uit het geheugen? Dan mag hij niet zomaar naar de cloud."""
+    woorden = kernwoorden(tekst)
+    return any(lijkt_op(kern, woorden) >= min(2, len(kern)) for kern in
+               (kernwoorden(f["tekst"]) for f in lees_feiten()) if kern)
+
+
+def maak_feit(feit, bericht, oud=""):
+    """Het feit zoals de AI het verwoordt, of de eigen woorden van de gebruiker als de AI iets verzint."""
+    def met_cijfer(tekst):  # uren, klassen zoals 3A, nummers
+        return set(re.findall(r"\w*\d\w*", tekst.casefold()))
+
+    feit = maak_schoon(feit, MAX_FEIT)
+    kern, gezegd = kernwoorden(feit), met_cijfer(bericht)
+    klopt = (kern and lijkt_op(kern, kernwoorden(f"{bericht} {oud}")) >= .6 * len(kern)
+             and met_cijfer(feit) <= gezegd | met_cijfer(oud) and (oud or gezegd <= met_cijfer(feit)))
+    if not klopt:
+        feit = maak_schoon(re.sub(r"(?i)^\W*(kun je |wil je )?(onthoud|noteer|weet)( je)?( even| goed| alsjeblieft| ook)*( dat\b)?", "", bericht), MAX_FEIT)
+    return feit[:1].upper() + feit[1:]
+
+
+def zoek_feit(tekst, nummer=0):
+    """Het feit dat het best bij deze tekst past, of None bij twijfel. Het nummer van de AI beslist alleen bij gelijke stand."""
+    woorden = kernwoorden(tekst)
+    punten = [(lijkt_op(kern, woorden), f["id"] == nummer, f) for f in lees_feiten() for kern in [kernwoorden(f["tekst"])]
+              if kern and lijkt_op(kern, woorden) >= min(2, len(kern))]
+    punten.sort(key=lambda x: x[:2], reverse=True)
+    if not punten or len(punten) > 1 and punten[0][:2] == punten[1][:2]:
+        return None
+    return punten[0][2]
+
+
+def vraagt_eigen_feit(tekst):
+    """Vraagt de gebruiker naar iets dat al in het geheugen staat? ("hoe drink ik mijn koffie?")"""
+    kern = kernwoorden(tekst)
+    return bool(kern) and re.search(r"(?i)\b(ik|mijn|mij|me)\b", tekst) is not None and any(
+        lijkt_op(kern, kernwoorden(f["tekst"])) >= max(1, .6 * len(kern)) for f in lees_feiten())
+
+
+def bewaar_feit(tekst, nummer=None):
+    """Bewaart of vervangt een feit. Geeft (gelukt, tekst)."""
+    if not tekst:
+        return False, "Wat moet ik onthouden?"
+    if is_prive(lees_cloud() or {}, tekst) or re.search(r"(?i)\b(pin|puk|cvc|cvv)\b", tekst):
+        return False, GEEN_WACHTWOORD
+    with db_slot, db:
+        feiten = lees_feiten()
+        if any(f["tekst"].casefold() == tekst.casefold() for f in feiten):
+            return True, f"Dat wist ik al: {tekst}"
+        oud = next((f for f in feiten if f["id"] == nummer), None)
+        if oud:
+            db.execute("UPDATE geheugen SET tekst = ? WHERE id = ?", (tekst, nummer))
+            return True, f"Aangepast in mijn geheugen: {tekst} (was: {oud['tekst']})"
+        if len(feiten) >= MAX_FEITEN:
+            return False, "Mijn geheugen zit vol. Wis eerst iets bij Instellingen."
+        db.execute("INSERT INTO geheugen (tekst) VALUES (?)", (tekst,))
+    return True, f"Onthouden: {tekst}"
+
+
+def wis_feit(nummer):
+    with db_slot, db:
+        db.execute("DELETE FROM geheugen WHERE id = ?", (nummer,))
+
+
+def voer_feit_uit(actie, bericht, enige):
+    """Controleert en voert een geheugenactie van de AI uit."""
+    ok, tekst = _voer_feit_uit(actie if isinstance(actie, dict) else {}, bericht, enige)
+    with db_slot, db:
+        _log("ai", actie if ok else {"soort": "geheugen"}, tekst)
+    return {"ok": ok, "tekst": tekst}
+
+
+def _voer_feit_uit(actie, bericht, enige):
+    soort, nummer = actie.get("soort"), actie.get("nummer")
+    if is_prive(lees_cloud() or {}, bericht):
+        return False, GEEN_WACHTWOORD
+    if soort not in FEIT_SOORTEN:
+        return False, "Dat begreep ik niet."
+    if re.match(r"(?i)\W*(je mag |mag je )?(vergeet|vergeten|wis)\b(?! niet)", bericht):
+        soort = "vergeten"
+    if soort == "nieuw":
+        return bewaar_feit(maak_feit(actie.get("feit"), bericht) if enige else maak_schoon(actie.get("feit"), MAX_FEIT))
+    feit = zoek_feit(bericht, nummer)
+    if not feit and enige and not kernwoorden(bericht):
+        # "Vergeet dat maar": dan ging het vorige bericht erover.
+        feit = zoek_feit(" ".join(b["tekst"] for b in lees_berichten(3)), nummer)
+    if soort == "vergeten":
+        if not feit:
+            return False, "Wat mag ik precies vergeten? Je kunt het ook zelf wissen bij Instellingen."
+        wis_feit(feit["id"])
+        return True, f"Vergeten: {feit['tekst']}"
+    tekst = maak_feit(actie.get("feit"), bericht, feit["tekst"] if feit else "")
+    return bewaar_feit(tekst, feit["id"] if feit else None)
+
+
+def als_taak(actie, bericht):
+    """"Onthoud dat ik vrijdag brood moet meenemen" is een taak. Geeft de taakactie, of None als het een feit is."""
+    klein = bericht.casefold()
+    if (not isinstance(actie, dict) or actie.get("soort") != "nieuw" or not re.search(r"\bmoet\b", klein)
+            or re.search(r"\b(elke|elk|iedere|ieder|altijd|telkens|steeds|op \w+dag)\b", klein)
+            or not zoek_periode(bericht, date.today())):
+        return None
+    titel = re.sub(r"(?i)\b(ik|moet|nog|vandaag|morgen|overmorgen|straks|vanavond|(maan|dins|woens|donder|vrij|zater|zon)dag"
+                   r"|(om )?\d{1,2}([.:]\d\d)? uur|volgende week)\b", " ", maak_schoon(actie.get("feit"), MAX_FEIT))
+    titel = maak_schoon(titel, 80)
+    return {"soort": "nieuw", "taak": titel, "wanneer": bericht} if titel else None
+
+
+def antwoord_geheugen(tekst=""):
+    """Alles, of alleen wat bij de vraag past ("hoe heet mijn dochter?")."""
+    passend = passende_feiten(tekst)
+    if passend:
+        return "Dit weet ik daarover:\n" + "\n".join(f"- {f['tekst']}" for f in passend[:8])
+    feiten = lees_feiten()
+    if not feiten:
+        return 'Ik heb nog niets over je onthouden. Zeg bijvoorbeeld: "Onthoud dat ik op maandag om 8.30 uur les geef."'
+    over = f"\n… en nog {len(feiten) - 40}, zie Instellingen." if len(feiten) > 40 else ""
+    kop = "Daar vind ik niets over in mijn geheugen. Dit weet ik wel:\n" if re.search(r"(?i)\bmijn\b", tekst) else "Dit heb ik onthouden:\n"
+    return kop + "\n".join(f"- {f['tekst']}" for f in feiten[-40:]) + over
+
+
+def geheugen_bij_agenda(tekst):
+    """Een agendavraag kan ook iets raken wat je me vertelde, zoals een vast lesuur."""
+    feiten = passende_feiten(tekst)[:3]
+    return "\n\nUit mijn geheugen:\n" + "\n".join(f"- {f['tekst']}" for f in feiten) if feiten else ""
+
+
+# ---------------------------------------------------------------- 6. AI
+#
+# De lokale AI leest elk bericht eerst en beslist zelf: eenvoudig handelt ze zelf af,
+# moeilijk gaat naar de cloud. Is er geen cloud ingesteld, is de maandlimiet bereikt,
+# bevat het bericht prive-woorden of valt het internet weg, dan antwoordt de lokale AI.
+
+SYSTEEM = """Je bent de persoonlijke assistent van de gebruiker. Je spreekt Nederlands (Vlaanderen), kort en vriendelijk.
+Je beheert de boodschappenlijst en beantwoordt ook gewone vragen, bijvoorbeeld over koken of algemene kennis. Budget bestaat nog niet: zeg dat eerlijk als ernaar gevraagd wordt.
+
+Je antwoordt altijd met JSON:
+- "bedoeling": "wijzigen" als de gebruiker iets aan de lijst wil veranderen, anders "vraag".
+- "acties": de wijzigingen aan de lijst. Bij "vraag" altijd [].
+- "antwoord": een kort en volledig antwoord voor de gebruiker.
+
+Elke actie heeft:
+- "soort":
+  "toevoegen" = op de lijst zetten, terug op de lijst zetten, of de hoeveelheid aanpassen. Ook als iets op of bijna op is.
+  "verwijderen" = van de lijst halen, eraf doen, schrappen, niet meer nodig.
+  "afvinken" = al gekocht, al in huis of al in de kar.
+- "product": alleen de productnaam, zonder hoeveelheid.
+- "hoeveelheid": zoals gezegd, bijvoorbeeld "2 liter", of "" als er geen gezegd is.
+
+Regels:
+- Maak een aparte actie per product.
+- Voer alleen de nieuwste vraag uit, niet opnieuw wat eerder al gevraagd is.
+- Verwijder of wijzig nooit producten die de gebruiker niet noemt.
+- Noemt de gebruiker een gerecht, voeg dan elk ingrediënt toe dat nodig is en laat de rest van de lijst staan.
+- Verzin geen producten die de gebruiker niet bedoelt.
+
+Voorbeelden:
+"zet twee liter melk en zes eieren op mijn lijst" -> {"bedoeling":"wijzigen","acties":[{"soort":"toevoegen","product":"melk","hoeveelheid":"2 liter"},{"soort":"toevoegen","product":"eieren","hoeveelheid":"6"}],"antwoord":"Staat erop."}
+"doe de rijst er maar af" -> {"bedoeling":"wijzigen","acties":[{"soort":"verwijderen","product":"rijst","hoeveelheid":""}],"antwoord":"Verwijderd."}
+"de thee heb ik al" -> {"bedoeling":"wijzigen","acties":[{"soort":"afvinken","product":"thee","hoeveelheid":""}],"antwoord":"Afgevinkt."}
+"staat er rijst op?" -> {"bedoeling":"vraag","acties":[],"antwoord":"Nee, rijst staat niet op je lijst."}"""
+
+ANTWOORDVORM = {
+    "type": "object",
+    "properties": {
+        "bedoeling": {"type": "string", "enum": ["vraag", "wijzigen"]},
+        "acties": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "soort": {"type": "string", "enum": list(SOORTEN)},
+                    "product": {"type": "string"},
+                    "hoeveelheid": {"type": "string"},
+                },
+                "required": ["soort", "product", "hoeveelheid"],
+            },
+        },
+        "antwoord": {"type": "string"},
+    },
+    "required": ["bedoeling", "acties", "antwoord"],
+}
+
+# Alleen voor de lokale AI: die herkent agendavragen, deel 4 zoekt de afspraken op.
+SYSTEEM_AGENDA = """
+
+Agenda: de gebruiker heeft ook agenda's met afspraken. Jij ziet die niet, het programma zoekt ze op. Verzin dus nooit afspraken.
+- "bedoeling" is "agenda" bij elke vraag over afspraken, planning, lessen, vrije tijd of wat er op een dag te doen is. Geef dan alleen "zoek": het ene woord uit de vraag waarnaar gezocht wordt, zoals een naam of soort afspraak, of "".
+- "bedoeling" is "agenda_wijzigen" als de gebruiker een afspraak of vergadering in de agenda wil toevoegen, verplaatsen of schrappen. Geef dan niets anders.
+"wat staat er morgen op de planning?" -> {"bedoeling":"agenda","zoek":""}
+"wanneer moet ik naar de tandarts?" -> {"bedoeling":"agenda","zoek":"tandarts"}
+"en vrijdag?" na een agendavraag -> {"bedoeling":"agenda","zoek":""}
+"plan vrijdag om 10 uur de garage in" -> {"bedoeling":"agenda_wijzigen"}
+"wat staat er op mijn boodschappenlijst?" -> "vraag", want dat is geen agenda.
+
+Taken en herinneringen: dingen die de gebruiker moet doen of niet mag vergeten.
+- "bedoeling" is "taken" als de gebruiker een herinnering of taak wil maken, afwerken, verzetten of schrappen. Geef dan "acties", een per taak:
+  "soort": "nieuw" = herinner me, ik moet nog, taak toevoegen. "klaar" = een open taak is gedaan. "verzetten" = een open taak naar een ander moment, of later opnieuw herinneren. "verwijderen" = een open taak schrappen.
+  "taak": wat er moet gebeuren, kort, zonder het tijdstip.
+  "wanneer": de woorden over dag, uur en herhaling, letterlijk overgenomen, of "".
+- "bedoeling" is "taken_vraag" als de gebruiker zijn taken of herinneringen wil zien. Geef dan niets anders.
+"herinner me vrijdag om 9 uur aan de oudercontacten" -> {"bedoeling":"taken","acties":[{"soort":"nieuw","taak":"oudercontacten","wanneer":"vrijdag om 9 uur"}]}
+"ik moet nog de garage bellen en tegen maandag toetsen verbeteren" -> {"bedoeling":"taken","acties":[{"soort":"nieuw","taak":"garage bellen","wanneer":""},{"soort":"nieuw","taak":"toetsen verbeteren","wanneer":"tegen maandag"}]}
+"de garage is gebeld" -> {"bedoeling":"taken","acties":[{"soort":"klaar","taak":"garage bellen","wanneer":""}]}
+"herinner me er over 10 minuten opnieuw aan" -> {"bedoeling":"taken","acties":[{"soort":"verzetten","taak":"","wanneer":"over 10 minuten"}]}
+"welke taken staan nog open?" -> {"bedoeling":"taken_vraag"}
+Iets kopen of op de lijst zetten is geen taak maar "wijzigen", behalve als de gebruiker om een herinnering vraagt."""
+
+SYSTEEM_GEHEUGEN = """
+
+Geheugen: wat de gebruiker over zichzelf vertelt en wat blijft gelden, zoals vaste uren, voorkeuren, allergieën, familie, klanten en leveranciers.
+- "bedoeling" is "onthouden" als de gebruiker zoiets vertelt, wil laten onthouden, verbetert of laat vergeten. Geef dan "acties", een per feit:
+  "soort": "nieuw", "aanpassen" = een feit uit het geheugen klopt niet meer, "vergeten" = een feit mag weg.
+  "nummer": het nummer van dat feit in het geheugen, of 0 bij "nieuw".
+  "feit": het feit in een korte ik-zin met de woorden van de gebruiker, of "" bij "vergeten".
+- "bedoeling" is "geheugen_vraag" als de gebruiker wil zien wat je allemaal over hem weet. Geef dan niets anders.
+- Vraagt de gebruiker iets dat in het geheugen staat, dan is het "vraag" en antwoord je daarmee. Staat het er niet in, zeg dan eerlijk dat je dat nog niet weet.
+"onthoud dat ik op maandag om 8.30 uur les geef" -> {"bedoeling":"onthouden","acties":[{"soort":"nieuw","nummer":0,"feit":"Ik geef op maandag om 8.30 uur les"}]}
+"mijn zoon heet Bram" -> {"bedoeling":"onthouden","acties":[{"soort":"nieuw","nummer":0,"feit":"Mijn zoon heet Bram"}]}
+"onthoud dat mijn kapper Els is" -> {"bedoeling":"onthouden","acties":[{"soort":"nieuw","nummer":0,"feit":"Mijn kapper is Els"}]}
+"wat weet je over mij?" -> {"bedoeling":"geheugen_vraag"}
+"hoe heet mijn zoon?" -> {"bedoeling":"vraag","acties":[],"antwoord":"Je zoon heet Bram."}
+Iets dat de gebruiker een keer moet doen, is geen feit maar een taak, ook als hij "onthoud" zegt:
+"onthoud dat ik morgen de bakker moet bellen" -> {"bedoeling":"taken","acties":[{"soort":"nieuw","taak":"bakker bellen","wanneer":"morgen"}]}
+De datum of het uur van nu is "vraag": "welke dag is het?" -> {"bedoeling":"vraag","acties":[],"antwoord":"Het is maandag."}"""
+
+# Alleen toegevoegd als er een cloudmodel beschikbaar is.
+SYSTEEM_KEUZE = """
+
+Extra keuze: "bedoeling" mag ook "moeilijk" zijn. Een slimmere collega neemt het dan over. Geef dan niets anders.
+Kies "moeilijk" bij: ingrediënten voor een gerecht of een feestje, recepten, uitleg, kennisvragen, advies, vergelijken, berekenen, plannen, ideeën, vertalen, en teksten of mails schrijven.
+Kies "wijzigen" als de gebruiker de producten zelf noemt.
+Kies "vraag" alleen voor vragen over wat er op de lijst of in het geheugen staat, de datum, begroetingen en bedankjes.
+"zet alles voor lasagne op mijn lijst" -> {"bedoeling":"moeilijk"}
+"waarom is de lucht blauw?" -> {"bedoeling":"moeilijk"}
+"schrijf een mail naar de garage" -> {"bedoeling":"moeilijk"}
+"zet kaas en ham erbij" -> {"bedoeling":"wijzigen","acties":[{"soort":"toevoegen","product":"kaas","hoeveelheid":""},{"soort":"toevoegen","product":"ham","hoeveelheid":""}],"antwoord":"Staat erop."}
+"goeiemorgen" -> {"bedoeling":"vraag","acties":[],"antwoord":"Goeiemorgen!"}"""
+
+
+def systeem():
+    """De vaste instructies, met de naam die de assistent kreeg."""
+    return SYSTEEM.replace("Je bent de persoonlijke assistent van de gebruiker.", f"Je bent {lees_naam()}, de persoonlijke assistent van de gebruiker. "
+                           "Dat is alleen je naam, je speelt geen personage.", 1)
+
+
+ai_slot = threading.Lock()  # een vraag tegelijk, anders loopt de telefoon vast
+bezig_in = 0  # het gesprek waarvoor de AI nu werkt
+
+
+# --- Stoppen ---
+# Elk bericht krijgt van de pagina een nummer. Zo raakt een stop altijd het juiste bericht,
+# ook als hij aankomt voor het bericht aan de beurt is.
+
+stop_slot = threading.Lock()
+gestopt = deque(maxlen=50)  # nummers van gestopte berichten
+beurt = {"nummer": "", "gesprek": 0, "vast": True, "verbinding": None}  # wat de AI nu doet
+na_stop = False  # is er net een antwoord afgebroken?
+ollama_proces = None
+
+
+class Gestopt(Exception):
+    """De gebruiker onderbrak het antwoord. Er is nog niets uitgevoerd."""
+
+
+def controleer_stop(vast=False):
+    """Geeft Gestopt als dat gevraagd is. Met vast=True kan het vanaf nu niet meer, want dan wordt er uitgevoerd."""
+    with stop_slot:
+        if beurt["nummer"] in gestopt:
+            raise Gestopt
+        beurt["vast"] = beurt["vast"] or vast
+
+
+def stop_antwoord(nummer, gesprek):
+    """Stopt het bericht met dit nummer, of zonder nummer wat er in dit gesprek loopt."""
+    with stop_slot:
+        if not nummer and beurt["gesprek"] == gesprek:
+            nummer = beurt["nummer"]
+        if not nummer or nummer == beurt["nummer"] and beurt["vast"]:
+            return  # klaar, of al aan het uitvoeren: dan helpt "Ongedaan maken"
+        gestopt.append(nummer)
+        if nummer == beurt["nummer"] and beurt["verbinding"]:
+            verbreek(beurt["verbinding"])
+
+
+def verbreek(verbinding):
+    try:
+        verbinding.sock.shutdown(socket.SHUT_RDWR)
+    except (OSError, AttributeError):
+        pass  # was al dicht
+
+
+def wacht_op(werk):
+    """Doet het werk in een aparte thread, zodat een stop niet op de cloud moet wachten."""
+    uit = {}
+
+    def doe():
+        try:
+            uit["goed"] = werk()
+        except Exception as fout:
+            uit["fout"] = fout
+
+    draad = threading.Thread(target=doe, daemon=True)
+    draad.start()
+    while draad.is_alive():
+        draad.join(.2)
+        controleer_stop()
+    if "fout" in uit:
+        raise uit["fout"]
+    return uit["goed"]
+
+
+class AIFout(Exception):
+    """Fout met een tekst die de gebruiker begrijpt."""
+
+
+def situatie():
+    """Wat de AI op dit moment moet weten: de datum en de lijst."""
+    lijst = lees_lijst()
+
+    def noem(afgevinkt):
+        namen = [
+            met_hoeveelheid(i["product"], i["hoeveelheid"])
+            for i in lijst if bool(i["afgevinkt"]) == afgevinkt
+        ]
+        return ", ".join(namen) or "niets"
+
+    return (
+        f"Vandaag: {DAGEN[time.localtime().tm_wday]} {time.strftime('%d-%m-%Y, %H:%M')}\n"
+        f"Nog te kopen (staat op de lijst): {noem(False)}\n"
+        f"Al afgevinkt (gekocht): {noem(True)}"
+    )
+
+
+class AgendaVraag(Exception):
+    """Het gaat over de agenda of taken: het programma antwoordt zelf, zonder AI-tekst."""
+
+    def __init__(self, soort, zoek="", acties=()):
+        super().__init__(soort)
+        self.soort, self.zoek, self.acties = soort, zoek, acties
+
+
+class TeMoeilijk(Exception):
+    """De lokale AI geeft de vraag door aan het cloudmodel."""
+
+
+def maak_berichten(systeem, tekst, geschiedenis, extra=""):
+    berichten = [{"role": "system", "content": systeem}]
+    for b in geschiedenis:
+        rol = "user" if b["rol"] == "ik" else "assistant"
+        berichten.append({"role": rol, "content": b["tekst"]})
+    berichten.append(
+        {"role": "user", "content": f"{situatie()}\n{extra}\nNieuwste vraag: {tekst}"}
+    )
+    return berichten
+
+
+# --- Keuze van het model op de telefoon ---
+# Er is maar een model tegelijk geladen, want het werkgeheugen is krap. Daarom geldt de
+# keuze voor alle toestellen samen. Lukt het gekozen model niet, dan antwoordt MODEL.
+
+modellen_gezien = (0, [])  # (wanneer, namen)
+uitwijk = ""  # melding als het gekozen model niet lukte
+
+
+def noem_model(naam):
+    return BEKENDE_MODELLEN.get(naam, (naam, ""))[0]
+
+
+def lees_modellen(vers=False):
+    """De modellen die op de telefoon staan. Hoogstens om de 15 seconden echt opgevraagd."""
+    global modellen_gezien
+    if vers or time.monotonic() - modellen_gezien[0] > 15 or not modellen_gezien[0]:
+        try:
+            with urllib.request.urlopen(OLLAMA_URL + "/api/tags", timeout=3) as antwoord:
+                namen = [re.sub(r":latest$", "", m["name"]) for m in json.load(antwoord)["models"]]
+        except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
+            namen = modellen_gezien[1]
+        bekend = list(BEKENDE_MODELLEN)
+        namen.sort(key=lambda n: (bekend.index(n) if n in bekend else 99, n))
+        modellen_gezien = (time.monotonic(), namen)
+    return modellen_gezien[1]
+
+
+def gekozen_model():
+    return lees_instelling("lokaal_model") or MODEL
+
+
+def opdracht_model():
+    """Het model voor opdrachten met een vaste antwoordvorm. Denkmodellen maken daar fouten in."""
+    model = gekozen_model()
+    return MODEL if model in DENKMODELLEN else model
+
+
+def geef_model_vrij(naam):
+    """Haalt een model uit het werkgeheugen."""
+    verzoek = urllib.request.Request(OLLAMA_URL + "/api/generate", headers={"Content-Type": "application/json"},
+                                     data=json.dumps({"model": naam, "keep_alive": 0}).encode())
+    try:
+        with urllib.request.urlopen(verzoek, timeout=30) as antwoord:
+            antwoord.read()
+    except (OSError, http.client.HTTPException):
+        pass  # niet geladen, of Ollama ruimt het straks zelf op
+
+
+def kies_model(naam):
+    if naam not in lees_modellen(vers=True):
+        return "Dat model staat niet op de telefoon."
+    with ai_slot:  # niet wisselen midden in een antwoord
+        oud = gekozen_model()
+        zet_instelling("lokaal_model", naam)
+        if oud != naam:
+            geef_model_vrij(oud)
+    return ""
+
+
+def herstel_na_uitval():
+    """Viel alles uit terwijl een ander model bezig was? Neem dan weer het kleinste, anders blijft dat gebeuren."""
+    naam = lees_instelling("model_bezig")
+    if naam:
+        zet_instelling("model_bezig", "")
+        zet_instelling("lokaal_model", MODEL)
+        bewaar_bericht("assistent", f"Ik viel uit terwijl {noem_model(naam)} aan het antwoorden was. Waarschijnlijk was er te weinig "
+                       f"werkgeheugen. Ik gebruik nu weer {noem_model(MODEL)}. Stel je laatste vraag gerust opnieuw.", "storing")
+
+
+def vraag_lokaal(tekst, geschiedenis, mag_doorgeven=False):
+    """Vraagt het aan het gekozen model op de telefoon, met MODEL als vangnet."""
+    global uitwijk
+    model = gekozen_model()
+    if model == MODEL or model in DENKMODELLEN:
+        return vraag_ollama(MODEL, tekst, geschiedenis, mag_doorgeven)
+    zet_instelling("model_bezig", model)
+    try:
+        return vraag_ollama(model, tekst, geschiedenis, mag_doorgeven)
+    except AIFout as fout:
+        print(f"{noem_model(model)}: {fout}", flush=True)
+        geef_model_vrij(model)
+    finally:
+        zet_instelling("model_bezig", "")
+    uitwijk = f"{noem_model(model)} lukte niet, dus beantwoord met {noem_model(MODEL)}."
+    return vraag_ollama(MODEL, tekst, geschiedenis, mag_doorgeven)
+
+
+def lees_ollama(vraag):
+    """Stuurt een vraag naar Ollama en geeft de tekst. Kan Gestopt geven."""
+    global na_stop
+    vraag = {"think": False, "stream": True, "keep_alive": "30m" if vraag["model"] == MODEL else "10m",
+             "options": {"temperature": 0.1, "num_ctx": 6144, "num_predict": 800}, **vraag}
+    try:
+        try:
+            return _lees_ollama(vraag, NA_STOP_WACHTTIJD if na_stop else AI_WACHTTIJD)
+        except (TimeoutError, socket.timeout):
+            # Sommige versies van Ollama blijven hangen nadat een antwoord afgebroken werd.
+            if not na_stop or not herstart_ollama():
+                raise
+            na_stop = False
+            return _lees_ollama(vraag, AI_WACHTTIJD)
+    except (TimeoutError, socket.timeout) as fout:
+        raise AIFout("De AI deed er te lang over. Probeer het opnieuw.") from fout
+    except (OSError, http.client.HTTPException) as fout:
+        raise AIFout("De AI draait niet. Herstart de assistent in Termux.") from fout
+    except (ValueError, KeyError, TypeError) as fout:
+        raise AIFout("Ik kreeg een onleesbaar antwoord van de AI. Probeer het opnieuw.") from fout
+
+
+def _lees_ollama(vraag, wachttijd):
+    global na_stop
+    adres = urllib.parse.urlsplit(OLLAMA_URL)
+    verbinding = http.client.HTTPConnection(adres.hostname, adres.port or 80, timeout=wachttijd)
+    try:
+        controleer_stop()
+        verbinding.connect()
+        beurt["verbinding"] = verbinding
+        controleer_stop()  # kwam de stop net voor de verbinding er was?
+        verbinding.request("POST", "/api/chat", json.dumps(vraag).encode(), {"Content-Type": "application/json"})
+        antwoord = verbinding.getresponse()
+        if antwoord.status == 404:
+            raise AIFout(f"Het AI-model {vraag['model']} staat niet op de telefoon.")
+        if antwoord.status != 200:
+            raise AIFout(f"De AI gaf een fout ({antwoord.status}). Probeer het opnieuw.")
+        inhoud, klaar = "", False
+        for regel in antwoord:
+            controleer_stop()
+            deel = json.loads(regel)
+            if "error" in deel:
+                raise AIFout("De AI gaf een fout. Probeer het opnieuw.")
+            inhoud += deel["message"]["content"]
+            klaar = klaar or bool(deel.get("done"))
+        controleer_stop()
+        if not klaar:
+            raise ConnectionError("antwoord afgebroken")
+        na_stop = False
+        return inhoud
+    except Gestopt:
+        na_stop = True
+        raise
+    except Exception:
+        # Een verbroken verbinding is geen fout als de gebruiker zelf stopte.
+        if beurt["nummer"] in gestopt:
+            na_stop = True
+            raise Gestopt from None
+        raise
+    finally:
+        beurt["verbinding"] = None
+        verbinding.close()
+
+
+SYSTEEM_DENKER = """Je bent de persoonlijke assistent van de gebruiker. Antwoord altijd in het Nederlands, duidelijk en niet te lang.
+Schrijf gewone tekst met korte alinea's of lijstjes met streepjes, geen tabellen, formules in LaTeX of andere opmaak.
+Je kunt zelf niets aan lijsten, taken of de agenda wijzigen en ziet ze ook niet. Beweer dat dus nooit."""
+
+
+def vraag_denker(model, tekst, geschiedenis):
+    """Een gewone vraag aan een denkmodel op de telefoon, zonder vaste antwoordvorm."""
+    feiten = "\n".join(f"- {f['tekst']}" for f in kies_feiten(tekst))
+    systeem = SYSTEEM_DENKER + (f"\n\nDit vertelde de gebruiker over zichzelf (\"ik\" is de gebruiker):\n{feiten}" if feiten else "")
+    berichten = [{"role": "system", "content": systeem}]
+    berichten += [{"role": "user" if b["rol"] == "ik" else "assistant", "content": b["tekst"]} for b in geschiedenis]
+    berichten.append({"role": "user", "content": f"{tekst}\n\n(Antwoord in het Nederlands.)"})
+    geef_model_vrij(MODEL)  # nooit twee modellen samen in het werkgeheugen
+    zet_instelling("model_bezig", model)
+    try:
+        inhoud = lees_ollama({"model": model, "messages": berichten, "think": True, "keep_alive": 0,
+                              "options": {"temperature": 0.5, "num_ctx": 6144, "num_predict": 3000}})
+    finally:
+        zet_instelling("model_bezig", "")
+    inhoud = re.sub(r"(?s)^.*</think>", "", inhoud)
+    # Het model schrijft sommen soms als LaTeX: maak daar gewone tekst van.
+    inhoud = re.sub(r"\\(?:text|boxed)\{((?:[^{}]|\{[^{}]*\})*)\}", r"\1", re.sub(r"\\boxed\{(.*)\}", r"\1", inhoud))
+    inhoud = re.sub(r"\\[\[\]()]|\*\*", "", inhoud.replace("{,}", ",").replace("\\times", "×"))
+    inhoud = re.sub(r"\n[ \t]*(\n[ \t]*)+", "\n\n", inhoud).strip()
+    if not inhoud:
+        raise AIFout("Het denkmodel gaf geen antwoord.")
+    return inhoud
+
+
+def vraag_ollama(model, tekst, geschiedenis, mag_doorgeven):
+    """Kan AgendaVraag geven, en met mag_doorgeven TeMoeilijk."""
+    # Per bedoeling een eigen vorm. Zo is de AI bij "agenda" en "moeilijk" meteen klaar en
+    # hoeven we de verbinding niet af te breken: daar kan Ollama op blijven hangen.
+    def alleen(bedoeling, **velden):
+        velden = {"bedoeling": {"type": "string", "enum": [bedoeling]}, **velden}
+        return {"type": "object", "properties": velden, "required": list(velden)}
+
+    vorm = {"anyOf": [
+        ANTWOORDVORM, alleen("agenda", zoek={"type": "string"}), alleen("agenda_wijzigen"),
+        alleen("taken", acties={"type": "array", "minItems": 1, "items": {
+            "type": "object",
+            "properties": {"soort": {"type": "string", "enum": list(TAAK_SOORTEN)},
+                           "taak": {"type": "string"}, "wanneer": {"type": "string"}},
+            "required": ["soort", "taak", "wanneer"],
+        }}),
+        alleen("taken_vraag"),
+        alleen("onthouden", acties={"type": "array", "minItems": 1, "items": {
+            "type": "object",
+            "properties": {"soort": {"type": "string", "enum": list(FEIT_SOORTEN)},
+                           "nummer": {"type": "integer"}, "feit": {"type": "string"}},
+            "required": ["soort", "nummer", "feit"],
+        }}),
+        alleen("geheugen_vraag"),
+        *([alleen("moeilijk")] if mag_doorgeven else []),
+    ]}
+    # Alleen de lokale AI krijgt de taken te zien, om te weten welke er afgewerkt is.
+    feiten = "\n".join(f"{f['id']}. {f['tekst']}" for f in kies_feiten(tekst)) or "nog leeg"
+    open_taken = "; ".join(t["titel"][:60] for t in lees_taken()[:15]) or "geen"
+    inhoud = lees_ollama({
+        "model": model,
+        "messages": maak_berichten(
+            systeem() + SYSTEEM_AGENDA + SYSTEEM_GEHEUGEN + (SYSTEEM_KEUZE if mag_doorgeven else "")
+            + "\n\nHet geheugen nu, wat de gebruiker over zichzelf vertelde (\"ik\" is de gebruiker):\n" + feiten,
+            tekst, geschiedenis,
+            f"Open taken: {open_taken}\n",
+        ),
+        "format": vorm,
+    })
+    try:
+        keuze = json.loads(inhoud)
+        bedoeling, zoek = keuze.get("bedoeling"), str(keuze.get("zoek") or "")
+    except (ValueError, AttributeError):
+        bedoeling = zoek = ""  # ontleed() probeert het nog eens en meldt anders de fout
+    if bedoeling == "moeilijk":
+        raise TeMoeilijk
+    if bedoeling in ("agenda", "agenda_wijzigen", "taken", "taken_vraag", "onthouden", "geheugen_vraag"):
+        raise AgendaVraag(bedoeling, zoek, (keuze.get("acties") or [])[:MAX_ACTIES])
+    return ontleed(inhoud)
+
+
+# --- Cloud -------------------------------------------------------------------
+# Instellen gaat met:  assistent sleutel
+# Dat maakt ~/assistent/cloud.json aan. Ontbreekt dat bestand, dan is alles lokaal.
+# Optioneel in dat bestand: "model", "prive_woorden": ["naam"], en voor een betalende
+# aanbieder "maandlimiet_euro", "euro_per_miljoen_in" en "euro_per_miljoen_uit".
+
+CLOUD_WACHTTIJD = 60
+MAX_CLOUD_UIT = 3000  # tokens per antwoord, inclusief het denkwerk van het model
+# Berichten met deze woorden blijven altijd op de telefoon, welk model je ook kiest.
+STANDAARD_PRIVE = ["wachtwoord", "paswoord", "password", "pincode", "pin-code", "toegangscode", "inloggegevens"]
+MODELKEUZES = ("auto", "lokaal", "cloud")
+
+SYSTEEM_CLOUD = """
+
+Je ziet de agenda en de afspraken van de gebruiker niet, verzin er dus geen. Vraagt de gebruiker ernaar, zeg dan dat dit werkt met een korte vraag zoals "wat staat er morgen in mijn agenda?". Je kunt zelf ook geen taken of herinneringen maken: dat werkt met een korte zin zoals "herinner me morgen om 9 uur aan de garage".
+Jij krijgt de moeilijkere vragen. Geef een volledig en nuttig antwoord in "antwoord", zo lang als nodig. Schrijf gewone tekst met korte alinea's of lijstjes met streepjes, geen tabellen of andere opmaak.
+Vraagt de gebruiker om ingrediënten op de lijst te zetten, maak dan een aparte actie per ingrediënt met een passende hoeveelheid. Vraagt de gebruiker alleen uitleg of ideeën, wijzig dan niets."""
+
+# Deze aanbieders gebruiken hetzelfde soort koppeling. Een nieuwe is een extra regel.
+CLOUD_AANBIEDERS = {
+    "groq": {
+        "url": "https://api.groq.com/openai/v1/chat/completions",
+        "spraak": "https://api.groq.com/openai/v1/audio/transcriptions",
+        "model": "openai/gpt-oss-120b",
+        "extra": {"reasoning_effort": "low", "max_completion_tokens": MAX_CLOUD_UIT},
+        "gratis": True,
+    },
+    "mistral": {
+        "url": "https://api.mistral.ai/v1/chat/completions",
+        "model": "mistral-small-latest",
+        "extra": {"max_tokens": MAX_CLOUD_UIT},
+        "gratis": False,
+    },
+}
+
+
+class CloudFout(Exception):
+    """Fout met een korte tekst voor de gebruiker."""
+
+
+def strikte_vorm(vorm):
+    """Het antwoordschema zoals cloudaanbieders het willen: geen extra velden."""
+    if isinstance(vorm, dict):
+        nieuw = {sleutel: strikte_vorm(waarde) for sleutel, waarde in vorm.items()}
+        if vorm.get("type") == "object":
+            nieuw["additionalProperties"] = False
+        return nieuw
+    return vorm
+
+
+def roep_cloud(cloud, berichten):
+    """Stuurt de berichten naar de aanbieder. Geeft (tekst, tokens_in, tokens_uit)."""
+    aanbieder = CLOUD_AANBIEDERS[cloud["aanbieder"]]
+    verzoek = urllib.request.Request(
+        aanbieder["url"],
+        data=json.dumps(
+            {
+                "model": cloud["model"],
+                "messages": berichten,
+                "temperature": 0.3,
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "antwoord", "strict": True, "schema": strikte_vorm(ANTWOORDVORM),
+                    },
+                },
+                **aanbieder["extra"],
+            }
+        ).encode(),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {cloud['sleutel']}",
+            "User-Agent": "assistent/1.0",
+        },
+    )
+    try:
+        with urllib.request.urlopen(verzoek, timeout=CLOUD_WACHTTIJD) as antwoord:
+            gegevens = json.load(antwoord)
+        verbruik = gegevens.get("usage") or {}
+        return (
+            gegevens["choices"][0]["message"]["content"],
+            int(verbruik.get("prompt_tokens") or 0),
+            int(verbruik.get("completion_tokens") or 0),
+        )
+    except urllib.error.HTTPError as fout:
+        teksten = {
+            401: "De cloudsleutel werkt niet",
+            402: "Geen cloudtegoed",
+            403: "De cloud weigert de toegang",
+            429: "Cloudlimiet even bereikt",
+        }
+        raise CloudFout(teksten.get(fout.code, f"De cloud gaf fout {fout.code}")) from fout
+    except OSError as fout:
+        raise CloudFout("Cloud niet bereikbaar") from fout
+    except (ValueError, KeyError, IndexError, TypeError) as fout:
+        raise CloudFout("De cloud gaf een onleesbaar antwoord") from fout
+
+
+def lees_cloud():
+    """Geeft de cloudinstellingen, of None als de cloud niet (goed) is ingesteld."""
+    try:
+        cloud = json.loads(CLOUD_BESTAND.read_text(encoding="utf-8"))
+        aanbieder = CLOUD_AANBIEDERS[cloud["aanbieder"]]
+        if not cloud["sleutel"]:
+            return None
+        cloud.setdefault("model", aanbieder["model"])
+        for naam in ("maandlimiet_euro", "euro_per_miljoen_in", "euro_per_miljoen_uit"):
+            # Bij een betalende aanbieder moeten de prijzen en de limiet ingevuld zijn.
+            cloud[naam] = float(cloud.get(naam, 0) if aanbieder["gratis"] else cloud[naam])
+        return cloud
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def kosten(cloud, tokens_in, tokens_uit):
+    return (
+        tokens_in * cloud["euro_per_miljoen_in"] + tokens_uit * cloud["euro_per_miljoen_uit"]
+    ) / 1_000_000
+
+
+def verbruik_deze_maand():
+    with db_slot:
+        return db.execute(
+            "SELECT COALESCE(SUM(euro), 0) FROM cloudgebruik "
+            "WHERE strftime('%Y-%m', tijd) = strftime('%Y-%m', 'now')"
+        ).fetchone()[0]
+
+
+def is_prive(cloud, tekst):
+    woorden = STANDAARD_PRIVE + [str(w) for w in cloud.get("prive_woorden", [])]
+    return any(w.casefold() in tekst.casefold() for w in woorden if w.strip())
+
+
+def waarom_niet_cloud(cloud, tekst):
+    """Geeft een korte melding als dit bericht lokaal moet blijven, anders ''."""
+    if is_prive(cloud, tekst):
+        return "Lokaal beantwoord, want dit gaat over een wachtwoord of iets anders dat privé is."
+    # Reken vooraf met een ruime schatting, zodat de limiet niet overschreden wordt.
+    schatting = kosten(cloud, 8000, MAX_CLOUD_UIT)
+    if verbruik_deze_maand() + schatting > cloud["maandlimiet_euro"]:
+        return "Maandlimiet bereikt, lokaal beantwoord. Het antwoord kan eenvoudiger zijn."
+    return ""
+
+
+def geheugen_mag_mee():
+    return lees_instelling("geheugen_cloud") == "1"
+
+
+def zonder_agenda(geschiedenis):
+    """Laat elk agenda-antwoord weg, samen met de vraag die ervoor stond.
+
+    Mag het geheugen niet naar de cloud, dan verdwijnen ook antwoorden waar het in voorkomt."""
+    over, mag = [], geheugen_mag_mee()
+    for b in geschiedenis:
+        if b["bron"] in ("agenda", "verslag") or not mag and (
+                b["bron"] == "geheugen" or b["bron"] == "lokaal" and uit_geheugen(b["tekst"])):
+            if over and over[-1]["rol"] == "ik":
+                over.pop()
+        else:
+            over.append(b)
+    return over
+
+
+def vraag_cloud(cloud, tekst, geschiedenis):
+    # Agendavragen en afspraken gaan nooit mee, ook niet als eerder gesprek.
+    geschiedenis = zonder_agenda(geschiedenis)
+    # Staat er iets prive in het gesprek of op de lijst, dan gaat dat deel niet mee.
+    if any(is_prive(cloud, b["tekst"]) for b in geschiedenis):
+        geschiedenis = []
+    feiten = [f["tekst"] for f in kies_feiten(tekst) if not is_prive(cloud, f["tekst"])] if geheugen_mag_mee() else []
+    extra = ("\n\nDit vertelde de gebruiker eerder over zichzelf (\"ik\" is de gebruiker). Houd er rekening mee als het bij de vraag past:\n"
+             + "\n".join(f"- {f}" for f in feiten)) if feiten else ""
+    berichten = maak_berichten(systeem() + SYSTEEM_CLOUD + extra, tekst, geschiedenis)
+    if is_prive(cloud, situatie()):
+        berichten[-1]["content"] = tekst
+    # Mislukt het, dan weten we niet of er betaald is: tel de ruime schatting mee.
+    euro, gelukt = kosten(cloud, 8000, MAX_CLOUD_UIT), 0
+    try:
+        uit, tokens_in, tokens_uit = roep_cloud(cloud, berichten)
+        euro, gelukt = kosten(cloud, tokens_in, tokens_uit), 1
+    finally:
+        with db_slot, db:
+            db.execute(
+                "INSERT INTO cloudgebruik (verstuurd, gelukt, euro) VALUES (?, ?, ?)",
+                (json.dumps(berichten[1:] + feiten, ensure_ascii=False), gelukt, euro),
+            )
+    return ontleed(uit)
+
+
+EIGEN_AGENDA = r"\bmijn (agenda|planning|afspraken|lesrooster|taken|herinneringen)\b"
+
+
+def vraag_ai(tekst, geschiedenis, keuze="auto"):
+    """Laat het gekozen model antwoorden. Lokaal is altijd het vangnet.
+
+    keuze "auto": lokaal, en moeilijke vragen naar de cloud. "lokaal": niets naar de cloud.
+    "cloud": alles naar de cloud, behalve agenda, taken en wachtwoorden. Daarom kijkt het
+    lokale model ook dan eerst waarover het gaat.
+    Geeft (acties, antwoord, bron, melding). De melding is alleen gevuld als een vraag
+    voor de cloud toch lokaal beantwoord werd.
+    """
+    global uitwijk
+    denker = gekozen_model()
+    if denker in DENKMODELLEN and keuze != "cloud" and not re.search(r"(?i)lijst|boodschappen", tekst):
+        try:
+            return (*vraag_ollama(MODEL, tekst, geschiedenis, True), "lokaal", "")
+        except TeMoeilijk:
+            if re.search(EIGEN_AGENDA, tekst.casefold()):
+                raise AgendaVraag("agenda", "") from None
+            if vraagt_eigen_feit(tekst):
+                return (*vraag_lokaal(tekst, geschiedenis), "lokaal", "")
+        try:
+            return [], vraag_denker(denker, tekst, geschiedenis), "lokaal", f"{noem_model(denker)}, op je telefoon"
+        except AIFout as fout:
+            print(f"{noem_model(denker)}: {fout}", flush=True)
+            uitwijk = f"{noem_model(denker)} lukte niet, dus beantwoord met {noem_model(MODEL)}."
+            return (*vraag_lokaal(tekst, geschiedenis), "lokaal", "")
+    cloud = None if keuze == "lokaal" else lees_cloud()
+    if cloud is None:
+        melding = "Er is geen cloudmodel ingesteld, dus lokaal beantwoord." if keuze == "cloud" else ""
+        return (*vraag_lokaal(tekst, geschiedenis), "lokaal", melding)
+    lokaal = None
+    try:
+        lokaal = vraag_lokaal(tekst, geschiedenis, mag_doorgeven=True)
+        if keuze == "auto":
+            return (*lokaal, "lokaal", "")
+    except TeMoeilijk:
+        if re.search(EIGEN_AGENDA, tekst.casefold()):
+            raise AgendaVraag("agenda", "") from None  # agendavragen blijven altijd lokaal
+        if vraagt_eigen_feit(tekst):
+            return (*vraag_lokaal(tekst, geschiedenis), "lokaal", "")  # dit staat al in het geheugen
+    melding = waarom_niet_cloud(cloud, tekst)
+    if not melding and lokaal and not geheugen_mag_mee() and uit_geheugen(lokaal[1]):
+        melding = "Lokaal beantwoord, want dit komt uit je geheugen."
+    if not melding:
+        try:
+            apart = "zonder je geheugen" if lees_feiten() and not geheugen_mag_mee() else ""
+            return (*wacht_op(lambda: vraag_cloud(cloud, tekst, geschiedenis)), "cloud", apart)
+        except Gestopt:
+            raise
+        except Exception as fout:  # geen internet, foute sleutel, storing...
+            reden = str(fout) if isinstance(fout, CloudFout) else "Cloud gaf geen bruikbaar antwoord"
+            print(f"{reden}, lokaal beantwoord.", flush=True)
+            melding = f"{reden}, lokaal beantwoord. Het antwoord kan eenvoudiger zijn."
+    return (*(lokaal or vraag_lokaal(tekst, geschiedenis)), "lokaal", melding)
+
+
+def ontleed(inhoud):
+    """Haalt acties en antwoord uit de AI-tekst, ook als er tekst rond de JSON staat."""
+    begin, einde = inhoud.find("{"), inhoud.rfind("}")
+    try:
+        gegevens = json.loads(inhoud[begin : einde + 1])
+        acties = gegevens.get("acties") or []
+        antwoord = gegevens.get("antwoord") or ""
+        if gegevens.get("bedoeling") == "vraag":
+            acties = []  # een vraag mag nooit iets aan de lijst wijzigen
+        if not isinstance(acties, list) or not isinstance(antwoord, str):
+            raise ValueError("verkeerde vorm")
+    except (ValueError, AttributeError) as fout:
+        raise AIFout(
+            "Ik begreep mijn eigen antwoord niet, dus ik heb niets gewijzigd. "
+            "Probeer het eens anders te zeggen."
+        ) from fout
+    return acties[:MAX_ACTIES], antwoord.strip()
+
+
+def toon_uitslagen(uitslagen):
+    return "\n".join(dict.fromkeys(("✓ " if u["ok"] else "⚠ ") + u["tekst"] for u in uitslagen))
+
+
+def verwerk_bericht(tekst, keuze="auto", gesprek=HOME, nummer=""):
+    """Beantwoordt een bericht in dit gesprek. Geeft het antwoord zoals het bewaard is."""
+    global uitwijk, bezig_in
+    lopend.gesprek = gesprek
+    with ai_slot:
+        uitwijk, bezig_in = "", gesprek
+        with stop_slot:
+            beurt.update(nummer=nummer or secrets.token_hex(6), gesprek=gesprek, vast=False, verbinding=None)
+        try:
+            _verwerk_bericht(tekst, keuze)
+            antwoord = next((b for b in reversed(lees_berichten(5)) if b["rol"] in ("assistent", "fout")), None)
+            if antwoord and uitwijk and not antwoord["melding"]:
+                antwoord["melding"] = uitwijk
+                with db_slot, db:
+                    db.execute("UPDATE berichten SET melding = ? WHERE id = ?", (uitwijk, antwoord["id"]))
+            return antwoord
+        finally:
+            bezig_in = 0
+            with stop_slot:
+                beurt.update(nummer="", gesprek=0, vast=True)
+
+
+ONGEDAAN_VRAAG = re.compile(r"(?i)\W*((nee|neen|stop|oei|sorry|fout)\b\W*)*((maak|draai|zet) )?((dat|dit|het|alles|de laatste( actie| wijziging)?) )?"
+                            r"((maar|toch|even|weer|terug) )*(ongedaan( maken)?|(terug)?draaien|terug)( maar)?( alsjeblieft| aub)?\W*")
+VERBETERING = re.compile(r"(?i)\bik bedoel(de)?\b|^\W*(nee|neen|fout|verkeerd)\b.*\b(bedoel(de)?|moe(s)?t\b.*\b(zijn|worden))\b")
+
+
+def herschrijf(vorige, tekst):
+    """"nee, ik bedoelde karnemelk" na "zet melk op de lijst" wordt "zet karnemelk op de lijst"."""
+    try:
+        uit = json.loads(lees_ollama({
+            "model": opdracht_model(),
+            "messages": [
+                {"role": "system", "content": "De gebruiker verbetert zijn eigen vorige zin. Schrijf de vorige zin opnieuw, met alleen "
+                 "die verbetering erin. Laat al de rest woord voor woord staan. Antwoord nooit op de zin zelf.\n"
+                 'Vorige: "zet thee op de lijst" Verbetering: "nee, ik bedoelde groene thee" -> {"zin":"zet groene thee op de lijst"}\n'
+                 'Vorige: "herinner me vrijdag om 9 uur aan de post" Verbetering: "ik bedoelde 11 uur" -> {"zin":"herinner me vrijdag om 11 uur aan de post"}\n'
+                 'Vorige: "wat staat er dinsdag in mijn agenda?" Verbetering: "nee, ik bedoel woensdag" -> {"zin":"wat staat er woensdag in mijn agenda?"}'},
+                {"role": "user", "content": f'Vorige: "{vorige}" Verbetering: "{tekst}"'}],
+            "format": {"type": "object", "properties": {"zin": {"type": "string"}}, "required": ["zin"]},
+        }))["zin"]
+        zin = re.sub(r"\s+", " ", uit).strip()[:MAX_BERICHT]
+    except (AIFout, ValueError, KeyError, TypeError):
+        return ""
+    # De zin mag alleen woorden bevatten die de gebruiker zelf gebruikte.
+    eigen = set(re.findall(r"\w+", f"{vorige} {tekst}".casefold()))
+    return zin if zin and set(re.findall(r"\w+", zin.casefold())) <= eigen else ""
+
+
+NAAM_VRAAG = re.compile(r"(?i)\W*((en|hallo|hey|hoi)\W+)?(hoe (heet|noem) (je|jij)|wie ben (je|jij)|wat is (je|jouw) naam)( eigenlijk| ook alweer)?\W*")
+
+
+def _verwerk_bericht(tekst, keuze):
+    """Bewaart het bericht en het antwoord. Onderbreken kan tot er iets uitgevoerd wordt."""
+    vorige = lees_berichten(8)
+    bewaar_bericht("ik", tekst)
+    wijziging = laatste_wijziging()
+    if ONGEDAAN_VRAAG.fullmatch(tekst):
+        controleer_stop(vast=True)
+        bewaar_bericht("assistent", maak_ongedaan(wijziging["id"]) if wijziging
+                       else "Er is in dit gesprek niets om ongedaan te maken.", "agenda")
+        return
+    if NAAM_VRAAG.fullmatch(tekst):
+        bewaar_bericht("assistent", f"Ik ben {lees_naam()}, je persoonlijke assistent.", "lokaal")
+        return
+    if verslag_in_gesprek(tekst):
+        return
+    vraag, terug, begrepen = tekst, "", ""
+    antwoord = next((b for b in reversed(vorige) if b["rol"] == "assistent"), None)
+    eerder = next((b["tekst"] for b in reversed(vorige) if b["rol"] == "ik"), "")
+    if antwoord and (g := re.search(r'begrepen als "(.+)"', antwoord["melding"])):
+        eerder = g[1]  # een verbetering van een verbetering
+    try:
+        if eerder and VERBETERING.search(tekst) and (nieuw := herschrijf(eerder, tekst)):
+            controleer_stop()
+            vraag, begrepen = nieuw, f'begrepen als "{nieuw}"'
+            if wijziging and antwoord and wijziging["id"] == antwoord["id"]:
+                terug = maak_ongedaan(wijziging["id"])  # eerst de fout terugdraaien, dan opnieuw
+            vorige = [b for b in vorige if b["rol"] != "herinnering"][:-2]
+        _beantwoord(vraag, keuze, vorige, terug, begrepen)
+    except Gestopt:
+        bewaar_bericht("assistent", "\n".join(filter(None, [terug, "Gestopt." if terug else "Gestopt. Er is niets gewijzigd."])), "gestopt", begrepen)
+
+
+def _beantwoord(tekst, keuze, vorige, terug, begrepen):
+    """Vraagt het de AI, voert uit en bewaart het antwoord. 'terug' zegt wat er bij een verbetering al teruggedraaid is."""
+    geschiedenis = [b for b in vorige[-6:] if b["rol"] in ("ik", "assistent") and b["bron"] != "gestopt"]
+
+    def bewaar(rol, antwoord, bron="", melding="", spoor=""):
+        bewaar_bericht(rol, "\n".join(filter(None, [terug, antwoord])), bron, ", ".join(filter(None, [begrepen, melding])), spoor)
+
+    # Lange agenda-antwoorden inkorten, anders past het gesprek niet meer in het model.
+    geschiedenis = [
+        {**b, "tekst": b["tekst"][:200]} if b["bron"] in ("agenda", "geheugen", "verslag") else b for b in geschiedenis
+    ]
+    try:
+        acties, antwoord, bron, melding = vraag_ai(tekst, geschiedenis, keuze)
+        controleer_stop(vast=True)
+    except AgendaVraag as vraag:
+        controleer_stop(vast=True)
+        if vraag.soort == "agenda_wijzigen":
+            bewaar("assistent", ALLEEN_LEZEN, "agenda")
+        elif vraag.soort == "taken_vraag" and (
+                not zoek_periode(tekst, date.today()) or re.search(r"\b(taak|taken|herinnering)", tekst.casefold())):
+            bewaar("assistent", antwoord_taken(tekst), "agenda")
+        elif vraag.soort == "taken":
+            uitslagen, spoor = met_spoor(lambda: [voer_taak_uit(a, tekst, len(vraag.acties) == 1) for a in vraag.acties])
+            bewaar("assistent", toon_uitslagen(uitslagen), "agenda", spoor=spoor)
+        elif vraag.soort == "onthouden" and len(vraag.acties) == 1 and als_taak(vraag.acties[0], tekst):
+            uitslagen, spoor = met_spoor(lambda: [voer_taak_uit(als_taak(vraag.acties[0], tekst), tekst, True)])
+            bewaar("assistent", toon_uitslagen(uitslagen), "agenda", spoor=spoor)
+        elif vraag.soort == "onthouden":
+            uitslagen, spoor = met_spoor(lambda: [voer_feit_uit(a, tekst, len(vraag.acties) == 1) for a in vraag.acties])
+            bewaar("assistent", toon_uitslagen(uitslagen), "geheugen", spoor=spoor)
+        elif vraag.soort == "geheugen_vraag":
+            bewaar("assistent", antwoord_geheugen(tekst), "geheugen")
+        else:
+            bewaar("assistent", antwoord_agenda(tekst, vraag.zoek) + geheugen_bij_agenda(tekst), "agenda")
+        return
+    except AIFout as fout:
+        bewaar("fout", str(fout))
+        return
+    if acties:
+        # Toon wat er echt gebeurd is, niet wat de AI beweert.
+        uitslagen, spoor = met_spoor(lambda: [voer_ai_actie_uit(actie, tekst) for actie in acties])
+        bewaar("assistent", toon_uitslagen(uitslagen), bron, melding, spoor)
+    else:
+        bewaar("assistent", antwoord or "Daar heb ik geen antwoord op.", bron, melding)
+
+
+# --- Verslagen ---
+# Een verslag is een korte notitie bij een afspraak. De AI op de telefoon haalt er voorstellen uit:
+# uren, materiaal en taken. Pas als je een voorstel aanvaardt, telt het mee.
+# Verslagen gaan nooit naar de cloud, want er staan afspraken in.
+
+MAX_VERSLAG = 6000  # tekens
+VERSLAG_WACHT = timedelta(minutes=15)
+VOORSTEL_SOORTEN = ("uren", "materiaal", "taak")
+wacht_verslag = {}  # per gesprek: (tijdstip, afspraak) als het volgende bericht het verslag is
+voorstel_voor = {}  # per gesprek: (tijdstip, verslag) waarop "neem over" slaat
+verslag_bezig = set()  # verslagen waarvoor de AI nog voorstellen zoekt
+
+
+def vorige_afspraak(nu):
+    """De afspraak waar je net van komt: van alles wat al begon, het einde dat het dichtst bij nu ligt."""
+    begonnen = [a for a in zoek_afspraken(nu.date() - timedelta(days=7), nu.date())
+                if not a["heledag"] and a["begin"] <= nu.isoformat(" ", "minutes")]
+    return min(reversed(begonnen), key=lambda a: abs(datetime.fromisoformat(a["einde"]) - nu), default=None)
+
+
+def afspraak_sleutel(a):
+    return f"{a['begin']}|{a['agenda']}|{a['titel']}" if a else ""
+
+
+def kies_afspraak(sleutel):
+    """Zoekt de afspraak die op de pagina gekozen is. Zonder keuze: None."""
+    if not sleutel:
+        return None
+    dag = date.fromisoformat(sleutel[:10])
+    return next((a for a in zoek_afspraken(dag, dag) if afspraak_sleutel(a) == sleutel), None)
+
+
+def noem_afspraak(a):
+    """Met de dag en de uren. Werkt voor een afspraak en voor een verslag."""
+    uren = noem_uren({"heledag": 0, **a}).rstrip(":")
+    return f"{a['titel']} ({noem_dag(date.fromisoformat(a['begin'][:10]))}, {uren})"
+
+
+def lees_verslagen():
+    with db_slot:
+        rijen = db.execute("SELECT * FROM verslagen ORDER BY gemaakt DESC, id DESC").fetchall()
+    return [{**dict(r), "voorstellen": json.loads(r["voorstellen"])} for r in rijen]
+
+
+def toon_verslagen():
+    """Alles voor het scherm Verslagen."""
+    nu = datetime.now()
+    keuzes = [a for a in zoek_afspraken(nu.date() - timedelta(days=14), nu.date())][::-1][:80]
+    return {
+        "verslagen": [{**v, "bezig": v["id"] in verslag_bezig,
+                       "uren": noem_uren(v).rstrip(":") if v["begin"] else ""} for v in lees_verslagen()],
+        "keuzes": [{"sleutel": afspraak_sleutel(a), "titel": a["titel"], "dag": a["begin"][:10],
+                    "uren": noem_uren(a).rstrip(":")} for a in keuzes],
+        "voorstel": afspraak_sleutel(vorige_afspraak(nu)),
+    }
+
+
+def bewaar_verslag(tekst, afspraak, voorstellen=()):
+    a = afspraak or {}
+    velden = {n: a.get(n, "") for n in ("titel", "plaats", "begin", "einde", "agenda", "soort")}
+    velden.update(heledag=int(a.get("heledag", 0)), tekst=tekst, gemaakt=datetime.now().isoformat(" ", "seconds"),
+                  voorstellen=json.dumps(list(voorstellen), ensure_ascii=False))
+    with db_slot, db:
+        return db.execute(f"INSERT INTO verslagen ({', '.join(velden)}) VALUES ({', '.join('?' * len(velden))})",
+                          list(velden.values())).lastrowid
+
+
+def wijzig_verslag(nummer, tekst, afspraak=None, koppel=False):
+    with db_slot, db:
+        db.execute("UPDATE verslagen SET tekst = ? WHERE id = ?", (tekst, nummer))
+        if koppel:
+            a = afspraak or {}
+            db.execute("UPDATE verslagen SET titel=?, plaats=?, begin=?, einde=?, agenda=?, soort=?, heledag=? WHERE id = ?",
+                       (*(a.get(n, "") for n in ("titel", "plaats", "begin", "einde", "agenda", "soort")), int(a.get("heledag", 0)), nummer))
+
+
+# Voorstellen
+
+SYSTEEM_VERSLAG = """Je krijgt een korte notitie die de gebruiker insprak na een afspraak. Haal er alleen uit wat er echt in staat. Verzin niets en bereken niets.
+Antwoord met JSON:
+- "duur": de woorden die zeggen hoelang de gebruiker gewerkt heeft, letterlijk overgenomen, zoals "2 uur", "anderhalf uur" of "van 9 tot half 12". Staat er geen werktijd in, dan "". Het uur van een afspraak is geen werktijd.
+- "materiaal": wat de gebruiker gebruikt, geleverd of verkocht heeft. Per stuk: "wat" = het aantal en de naam, letterlijk, "prijs" = alleen het bedrag in euro, of "" als er geen gezegd is, "per_stuk" = true als de prijs per stuk is. Wat nog gekocht of besteld moet worden, is een taak en geen materiaal.
+- "taken": wat de gebruiker nog moet doen of beloofde te doen. Per taak: "taak" = kort, zonder het tijdstip, "wanneer" = de woorden over dag en uur, letterlijk, of "". Wat al gedaan is, is geen taak. Wat iemand anders zal doen, ook niet.
+Staat er niets van in, geef dan "" en [].
+
+Voorbeelden:
+"kraan vervangen, anderhalf uur bezig geweest, twee koppelingen gebruikt van 8 euro per stuk, morgen factuur opsturen" -> {"duur":"anderhalf uur","materiaal":[{"wat":"twee koppelingen","prijs":"8","per_stuk":true}],"taken":[{"taak":"factuur opsturen","wanneer":"morgen"}]}
+"Goed gesprek met de ouders van Lien. Ze gaat vooruit voor wiskunde. Haar vader belt me volgende week." -> {"duur":"","materiaal":[],"taken":[]}
+"gewerkt van 8 tot 12, ik moet nog een nieuwe pomp bestellen" -> {"duur":"van 8 tot 12","materiaal":[],"taken":[{"taak":"nieuwe pomp bestellen","wanneer":""}]}"""
+
+
+def _lijst_van(**velden):
+    return {"type": "array", "items": {"type": "object", "properties": velden, "required": list(velden)}}
+
+
+VERSLAG_VORM = {
+    "type": "object",
+    "properties": {
+        "duur": {"type": "string"},
+        "materiaal": _lijst_van(wat={"type": "string"}, prijs={"type": "string"}, per_stuk={"type": "boolean"}),
+        "taken": _lijst_van(taak={"type": "string"}, wanneer={"type": "string"}),
+    },
+    "required": ["duur", "materiaal", "taken"],
+}
+
+
+def lees_duur(tekst):
+    """Het aantal uren in woorden als "anderhalf uur" of "van 9 tot half 12". Geeft 0 als het niet lukt."""
+    t = tekst.casefold()
+    if g := re.search(r"\b(?:van|tussen) (.+?) (?:tot|en) (.+)", t):
+        begin, einde = zoek_uur("om " + g[1]), zoek_uur("om " + g[2])
+        if begin and einde:
+            minuten = einde[0] * 60 + einde[1] - begin[0] * 60 - begin[1]
+            return (minuten + 720 if minuten < 0 else minuten) / 60 if minuten > -720 else 0
+    if re.search(r"\b(anderhalf|anderhalve)\b", t):
+        return 1.5
+    uren = 0
+    if g := re.search(rf"\b(\d{{1,2}}[.,]\d{{1,2}}|{GETAL})( en (?:een |één )?(?:half|halve))? ?(?:uur|uren|uurtjes?|u(?![a-z]))(?: en (?:een )?(half|kwartier)\b)?", t):
+        uren = float(g[1].replace(",", ".")) if g[1][0].isdigit() else getal(g[1])
+        uren += .5 if g[3] or g[4] == "half" else .25 if g[4] else 0
+    elif re.search(r"\b(half ?uur|halfuurtje)\b", t):
+        uren = .5
+    elif g := re.search(r"\b(drie )?kwartier\b", t):
+        uren = .75 if g[1] else .25
+    if g := re.search(rf"\b{GETAL} ?(?:minuten|min)\b", t) or re.search(r"\b\d{1,2} ?(?:uur|u) ?(\d\d)\b", t):
+        uren += getal(g[1]) / 60
+    return uren if uren <= 24 else 0
+
+
+def bedragen(tekst):
+    """Alle getallen in de tekst, ook uitgeschreven en als "45 euro 50"."""
+    t = re.sub(r"(\d+) (?:euro|€) (\d\d)\b", r"\1,\2 \1", tekst.casefold())
+    t = re.sub(r"(\d)[. ](\d{3})(?!\d)", r"\1\2 \g<0>", t)
+    return {float(x.replace(",", ".")) for x in re.findall(r"\d+(?:[.,]\d{1,2})?", t)} | {
+        float(GETALLEN[w]) for w in re.findall(r"\w+", t) if w in GETALLEN}
+
+
+def lees_getal(waarde):
+    """Een getal dat iemand typte, als tekst: "2,50" wordt "2.5". Leeg mag."""
+    waarde = re.sub(r"[€\s]", "", str(waarde or "")).replace(",", ".")
+    if not waarde:
+        return ""
+    if not re.fullmatch(r"\d{1,6}(\.\d{1,4})?", waarde):
+        raise ValueError
+    return f"{round(float(waarde), 2):g}" if float(waarde) < 100000 else str(round(float(waarde), 2))
+
+
+def noem_euro(bedrag):
+    return "€ " + f"{float(bedrag):.2f}".replace(".00", "").replace(".", ",")
+
+
+def maak_voorstel(soort, tekst="", getal="", dag="", uur=""):
+    return {"nr": secrets.token_hex(4), "soort": soort, "tekst": tekst, "getal": getal, "dag": dag, "uur": uur, "staat": "open", "taak": 0}
+
+
+def maak_voorstellen(tekst, afspraak, nu):
+    """Vraagt de AI op de telefoon wat er in de notitie staat. Wat niet in de notitie staat, valt weg. Kan Gestopt geven."""
+    uit, gewoon = {}, re.sub(r"\s+", " ", tekst).casefold()
+    for model in dict.fromkeys((opdracht_model(), MODEL)):
+        try:
+            uit = json.loads(lees_ollama({
+                "model": model, "format": VERSLAG_VORM,
+                "messages": [{"role": "system", "content": SYSTEEM_VERSLAG}, {"role": "user", "content": f'"{tekst}"'}],
+            }))
+            break
+        except (AIFout, ValueError) as fout:
+            print(f"Voorstellen bij verslag: {type(fout).__name__}", flush=True)
+    uit = uit if isinstance(uit, dict) else {}
+
+    def rijen(naam):
+        return [r for r in uit.get(naam) or [] if isinstance(r, dict)][:12]
+
+    lijst = []
+    duur = re.sub(r"\s+", " ", str(uit.get("duur") or "")).strip(" .,").casefold()
+    # "de afspraak om 2 uur" zegt wanneer, niet hoelang.
+    letterlijk = duur and re.search(rf"(?<!\bom )(?<!\brond )(?<!\btegen )(?<!\bvanaf )\b{re.escape(duur)}", gewoon)
+    uren = lees_duur(duur) if letterlijk else 0
+    if uren:
+        lijst.append(maak_voorstel("uren", getal=lees_getal(round(uren, 2))))
+    elif afspraak and afspraak["soort"] == "Zelfstandig" and not afspraak["heledag"]:
+        lengte = datetime.fromisoformat(afspraak["einde"]) - datetime.fromisoformat(afspraak["begin"])
+        if timedelta(0) < lengte <= timedelta(hours=16):
+            lijst.append(maak_voorstel("uren", "volgens je agenda", lees_getal(round(lengte.total_seconds() / 3600, 2))))
+    for r in rijen("materiaal"):
+        wat = maak_schoon(r.get("wat"), 120)
+        if not wat or not is_genoemd(wat, tekst):
+            continue
+        try:
+            prijs = float(lees_getal(re.sub(r"(?i)euro", "", str(r.get("prijs") or ""))) or 0)
+        except ValueError:
+            prijs = 0
+        if prijs not in bedragen(tekst):
+            prijs = 0
+        aantal = re.match(rf"(?i){GETAL}\b", wat)
+        if prijs and r.get("per_stuk") is True and aantal and getal(aantal[1].casefold()) > 1:
+            wat += f" ({noem_euro(prijs)} per stuk)"
+            prijs *= getal(aantal[1].casefold())
+        lijst.append(maak_voorstel("materiaal", wat, lees_getal(prijs) if prijs else ""))
+    for r in rijen("taken"):
+        taak, wanneer = maak_schoon(r.get("taak"), 120), maak_schoon(r.get("wanneer"), 80)
+        if not taak or not is_genoemd(taak, tekst):
+            continue
+        # "morgen" telt vanaf nu, ook als je het voorstel pas later aanvaardt.
+        try:
+            dag, uur, _ = lees_wanneer(wanneer, nu) if wanneer and wanneer.casefold() in gewoon else (None, "", "")
+        except (ValueError, OverflowError):
+            dag, uur = None, ""
+        lijst.append(maak_voorstel("taak", taak[0].upper() + taak[1:], dag=dag.isoformat() if dag else "", uur=uur))
+    return lijst
+
+
+def zoek_voorstellen(nummer):
+    """Voor een verslag dat op de pagina gemaakt is: zoekt voorstellen op de achtergrond."""
+    verslag_bezig.add(nummer)
+
+    def werk():
+        try:
+            with ai_slot:
+                verslag = next((v for v in lees_verslagen() if v["id"] == nummer), None)
+                if not verslag:
+                    return
+                nieuw = maak_voorstellen(verslag["tekst"], verslag if verslag["begin"] else None, datetime.now())
+            with db_slot, db:
+                rij = db.execute("SELECT voorstellen FROM verslagen WHERE id = ?", (nummer,)).fetchone()
+                if rij:  # wat je al aanvaardde of weigerde, blijft en komt niet nog eens terug
+                    oud = [v for v in json.loads(rij["voorstellen"]) if v["staat"] != "open"]
+                    al = {(v["soort"], v["tekst"].casefold() if v["soort"] != "uren" else "") for v in oud}
+                    nieuw = [v for v in nieuw if (v["soort"], v["tekst"].casefold() if v["soort"] != "uren" else "") not in al]
+                    db.execute("UPDATE verslagen SET voorstellen = ? WHERE id = ?", (json.dumps(oud + nieuw, ensure_ascii=False), nummer))
+        finally:
+            verslag_bezig.discard(nummer)
+
+    threading.Thread(target=werk, daemon=True).start()
+
+
+def beslis_voorstel(nummer, nr, staat, waarden=None):
+    """Zet een voorstel op "ja", "nee" of terug op "open". Een aanvaarde taak komt bij je taken. Geeft een foutmelding of ''."""
+    if staat not in ("ja", "nee", "open"):
+        raise ValueError
+    with db_slot, db:
+        rij = db.execute("SELECT * FROM verslagen WHERE id = ?", (nummer,)).fetchone()
+        lijst = json.loads(rij["voorstellen"]) if rij else []
+        v = next((v for v in lijst if v["nr"] == nr), None)
+        if not v or v["staat"] == staat:
+            return ""
+        if v["taak"]:  # terugnemen: de taak gaat weer weg, tenzij je ze intussen afwerkte
+            db.execute("DELETE FROM taken WHERE id = ? AND klaar = 0", (v["taak"],))
+            v["taak"] = 0
+        if staat == "ja":
+            if waarden:
+                v["tekst"] = maak_schoon(waarden.get("tekst", v["tekst"]), 160)
+                try:
+                    v["getal"] = lees_getal(waarden.get("getal", v["getal"]))
+                    v["dag"] = str(date.fromisoformat(waarden["dag"])) if waarden.get("dag") else v["dag"] if "dag" not in waarden else ""
+                except ValueError:
+                    return "Dat getal of die dag begrijp ik niet."
+            if v["soort"] == "uren" and not v["getal"]:
+                return "Hoeveel uur?"
+            if v["soort"] != "uren" and not v["tekst"]:
+                return "Vul eerst in wat het is."
+            if v["soort"] == "taak":
+                hoogste = db.execute("SELECT COALESCE(MAX(id), 0) FROM taken").fetchone()[0]
+                goed, tekst = bewaar_taak(v["tekst"], date.fromisoformat(v["dag"]) if v["dag"] else None,
+                                          v["uur"] if v["dag"] else "", "", v["tekst"], datetime.now().replace(second=0, microsecond=0))
+                if not goed:
+                    return tekst.replace(" Er is niets bewaard.", " Kies een andere dag.")
+                nieuw = db.execute("SELECT id FROM taken WHERE id > ?", (hoogste,)).fetchone()
+                if nieuw:
+                    v["taak"] = nieuw["id"]
+                    db.execute("UPDATE taken SET soort = ? WHERE id = ? AND soort = ''", (rij["soort"], nieuw["id"]))
+        v["staat"] = staat
+        db.execute("UPDATE verslagen SET voorstellen = ? WHERE id = ?", (json.dumps(lijst, ensure_ascii=False), nummer))
+    return ""
+
+
+def voeg_voorstel_toe(nummer, soort):
+    """Een leeg voorstel dat je zelf invult, als de AI iets miste."""
+    if soort not in VOORSTEL_SOORTEN:
+        raise ValueError
+    with db_slot, db:
+        rij = db.execute("SELECT voorstellen FROM verslagen WHERE id = ?", (nummer,)).fetchone()
+        if rij:
+            db.execute("UPDATE verslagen SET voorstellen = ? WHERE id = ?",
+                       (json.dumps(json.loads(rij["voorstellen"]) + [maak_voorstel(soort)], ensure_ascii=False), nummer))
+
+
+def noem_voorstel(v):
+    if v["soort"] == "uren":
+        return f"{v['getal'].replace('.', ',')} uur" + (f" ({v['tekst']})" if v["tekst"] else "")
+    if v["soort"] == "materiaal":
+        return ("" if v["tekst"].casefold() == "materiaal" else "materiaal: ") + v["tekst"] + (f", {noem_euro(v['getal'])}" if v["getal"] else ", prijs onbekend")
+    moment = noem_moment({"dag": v["dag"], "uur": v["uur"], "herhaling": ""})
+    return f"taak: {v['tekst']}" + (f", {moment}" if moment else "")
+
+
+# In een gesprek: "nieuw verslag", en daarna vertellen. Zo werkt het ook als je belt.
+
+NIEUW_VERSLAG = re.compile(r"(?is)\W*(?:(?:maak|start|open|begin|noteer|ik wil|doe)\b(?: me| eens| even| maar)*\s+)?(?:een |mijn )?nieuwe? verslag(?:je)?\b[\s:,.!?-]*(.*)")
+VERSLAG_BIJ = re.compile(r"(?is)(?:over|van|voor|bij)\s+([^:,.\n]{2,60})(?:[:,.\n]\s*(.*))?$")
+GEEN_VERSLAG = re.compile(r"(?i)\W*(nee|neen|stop|laat( het| dat)? maar( zitten)?|annule\w*|niets|toch niet)\W*(bedankt|dank je)?\W*")
+OVERNEMEN = re.compile(r"(?i)\W*((ja|jawel|ok[eé]?|oké|goed|prima|graag|doe maar|is goed|zeker|klopt|dat klopt)\W*)*"
+                       r"((neem|voeg|bewaar)\W+)?((alleen|enkel|ook|maar|de|het|die|dat|ze|alles|allemaal|en|uren|materiaal|ta(ak|ken)|voorstellen)(\W+|$))*(over(nemen)?|toe(voegen)?|graag|bewaren)?\W*")
+VERSLAG_VRAAG = re.compile(r"(?i)^\W*((toon|lees|open|zoek|geef)\b.*\b(mijn|het|de|alle|laatste|vorige?)\s+(\w+\s+)?verslag(je)?(en|s)?\b"
+                           r"|(welke|hoeveel)\s+verslagen\b|wat (staat|stond|schreef|noteerde|zei|heb) .*\bverslag(je)?(en|s)?\b)")
+VERSLAG_VULWOORDEN = KLEINE_WOORDEN | set(
+    "toon lees open zoek geef me mij eens welke hoeveel verslag verslagen verslagje verslagjes wat staat stond schreef noteerde zei heb had "
+    "alle laatste vorige vorig deze dit heeft ooit gemaakt geschreven genoteerd voorlezen voor over bij van met vandaag gisteren eergisteren week maand dag zijn er allemaal".split()
+) | set(DAGEN) | set(MAANDEN)
+
+
+def verslag_verwacht():
+    """Vertelt iemand net een verslag in een gesprek? Dan blijft de opname op de telefoon."""
+    nu = datetime.now()
+    return any(nu - tijd < VERSLAG_WACHT for tijd, _ in list(wacht_verslag.values()))
+
+
+def verslag_in_gesprek(tekst):
+    """Handelt een bericht over verslagen af. Geeft False als het ergens anders over gaat."""
+    gesprek, nu = dit_gesprek(), datetime.now()
+    wacht, voorstel = wacht_verslag.pop(gesprek, None), voorstel_voor.pop(gesprek, None)
+    wacht = wacht if wacht and nu - wacht[0] < VERSLAG_WACHT else None
+    voorstel = voorstel if voorstel and nu - voorstel[0] < VERSLAG_WACHT else None
+    if g := NIEUW_VERSLAG.fullmatch(tekst):
+        afspraak, notitie = vorige_afspraak(nu), g[1].strip()
+        if (b := VERSLAG_BIJ.match(notitie)) and (gevonden := zoek_afspraak_bij(b[1], nu)):
+            afspraak, notitie = gevonden, (b[2] or "").strip()
+        if not notitie:
+            wacht_verslag[gesprek] = (nu, afspraak)
+            bewaar_bericht("assistent", f"Vertel maar, ik schrijf het op bij {noem_afspraak(afspraak)}." if afspraak
+                           else "Vertel maar, ik schrijf het op.", "verslag")
+            return True
+    elif wacht and GEEN_VERSLAG.fullmatch(tekst):
+        bewaar_bericht("assistent", "Goed, geen verslag.", "verslag")
+        return True
+    elif wacht:
+        afspraak, notitie = wacht[1], tekst
+    elif voorstel and OVERNEMEN.fullmatch(tekst):
+        neem_over(voorstel[1], tekst)
+        return True
+    elif VERSLAG_VRAAG.search(tekst):
+        bewaar_bericht("assistent", antwoord_verslagen(tekst), "verslag")
+        return True
+    else:
+        return False
+    try:
+        voorstellen = maak_voorstellen(notitie, afspraak, nu)
+        controleer_stop(vast=True)
+    except Gestopt:
+        voorstellen = []
+    nummer, spoor = met_spoor(lambda: bewaar_verslag(notitie, afspraak, voorstellen))
+    regels = [f"✓ Verslag bewaard{' bij ' + noem_afspraak(afspraak) if afspraak else ''}."]
+    if voorstellen:
+        regels += ["Mijn voorstellen:", *(f"- {noem_voorstel(v)}" for v in voorstellen), 'Zeg "neem over", of kies zelf bij Verslagen.']
+        voorstel_voor[gesprek] = (datetime.now(), nummer)
+    bewaar_bericht("assistent", "\n".join(regels), "verslag", spoor=spoor)
+    return True
+
+
+def neem_over(nummer, tekst):
+    """Aanvaardt alle open voorstellen, of alleen de soorten die genoemd worden."""
+    t = tekst.casefold()
+    soorten = [s for s, p in zip(VOORSTEL_SOORTEN, (r"\buren\b", r"\bmateriaal\b", r"\bta(ak|ken)\b")) if re.search(p, t)] or VOORSTEL_SOORTEN
+    verslag = next((v for v in lees_verslagen() if v["id"] == nummer), None)
+    kies = [v for v in verslag["voorstellen"] if v["staat"] == "open" and v["soort"] in soorten] if verslag else []
+    uitslagen, spoor = met_spoor(lambda: [(v, beslis_voorstel(nummer, v["nr"], "ja")) for v in kies])
+    bewaar_bericht("assistent", "\n".join(f"⚠ {noem_voorstel(v)}: {fout}" if fout else f"✓ {noem_voorstel(v)}" for v, fout in uitslagen)
+                   or "Er zijn geen open voorstellen meer.", "verslag", spoor=spoor)
+
+
+def zoek_afspraak_bij(woorden, nu):
+    """De recentste afspraak met deze woorden in de naam, voor "nieuw verslag over Janssens"."""
+    if not zoekwoorden(woorden):
+        return None
+    gevonden = [a for a in zoek_afspraken(nu.date() - timedelta(days=14), nu.date(), zoek=woorden)
+                if a["begin"] <= nu.isoformat(" ", "minutes")]
+    return gevonden[-1] if gevonden else None
+
+
+def antwoord_verslagen(tekst):
+    verslagen = lees_verslagen()
+    if not verslagen:
+        return 'Je hebt nog geen verslagen. Zeg "nieuw verslag" om er een te maken.'
+    if periode := zoek_periode(tekst, date.today()):
+        verslagen = [v for v in verslagen if str(periode[0]) <= (v["begin"] or v["gemaakt"])[:10] <= str(periode[1])]
+    woorden = [w for w in re.findall(r"\w+", tekst.casefold()) if w not in VERSLAG_VULWOORDEN and not w.isdigit()]
+    verslagen = [v for v in verslagen if all(w in f"{v['titel']} {v['plaats']} {v['tekst']}".casefold() for w in woorden)]
+    if not verslagen:
+        return "Daar vind ik geen verslag over. Bij Verslagen zie je ze allemaal."
+    meer = re.search(r"(?i)\b(verslagen|verslagjes|alle)\b", tekst)
+    delen = [f"{noem_afspraak(v) if v['begin'] else noem_dag(date.fromisoformat(v['gemaakt'][:10])).capitalize()}\n"
+             + (v["tekst"] if not meer or len(v["tekst"]) < 160 else v["tekst"][:150].rsplit(" ", 1)[0] + "…")
+             + "".join(f"\n- {noem_voorstel(x)}" for x in v["voorstellen"] if x["staat"] == "ja" and not meer)
+             for v in verslagen[:5 if meer else 1]]
+    rest = len(verslagen) - len(delen)
+    return "\n\n".join(delen) + (f"\n\nEr {'zijn' if rest > 1 else 'is'} nog {rest} {'andere' if rest > 1 else 'ander'}, zie Verslagen." if rest else "")
+
+
+# ---------------------------------------------------------------- 7. Spraak
+#
+# De pagina stuurt een opname naar deze telefoon. whisper.cpp zet ze hier om naar
+# tekst. De opname gaat niet naar het internet en wordt nergens bewaard.
+
+SPRAAK_MAP = Path(os.environ.get("ASSISTENT_SPRAAK", MAP / "spraak"))
+SPRAAK_BESTAND = SPRAAK_MAP / "spraak.json"
+SPRAAK_POORT = int(os.environ.get("ASSISTENT_SPRAAKPOORT", "8091"))
+MAX_OPNAME = 60  # seconden
+SPRAAK_WACHTTIJD = 180
+WHISPER_VERSIE = "1.9.6"
+WHISPER_BRON = f"https://github.com/ggml-org/whisper.cpp/archive/refs/tags/v{WHISPER_VERSIE}.tar.gz"
+MODEL_BRON = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/"
+SPRAAKMODELLEN = {  # bestand, controlegetal (sha1), grootte in MB
+    "groot": ("ggml-large-v3-turbo-q8_0.bin", "01bf15bedffe9f39d65c1b6ff9b687ea91f59e0e", 874),
+    "klein": ("ggml-small-q8_0.bin", "bcad8a2083f4e53d648d586b7dbc0cd673d8afad", 264),
+}
+TE_TRAAG = 8  # seconden voor een korte zin; duurt het langer, dan kiezen we het kleine model
+# Voorbeeldzinnen helpen het model om de juiste woorden te herkennen.
+SPRAAK_HINT = ("Zet melk, choco en wc-papier op de boodschappenlijst. Haal de boter van de lijst. "
+               "Herinner me morgen om 9 uur aan de garage. Wat staat er vrijdag op mijn agenda? "
+               "Boodschappen: olijfolie, courgettes, kipfilet, mozzarella, toiletpapier, yoghurt, gehakt. "
+               "School: oudercontact, toetsen, vakgroep, klassenraad. Werk: offerte, factuur, leverancier.")
+# Bij stilte of ruis verzint het model soms ondertitels.
+VERZONNEN = re.compile(r"(?i)ondertitel|amara\.org|tv gelderland|bedankt voor het kijken|^\W*$")
+spraak_slot = threading.Lock()
+SPRAAK_RUST = 5 * 60  # seconden zonder spraak, daarna geven we het werkgeheugen weer vrij
+spraak_beheer = threading.Lock()
+spraak_proces, spraak_gebruikt = None, 0.0
+
+
+class SpraakFout(Exception):
+    pass
+
+
+def lees_spraak():
+    """Instellingen van de spraakherkenning, of None als ze niet geinstalleerd is."""
+    try:
+        gegevens = json.loads(SPRAAK_BESTAND.read_text(encoding="utf-8"))
+        programma, model = Path(gegevens["programma"]), Path(gegevens["model"])
+        return (programma, model) if programma.is_file() and model.is_file() else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def spraak_draait():
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{SPRAAK_POORT}/health", timeout=3) as antwoord:
+            return antwoord.status == 200
+    except (OSError, http.client.HTTPException):
+        return False
+
+
+def start_spraak(programma, model, wacht=60):
+    """Start whisper-server, alleen bereikbaar vanaf de telefoon zelf."""
+    with open(SPRAAK_MAP / "spraak.log", "w") as logboek:
+        proces = subprocess.Popen(
+            [str(programma), "-m", str(model), "--host", "127.0.0.1", "--port", str(SPRAAK_POORT),
+             "-l", "nl", "-t", str(min(4, os.cpu_count() or 4))],
+            stdout=logboek, stderr=logboek, start_new_session=True,
+        )
+    for _ in range(wacht * 2):
+        if proces.poll() is not None:
+            return None
+        if spraak_draait():
+            return proces
+        time.sleep(0.5)
+    proces.terminate()
+    return None
+
+
+def maak_spraak_klaar():
+    """Start de spraakherkenning als ze niet draait. Ze staat alleen aan wanneer je ze gebruikt."""
+    global spraak_proces, spraak_gebruikt
+    with spraak_beheer:
+        spraak_gebruikt = time.monotonic()
+        if spraak_draait():
+            return True
+        spraak = lees_spraak()
+        if not spraak:
+            return False
+        stop_spraak_proces()
+        spraak_proces = start_spraak(*spraak)
+        return spraak_proces is not None
+
+
+def stop_spraak_proces():
+    global spraak_proces
+    if spraak_proces:
+        spraak_proces.terminate()
+        spraak_proces.wait()
+        spraak_proces = None
+
+
+def spraak_lus():
+    while True:
+        time.sleep(20)
+        with spraak_slot, spraak_beheer:  # nooit stoppen midden in een opname
+            if time.monotonic() - spraak_gebruikt > SPRAAK_RUST:
+                stop_spraak_proces()
+
+
+def meet_opname(opname):
+    """Controleert de opname (WAV, 16 kHz, mono) en geeft de lengte in seconden."""
+    try:
+        with wave.open(io.BytesIO(opname)) as w:
+            if (w.getnchannels(), w.getsampwidth(), w.getframerate()) != (1, 2, 16000):
+                raise SpraakFout("Deze opname kan ik niet lezen.")
+            duur = w.getnframes() / 16000
+    except (wave.Error, EOFError):
+        raise SpraakFout("Deze opname kan ik niet lezen.") from None
+    if duur > MAX_OPNAME + 5:
+        raise SpraakFout("Die opname is te lang. Spreek hoogstens een minuut.")
+    return duur
+
+
+def formulier(velden, opname):
+    """Geeft (inhoud, soort) om een opname te versturen."""
+    grens = secrets.token_hex(16)
+    delen = [f'--{grens}\r\nContent-Disposition: form-data; name="{n}"\r\n\r\n{w}\r\n'.encode() for n, w in velden.items()]
+    delen += [f'--{grens}\r\nContent-Disposition: form-data; name="file"; filename="opname.wav"\r\n'
+              "Content-Type: audio/wav\r\n\r\n".encode(), opname, f"\r\n--{grens}--\r\n".encode()]
+    return b"".join(delen), f"multipart/form-data; boundary={grens}"
+
+
+def herken_cloud(cloud, opname):
+    """Vlot bellen: laat de aanbieder luisteren. Alleen als de app daar per opname om vraagt.
+
+    Namen uit je agenda of geheugen sturen we niet mee. Geeft None als het niet lukt."""
+    adres = CLOUD_AANBIEDERS[cloud["aanbieder"]].get("spraak")
+    if not adres:
+        return None
+    inhoud, soort = formulier({"model": "whisper-large-v3-turbo", "language": "nl", "response_format": "json", "temperature": "0"}, opname)
+    try:
+        with urllib.request.urlopen(urllib.request.Request(adres, data=inhoud, headers={
+                "Content-Type": soort, "Authorization": f"Bearer {cloud['sleutel']}", "User-Agent": "assistent/1.0"}), timeout=12) as antwoord:
+            return maak_leesbaar(json.load(antwoord)["text"])
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError) as fout:
+        print(f"Vlotte spraak lukte niet ({type(fout).__name__}), lokaal herkend.", flush=True)
+        return None
+
+
+def herken(opname):
+    """Zet een opname om naar tekst, op de telefoon zelf."""
+    duur = meet_opname(opname)
+    velden = {"language": "nl", "response_format": "json", "temperature": "0", "no_timestamps": "true",
+              "prompt": SPRAAK_HINT + (eigen_woorden() if db else ""), "suppress_nst": "true",
+              # Korte opnames hoeven niet met 30 seconden stilte aangevuld te worden: veel sneller.
+              "audio_ctx": str(audio_venster(duur))}
+    inhoud, soort = formulier(velden, opname)
+    verzoek = urllib.request.Request(f"http://127.0.0.1:{SPRAAK_POORT}/inference", data=inhoud, headers={"Content-Type": soort})
+    try:
+        with spraak_slot, urllib.request.urlopen(verzoek, timeout=SPRAAK_WACHTTIJD) as antwoord:
+            tekst = json.loads(antwoord.read())["text"]
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
+        raise SpraakFout("De spraakherkenning antwoordt niet. Herstart de assistent in Termux.") from None
+    return maak_leesbaar(tekst)
+
+
+def maak_leesbaar(tekst):
+    tekst = re.sub(r"\s+", " ", str(tekst)).strip()
+    # Bij korte opnames schrijft het model soms dezelfde zin twee keer na elkaar.
+    zinnen = []
+    for zin in re.split(r"(?<=[.!?]) ", tekst):
+        if not zinnen or zin.casefold() != zinnen[-1].casefold():
+            zinnen.append(zin)
+    tekst = " ".join(zinnen)
+    return "" if VERZONNEN.search(tekst) else tekst[:MAX_BERICHT]
+
+
+def eigen_woorden():
+    """Namen en woorden uit je eigen agenda, taken en lijst. Zo herkent het model ze beter."""
+    vandaag = date.today()
+    teksten = [lees_naam()] + [a["naam"] for a in lees_agendas()] + [t["titel"] for t in lees_taken()[:15]]
+    teksten += [i["product"] for i in lees_lijst()[:15]] + [f["tekst"] for f in lees_feiten()[-10:]]
+    teksten += [a["titel"] for a in zoek_afspraken(vandaag - timedelta(days=2), vandaag + timedelta(days=21))]
+    uit, gezien, lengte = [], set(SPRAAK_HINT.casefold().replace(",", " ").replace(".", " ").split()), 0
+    for tekst in teksten:
+        for woord in re.findall(r"[^\W\d_][\w'’-]{3,24}", tekst):
+            if woord.casefold() in gezien | KLEINE_WOORDEN or lengte + len(woord) > 250:
+                continue
+            gezien.add(woord.casefold())
+            uit.append(woord)
+            lengte += len(woord) + 2
+    return f" Andere woorden: {', '.join(uit)}." if uit else ""
+
+
+def audio_venster(duur):
+    """Hoeveel van de 30 seconden het model bekijkt (1500 = alles). 0 betekent alles."""
+    return 0 if duur > 20 else max(640, int(duur * 50) + 192)
+
+
+def download(link, doel, controle="", naam=""):
+    """Haalt een groot bestand op, gaat verder waar het stopte, en controleert het."""
+    def klopt(pad):
+        som = hashlib.sha1()
+        with open(pad, "rb") as bestand:
+            while blok := bestand.read(1 << 20):
+                som.update(blok)
+        return som.hexdigest() == controle
+
+    if doel.is_file() and (not controle or klopt(doel)):
+        return
+    deel = doel.with_name(doel.name + ".deel")
+    for poging in range(5):
+        al = deel.stat().st_size if deel.exists() else 0
+        verzoek = urllib.request.Request(link, headers={"User-Agent": "assistent/1.0", **({"Range": f"bytes={al}-"} if al else {})})
+        try:
+            with urllib.request.urlopen(verzoek, timeout=60) as antwoord:
+                verder = antwoord.status == 206
+                al = al if verder else 0
+                totaal = al + int(antwoord.headers.get("Content-Length") or 0)
+                getoond = -1
+                with open(deel, "ab" if verder else "wb") as bestand:
+                    while blok := antwoord.read(1 << 18):
+                        bestand.write(blok)
+                        al += len(blok)
+                        procent = al * 100 // totaal if totaal else 0
+                        if procent != getoond:
+                            getoond = procent
+                            print(f"\r  {naam}: {procent}%", end="", flush=True)
+            print()
+            if totaal > al:
+                continue  # verbinding viel weg: ga verder
+        except urllib.error.HTTPError as fout:
+            if fout.code != 416:  # 416: het bestand was al volledig binnen
+                print(f"\n  Fout {fout.code}, ik probeer opnieuw...")
+                time.sleep(3)
+                continue
+        except (OSError, http.client.HTTPException):
+            print("\n  Verbinding onderbroken, ik probeer opnieuw...")
+            time.sleep(3)
+            continue
+        if not controle or klopt(deel):
+            os.replace(deel, doel)
+            return
+        deel.unlink()  # beschadigd: begin opnieuw
+    sys.exit(f"Het downloaden van {naam} lukte niet. Controleer je internet en probeer opnieuw.")
+
+
+def voer_uit(opdracht, **opties):
+    if subprocess.run(opdracht, check=False, **opties).returncode:
+        sys.exit("\nDeze stap lukte niet. Maak een schermafbeelding van de laatste regels hierboven.")
+
+
+def meet_snelheid(programma, model):
+    """Seconden voor een opname van 4 seconden, of None als het niet werkt."""
+    proces = start_spraak(programma, model)
+    if not proces:
+        return None
+    try:
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as w:
+            w.setnchannels(1), w.setsampwidth(2), w.setframerate(16000)
+            w.writeframes(bytes(4 * 32000))
+        tijden = []
+        for _ in range(2):
+            begin = time.monotonic()
+            herken(buffer.getvalue())
+            tijden.append(time.monotonic() - begin)
+        return min(tijden)
+    except SpraakFout:
+        return None
+    finally:
+        proces.terminate()
+        proces.wait()
+
+
+def installeer_spraak():
+    """Opdracht 'assistent spraak': installeert en test de spraakherkenning op deze telefoon."""
+    with socket.socket() as s:
+        bezet = s.connect_ex(("127.0.0.1", POORT)) == 0
+    if bezet or spraak_draait():
+        sys.exit("De assistent draait nog. Stop hem eerst met CTRL + C en probeer opnieuw.")
+    keuze = sys.argv[2] if len(sys.argv) > 2 else ""
+    if keuze and keuze not in SPRAAKMODELLEN:
+        sys.exit("Kies uit: groot of klein. Of laat het weg, dan kies ik zelf.")
+    SPRAAK_MAP.mkdir(parents=True, exist_ok=True)
+    print("Ik installeer de spraakherkenning. Dat duurt 10 tot 30 minuten.")
+    print("Gebruik wifi, steek de lader in en laat Termux open.\n")
+    if shutil.which("termux-wake-lock"):
+        subprocess.run(["termux-wake-lock"], check=False)
+
+    programma = SPRAAK_MAP / f"whisper-server-{WHISPER_VERSIE}"
+    if not programma.is_file():
+        print("Stap 1 van 4: hulpprogramma's")
+        if not all(shutil.which(p) for p in ("cmake", "clang", "make")):
+            if not shutil.which("pkg"):
+                sys.exit("Installeer eerst cmake, clang en make.")
+            voer_uit(["pkg", "install", "-y", "-o", "Dpkg::Options::=--force-confold", "cmake", "clang", "make"])
+        print("\nStap 2 van 4: whisper.cpp ophalen en bouwen (5 tot 15 minuten)")
+        pak = SPRAAK_MAP / "whisper.tar.gz"
+        download(WHISPER_BRON, pak, naam="whisper.cpp")
+        bron = SPRAAK_MAP / f"whisper.cpp-{WHISPER_VERSIE}"
+        shutil.rmtree(bron, ignore_errors=True)
+        with tarfile.open(pak) as archief:
+            archief.extractall(SPRAAK_MAP, filter="data")
+        voer_uit(["cmake", "-S", str(bron), "-B", str(bron / "build"), "-DCMAKE_BUILD_TYPE=Release",
+                  "-DBUILD_SHARED_LIBS=OFF", "-DWHISPER_BUILD_TESTS=OFF", "-DGGML_OPENMP=OFF"],
+                 stdout=subprocess.DEVNULL)
+        voer_uit(["cmake", "--build", str(bron / "build"), "--target", "whisper-server", "-j", "4"])
+        shutil.copy2(bron / "build" / "bin" / "whisper-server", programma)
+        shutil.rmtree(bron, ignore_errors=True)
+        pak.unlink(missing_ok=True)
+    else:
+        print("Stap 1 en 2 van 4: al in orde")
+
+    for soort in [keuze] if keuze else ["groot", "klein"]:
+        bestand, controle, mb = SPRAAKMODELLEN[soort]
+        print(f"\nStap 3 van 4: spraakmodel ophalen ({mb} MB)")
+        model = SPRAAK_MAP / bestand
+        download(MODEL_BRON + bestand, model, controle, "spraakmodel")
+        print("\nStap 4 van 4: testen hoe snel het gaat...")
+        tijd = meet_snelheid(programma, model)
+        if tijd is None:
+            sys.exit("De spraakherkenning start niet. Maak een schermafbeelding, het logboek staat in spraak/spraak.log.")
+        print(f"  Een korte zin duurt ongeveer {tijd:.0f} seconden.")
+        if keuze or soort == "klein" or tijd <= TE_TRAAG:
+            break
+        print("  Dat is te traag. Ik neem het kleinere model, dat is iets minder nauwkeurig.")
+    schrijf_geheim(SPRAAK_BESTAND, {"programma": str(programma), "model": str(model)})
+    print("\nGelukt! Start de assistent nu opnieuw met: assistent")
+
+
+# ---------------------------------------------------------------- 8. Toegang
+#
+# De pagina toont pas iets na aanmelden. Het wachtwoord zelf wordt nergens bewaard, alleen
+# een afdruk waaruit het niet terug te rekenen is. Elk toestel krijgt na het aanmelden een
+# eigen geheime code in de browser, zodat je maar een keer per toestel moet aanmelden.
+
+TOEGANG_BESTAND = Path(os.environ.get("ASSISTENT_TOEGANG", MAP / "toegang.json"))
+MIN_WACHTWOORD = 8
+RONDES = 400_000  # maakt gokken traag, ook voor wie het bestand in handen krijgt
+AANGEMELD_DAGEN = 390  # browsers bewaren zoiets hoogstens 400 dagen
+MAX_TOESTELLEN = 30
+
+toegang_slot = threading.RLock()
+gok_slot = threading.Lock()
+gokken = {}  # adres van het toestel: (aantal fouten, geblokkeerd tot)
+
+
+def lees_toegang():
+    """None: er is nog geen wachtwoord. {}: het bestand is stuk, dan mag niemand binnen."""
+    try:
+        t = json.loads(TOEGANG_BESTAND.read_text(encoding="utf-8"))
+        return t if {"zout", "afdruk", "rondes", "toestellen"} <= set(t) else {}
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def netjes(wachtwoord):
+    """Een spatie van het toetsenbord of een andere schrijfwijze van é mag niet storen."""
+    return unicodedata.normalize("NFC", str(wachtwoord)).strip()
+
+
+def maak_afdruk(wachtwoord, zout, rondes):
+    return hashlib.pbkdf2_hmac("sha256", netjes(wachtwoord).encode(), bytes.fromhex(zout), rondes).hex()
+
+
+def zet_wachtwoord(wachtwoord):
+    """Bewaart een nieuw wachtwoord en meldt alle toestellen af. Geeft een fout of ''."""
+    if len(netjes(wachtwoord)) < MIN_WACHTWOORD:
+        return f"Neem minstens {MIN_WACHTWOORD} tekens."
+    if len(netjes(wachtwoord)) > 200:
+        return "Dat wachtwoord is te lang."
+    zout = secrets.token_hex(16)
+    with toegang_slot:
+        schrijf_geheim(TOEGANG_BESTAND, {"zout": zout, "rondes": RONDES, "toestellen": {},
+                                         "afdruk": maak_afdruk(wachtwoord, zout, RONDES)})
+    return ""
+
+
+def controleer_wachtwoord(wachtwoord, adres):
+    """Geeft '' als het klopt, anders een fout. Na 5 fouten moet dat toestel even wachten."""
+    t = lees_toegang()
+    if not t:
+        return "Aanmelden lukt niet. Stel in Termux een nieuw wachtwoord in met: assistent wachtwoord"
+    with gok_slot:  # een poging tegelijk, zodat snel gokken niet helpt
+        fouten, tot = gokken.get(adres, (0, 0))
+        wacht = tot - time.monotonic()
+        if wacht > 0:
+            return f"Te veel pogingen. Wacht {max(1, round(wacht / 60))} min. en probeer opnieuw."
+        if hmac.compare_digest(maak_afdruk(str(wachtwoord)[:1000], t["zout"], t["rondes"]), t["afdruk"]):
+            gokken.pop(adres, None)
+            return ""
+        fouten += 1
+        if len(gokken) > 1000:
+            gokken.clear()
+        blokkeer = min(15, 2 ** (fouten - 5)) * 60 if fouten >= 5 else 0
+        gokken[adres] = (fouten, time.monotonic() + blokkeer)
+    return "Dat wachtwoord klopt niet."
+
+
+def code_afdruk(code):
+    return hashlib.sha256(code.encode()).hexdigest()
+
+
+def meld_toestel_aan():
+    """Geeft de geheime code voor dit toestel."""
+    code = secrets.token_urlsafe(32)
+    with toegang_slot:
+        t = lees_toegang()
+        t["toestellen"][code_afdruk(code)] = str(date.today())
+        nieuwste = sorted(t["toestellen"].items(), key=lambda x: x[1])[-MAX_TOESTELLEN:]
+        schrijf_geheim(TOEGANG_BESTAND, {**t, "toestellen": dict(nieuwste)})
+    return code
+
+
+def is_aangemeld(code):
+    t = lees_toegang() if code else None
+    dag = t["toestellen"].get(code_afdruk(code)) if t else None
+    return bool(dag) and dag >= str(date.today() - timedelta(days=AANGEMELD_DAGEN))
+
+
+def toestel_gezien(code):
+    """Verlengt het aanmelden van een toestel dat je blijft gebruiken."""
+    with toegang_slot:
+        t = lees_toegang()
+        if t and t["toestellen"].get(code_afdruk(code)) not in (None, str(date.today())):
+            t["toestellen"][code_afdruk(code)] = str(date.today())
+            schrijf_geheim(TOEGANG_BESTAND, t)
+
+
+def meld_af(code, alle_andere):
+    with toegang_slot:
+        t = lees_toegang()
+        if t:
+            t["toestellen"] = {k: v for k, v in t["toestellen"].items() if (k == code_afdruk(code)) == alle_andere}
+            schrijf_geheim(TOEGANG_BESTAND, t)
+
+
+def stel_wachtwoord_in():
+    """Opdracht 'assistent wachtwoord': een nieuw wachtwoord, bijvoorbeeld als je het vergat."""
+    print(f"Typ een nieuw wachtwoord (minstens {MIN_WACHTWOORD} tekens) en druk op Enter.")
+    print("Je ziet niets verschijnen, dat is normaal.")
+    eerste = getpass.getpass("Wachtwoord: ")
+    if netjes(getpass.getpass("Nog eens:   ")) != netjes(eerste):
+        sys.exit("Dat is niet twee keer hetzelfde. Er is niets gewijzigd.")
+    fout = zet_wachtwoord(eerste)
+    if fout:
+        sys.exit(f"{fout} Er is niets gewijzigd.")
+    print("Gelukt! Meld je op elk toestel opnieuw aan. Je hoeft de assistent niet te herstarten.")
+
+
+# ---------------------------------------------------------------- 9. Back-up
+#
+# Een back-up bevat je boodschappen, taken, gesprekken, verslagen en geheugen. Geheimen gaan bewust niet mee:
+# geen wachtwoord, geen cloudsleutel, geen agendalinks, geen meldingenkanaal en geen
+# gesprekken waarin een wachtwoord voorkomt. Zo is een zwervend back-upbestand minder erg.
+# De kopie op deze telefoon helpt bij een vergissing, niet als de telefoon stukgaat.
+# Daarom kun je ze ook ophalen op je pc of een andere telefoon.
+
+BACKUP_MAP = Path(os.environ.get("ASSISTENT_BACKUPS", MAP / "backups"))
+BACKUP_TABELLEN = ("boodschappen", "taken", "gesprekken", "berichten", "geheugen", "verslagen")
+BACKUP_DAGEN = 7  # zoveel dagelijkse kopieën blijven op de telefoon staan
+MAX_BACKUP = 60_000_000
+
+
+def maak_backup():
+    """De back-up als tekst (JSON)."""
+    with db_slot:
+        tabellen = {naam: [dict(rij) for rij in db.execute(f"SELECT * FROM {naam} ORDER BY id")]
+                    for naam in BACKUP_TABELLEN}
+    cloud = lees_cloud() or {}
+    tabellen["berichten"] = [b for b in tabellen["berichten"] if not is_prive(cloud, b["tekst"])]
+    tabellen["gesprekken"] = [{**g, "naam": "Gesprek"} if is_prive(cloud, g["naam"]) else g for g in tabellen["gesprekken"]]
+    tabellen["verslagen"] = [{**v, "tekst": "(Niet in de back-up, want hier stond een wachtwoord in.)", "voorstellen": "[]"}
+                             if is_prive(cloud, v["tekst"] + v["voorstellen"]) else v for v in tabellen["verslagen"]]
+    return json.dumps({
+        "soort": "assistent-backup", "naam": lees_naam(), "gemaakt": datetime.now().isoformat(" ", "minutes"), "tabellen": tabellen,
+        "agendas": [{"naam": a["naam"], "soort": a["soort"]} for a in lees_agendas()],
+    }, ensure_ascii=False, indent=1).encode()
+
+
+def bewaar_kopie(naam):
+    BACKUP_MAP.mkdir(mode=0o700, parents=True, exist_ok=True)
+    nieuw = BACKUP_MAP / "bezig.tmp"
+    with os.fdopen(os.open(nieuw, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as bestand:
+        bestand.write(maak_backup())
+    os.replace(nieuw, BACKUP_MAP / naam)
+
+
+def lees_kopieen():
+    """Namen van de kopieën op deze telefoon, nieuwste eerst."""
+    try:
+        namen = [p.name for p in BACKUP_MAP.glob("*.json")]
+    except OSError:
+        return []
+    return sorted((n for n in namen if re.fullmatch(r"\d{4}-\d\d-\d\d(-\d{6}-voor-terugzetten)?\.json", n)), reverse=True)
+
+
+def dagelijkse_kopie():
+    vandaag = f"{date.today()}.json"
+    if vandaag in lees_kopieen():
+        return
+    bewaar_kopie(vandaag)
+    for soort in (False, True):
+        for oud in [n for n in lees_kopieen() if ("voor" in n) == soort][BACKUP_DAGEN:]:
+            (BACKUP_MAP / oud).unlink(missing_ok=True)
+
+
+def backup_lus():
+    while True:
+        try:
+            dagelijkse_kopie()
+        except Exception as fout:  # deze lus mag nooit stoppen
+            print(f"Back-up: {type(fout).__name__}", flush=True)
+        time.sleep(600)
+
+
+def zet_terug(inhoud):
+    """Vervangt de gegevens door die uit een back-up. Geeft (gelukt, tekst)."""
+    try:
+        backup = json.loads(inhoud)
+        if backup["soort"] != "assistent-backup" or not isinstance(backup["tabellen"], dict):
+            raise ValueError
+        gemaakt = datetime.fromisoformat(backup["gemaakt"])
+        with db_slot:
+            bewaar_kopie(f"{datetime.now():%Y-%m-%d-%H%M%S}-voor-terugzetten.json")
+            with db:  # alles of niets: bij een fout blijft alles zoals het was
+                for naam in BACKUP_TABELLEN:
+                    if naam not in backup["tabellen"]:
+                        continue  # een back-up van een oudere versie
+                    kolommen = [k["name"] for k in db.execute(f"PRAGMA table_info({naam})")]
+                    db.execute(f"DELETE FROM {naam}")
+                    for rij in backup["tabellen"][naam]:
+                        velden = [k for k in kolommen if k in rij]
+                        if "id" not in velden or not all(isinstance(rij[k], (str, int)) for k in velden):
+                            raise ValueError
+                        db.execute(f"INSERT INTO {naam} ({', '.join(velden)}) VALUES ({', '.join('?' * len(velden))})",
+                                   [rij[k] for k in velden])
+                # Een back-up van voor versie 10 kent geen gesprekken: dan staat alles op Home.
+                db.execute("INSERT OR IGNORE INTO gesprekken (id, naam) VALUES (?, 'Home')", (HOME,))
+                if "gesprekken" not in backup["tabellen"]:
+                    db.execute("DELETE FROM gesprekken WHERE id != ?", (HOME,))
+                db.execute("UPDATE berichten SET gesprek = ? WHERE gesprek NOT IN (SELECT id FROM gesprekken)", (HOME,))
+                db.execute("INSERT OR REPLACE INTO instellingen (naam, waarde) "
+                           "SELECT 'herinnering_gezien', COALESCE(MAX(id), 0) FROM berichten")
+        if isinstance(backup.get("naam"), str):
+            zet_naam(backup["naam"])
+        gekoppeld = {a["naam"] for a in lees_agendas()}
+        kwijt = [str(a["naam"]) for a in backup.get("agendas", []) if a["naam"] not in gekoppeld]
+    except (ValueError, KeyError, TypeError, AttributeError, sqlite3.Error):
+        return False, "Dit is geen geldige back-up. Er is niets gewijzigd."
+    except OSError:
+        return False, "Er kon geen kopie van je huidige gegevens gemaakt worden. Er is niets gewijzigd."
+    tekst = f"Teruggezet: de back-up van {noem_dag(gemaakt.date())} om {gemaakt:%H:%M}."
+    if kwijt:
+        tekst += f" Koppel deze agenda's nog opnieuw: {', '.join(kwijt)}."
+    return True, tekst
+
+
+# ---------------------------------------------------------------- 10. Webserver
+
+
+class Pagina(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass  # houdt het Termux-scherm rustig
+
+    def code(self):
+        """De geheime code van dit toestel, uit de cookie."""
+        g = re.search(r"(?:^|;\s*)assistent=([\w-]{20,100})(?:;|$)", self.headers.get("Cookie", ""))
+        return g[1] if g else ""
+
+    def stuur(self, status, inhoud, soort="application/json", code=None, bestand=""):
+        if not isinstance(inhoud, bytes):
+            inhoud = json.dumps(inhoud, ensure_ascii=False).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", soort + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(inhoud)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        if code is not None:
+            dagen = AANGEMELD_DAGEN if code else 0
+            self.send_header("Set-Cookie", f"assistent={code}; Path=/; Max-Age={dagen * 86400}; HttpOnly; SameSite=Lax")
+        if bestand:
+            self.send_header("Content-Disposition", f'attachment; filename="{bestand}"')
+        self.end_headers()
+        self.wfile.write(inhoud)
+
+    def host_klopt(self):
+        """Weigert vreemde domeinnamen, zodat een website je agenda niet kan uitlezen."""
+        host = re.sub(r":\d+$", "", self.headers.get("Host", "")).strip("[]").casefold()
+        if "." not in host and ":" not in host or host.endswith((".ts.net", ".local", ".lan", ".home")):
+            return True
+        try:
+            ipaddress.ip_address(host)
+            return True
+        except ValueError:
+            return False
+
+    def do_GET(self):
+        if not self.host_klopt():
+            return self.stuur(403, {"fout": "Onbekend adres"})
+        code = self.code()
+        if not is_aangemeld(code):
+            if self.path == "/":
+                nieuw = "nieuw" if lees_toegang() is None else "bestaand"
+                return self.stuur(200, AANMELDEN.replace("@SOORT@", nieuw).encode(), "text/html")
+            if self.path.split("?")[0] == "/api/stand":
+                # Zonder gegevens. Een pagina die nog openstaat, herlaadt zich door de andere versie.
+                return self.stuur(200, {"versie": "aanmelden", "aanmelden": True, "lijst": [], "berichten": [], "gesprekken": [], "herinneringen": []})
+            return self.stuur(401, {"fout": "Meld je eerst aan"})
+        if self.path == "/":
+            toestel_gezien(code)
+            self.stuur(200, HTML.replace("@VERSIE@", VERSIE).encode(), "text/html", code=code)
+        elif self.path == "/api/backup":
+            self.stuur(200, maak_backup(), bestand=f"assistent-backup-{datetime.now():%Y-%m-%d-%H%M}.json")
+            zet_instelling("backup_opgehaald", datetime.now().isoformat(" ", "minutes"))
+        elif self.path.split("?")[0] == "/api/agenda":
+            vraag = urllib.parse.parse_qs(self.path.partition("?")[2])
+            try:
+                van, tot = date.fromisoformat(vraag["van"][0]), date.fromisoformat(vraag["tot"][0])
+                if not 0 <= (tot - van).days <= 45:
+                    raise ValueError
+            except (ValueError, KeyError):
+                return self.stuur(400, {"fout": "Ongeldige periode"})
+            self.stuur(200, agenda_tussen(van, tot))
+        elif self.path == "/api/verslagen":
+            self.stuur(200, toon_verslagen())
+        elif self.path.split("?")[0] == "/api/stand":
+            vraag = {k: v[-1] for k, v in urllib.parse.parse_qs(self.path.partition("?")[2]).items()}
+            self.stuur(200, stand(vraag))
+        else:
+            self.stuur(404, {"fout": "Niet gevonden"})
+
+    def do_POST(self):
+        if not self.host_klopt():
+            return self.stuur(403, {"fout": "Onbekend adres"})
+        open_voor_iedereen = self.path in ("/api/aanmelden", "/api/wachtwoord-kiezen")
+        if not open_voor_iedereen and not is_aangemeld(self.code()):
+            return self.stuur(401, {"fout": "Meld je eerst aan"})
+        if self.path == "/api/spraak":
+            return self.neem_opname_aan()
+        # Alleen JSON: zo kan een vreemde website niet stiekem je lijst wijzigen.
+        if self.headers.get_content_type() != "application/json":
+            return self.stuur(415, {"fout": "Alleen JSON"})
+        try:
+            lengte = int(self.headers.get("Content-Length", 0))
+            terugzetten = self.path == "/api/backup-terugzetten"
+            if not 0 <= lengte <= (MAX_BACKUP if terugzetten else 20000):
+                return self.stuur(413, {"fout": "Bericht te lang"})
+            if terugzetten:
+                gelukt, tekst = zet_terug(self.rfile.read(lengte))
+                return self.stuur(200, {**stand(), "fout": "" if gelukt else tekst, "tekst": tekst})
+            gegevens = json.loads(self.rfile.read(lengte) or b"{}")
+            if not isinstance(gegevens, dict):
+                raise ValueError
+            if open_voor_iedereen:
+                return self.laat_binnen(gegevens["wachtwoord"])
+            if self.path == "/api/bericht":
+                tekst = str(gegevens.get("tekst", "")).strip()[:MAX_BERICHT]
+                if not tekst:
+                    return self.stuur(400, {"fout": "Leeg bericht"})
+                keuze = gegevens.get("model", "auto")
+                gesprek = int(gegevens.get("gesprek", HOME))
+                if gesprek == 0:  # een nieuw gesprek bestaat pas vanaf het eerste bericht
+                    gesprek = maak_gesprek(naam_uit(tekst))
+                    gegevens["bekijk"] = gesprek
+                elif not bestaat_gesprek(gesprek):
+                    return self.stuur(200, {**stand(gegevens), "fout": "Dit gesprek is verwijderd."})
+                antwoord = verwerk_bericht(tekst, keuze if keuze in MODELKEUZES else "auto", gesprek,
+                                           str(gegevens.get("nummer", ""))[:40])
+                return self.stuur(200, {**stand(gegevens), "fout": "", "gesprek": gesprek, "antwoord": antwoord})
+            elif self.path == "/api/verslag":
+                tekst, nummer = str(gegevens.get("tekst", "")).strip()[:MAX_VERSLAG], int(gegevens.get("id") or 0)
+                if not tekst:
+                    return self.stuur(200, {"fout": "Spreek of typ eerst je verslag."})
+                afspraak = kies_afspraak(str(gegevens.get("afspraak") or ""))
+                if nummer:
+                    wijzig_verslag(nummer, tekst, afspraak, "afspraak" in gegevens)
+                else:
+                    nummer = bewaar_verslag(tekst, afspraak)
+                zoek_voorstellen(nummer)
+                return self.stuur(200, {"fout": "", **toon_verslagen()})
+            elif self.path == "/api/verslag-voorstel":
+                fout, nummer = "", int(gegevens["id"])
+                if gegevens.get("actie") == "nieuw":
+                    voeg_voorstel_toe(nummer, gegevens["soort"])
+                elif gegevens.get("actie") == "zoek":
+                    zoek_voorstellen(nummer)
+                else:
+                    fout = beslis_voorstel(nummer, gegevens["nr"], gegevens["actie"], gegevens)
+                return self.stuur(200, {"fout": fout, **toon_verslagen()})
+            elif self.path == "/api/verslag-weg":
+                with db_slot, db:
+                    db.execute("DELETE FROM verslagen WHERE id = ?", (int(gegevens["id"]),))
+                return self.stuur(200, {"fout": "", **toon_verslagen()})
+            elif self.path == "/api/naam":
+                return self.stuur(200, {"fout": zet_naam(gegevens["naam"]), **stand(gegevens)})
+            elif self.path == "/api/stop":
+                stop_antwoord(str(gegevens.get("nummer", ""))[:40], int(gegevens["gesprek"]))
+                return self.stuur(200, {})
+            elif self.path == "/api/ongedaan":
+                with db_slot:
+                    rij = db.execute("SELECT gesprek FROM berichten WHERE id = ?", (int(gegevens["id"]),)).fetchone()
+                    if rij:
+                        lopend.gesprek = rij["gesprek"]
+                        bewaar_bericht("assistent", maak_ongedaan(int(gegevens["id"])), "agenda")
+                        return self.stuur(200, {**stand(gegevens), "antwoord": lees_berichten(1)[0]})
+            elif self.path == "/api/gesprek-naam":
+                return self.stuur(200, {"fout": hernoem_gesprek(int(gegevens["id"]), gegevens["naam"]), **stand(gegevens)})
+            elif self.path == "/api/gesprek-weg":
+                return self.stuur(200, {"fout": verwijder_gesprek(int(gegevens["id"])), **stand(gegevens)})
+            elif self.path == "/api/gesprek-apart":
+                gesprek = 0 if bezig_in == HOME else zet_apart()
+                return self.stuur(200, {"gesprek": gesprek, "fout": "" if gesprek else "Er is nu niets om apart te zetten.",
+                                        **stand({**gegevens, "bekijk": gesprek or HOME})})
+            elif self.path == "/api/gesprek-op-home":
+                if bezig_in == int(gegevens["id"]):
+                    return self.stuur(200, {"fout": "Wacht even tot ik geantwoord heb.", **stand(gegevens)})
+                zet_op_home(int(gegevens["id"]))
+            elif self.path == "/api/gesprek-zoek":
+                return self.stuur(200, {"gevonden": zoek_gesprekken(gegevens["tekst"])})
+            elif self.path == "/api/herinnering-gezien":
+                zet_instelling("herinnering_gezien", str(max(int(gegevens["id"]), int(lees_instelling("herinnering_gezien", "0")))))
+            elif self.path == "/api/vink":
+                knop_vink(int(gegevens["id"]), bool(gegevens["afgevinkt"]))
+            elif self.path == "/api/verwijder":
+                knop_verwijder(int(gegevens["id"]))
+            elif self.path == "/api/wis-afgevinkt":
+                knop_wis_afgevinkt()
+            elif self.path == "/api/agenda-koppelen":
+                fout = koppel_agenda(gegevens["naam"], gegevens["soort"], gegevens["link"])
+                return self.stuur(200, {**stand(gegevens), "fout": fout})
+            elif self.path == "/api/agenda-ontkoppelen":
+                ontkoppel_agenda(int(gegevens["id"]))
+            elif self.path == "/api/taak-vink":
+                vink_taak(int(gegevens["id"]), bool(gegevens["klaar"]))
+            elif self.path == "/api/taak-nieuw":
+                fout = taak_op_dag(gegevens["titel"], date.fromisoformat(gegevens["dag"]), gegevens.get("soort", ""))
+                return self.stuur(200, {**stand(gegevens), "fout": fout})
+            elif self.path == "/api/taak-verwijder":
+                with db_slot, db:
+                    db.execute("DELETE FROM taken WHERE id = ?", (int(gegevens["id"]),))
+            elif self.path == "/api/taken-wissen":
+                with db_slot, db:
+                    db.execute("DELETE FROM taken WHERE klaar = 1")
+            elif self.path == "/api/meldingen":
+                zet_meldingen(bool(gegevens["aan"]), bool(gegevens["toon_taak"]))
+            elif self.path == "/api/melding-test":
+                return self.stuur(200, {**stand(gegevens), "fout": stuur_melding("Dit is een test van je assistent")})
+            elif self.path == "/api/spraak-klaar":
+                threading.Thread(target=maak_spraak_klaar, daemon=True).start()
+            elif self.path == "/api/agenda-bijwerken":
+                werk_alles_bij()
+            elif self.path == "/api/lokaal-model":
+                fout = kies_model(str(gegevens["naam"]))
+                return self.stuur(200, {**stand(gegevens), "fout": fout})
+            elif self.path == "/api/feit-nieuw":
+                gelukt, tekst = bewaar_feit(maak_schoon(gegevens["tekst"], MAX_FEIT))
+                return self.stuur(200, {**stand(gegevens), "fout": "" if gelukt else tekst})
+            elif self.path == "/api/feit-weg":
+                wis_feit(int(gegevens["id"]))
+            elif self.path == "/api/geheugen-cloud":
+                zet_instelling("geheugen_cloud", "1" if gegevens["aan"] else "0")
+            elif self.path == "/api/kopie-terugzetten":
+                if gegevens["naam"] not in lees_kopieen():
+                    raise ValueError
+                gelukt, tekst = zet_terug((BACKUP_MAP / gegevens["naam"]).read_bytes())
+                return self.stuur(200, {**stand(gegevens), "fout": "" if gelukt else tekst, "tekst": tekst})
+            elif self.path == "/api/wachtwoord-wijzigen":
+                fout = controleer_wachtwoord(gegevens["oud"], self.client_address[0]) or zet_wachtwoord(gegevens["nieuw"])
+                return self.stuur(200, {**stand(gegevens), "fout": fout}, code=None if fout else meld_toestel_aan())
+            elif self.path == "/api/afmelden":
+                meld_af(self.code(), bool(gegevens["alle_andere"]))
+                if not gegevens["alle_andere"]:
+                    return self.stuur(200, {"fout": ""}, code="")
+            else:
+                return self.stuur(404, {"fout": "Niet gevonden"})
+        except (ValueError, KeyError, TypeError):
+            return self.stuur(400, {"fout": "Ongeldige gegevens"})
+        self.stuur(200, stand(gegevens))
+
+    def laat_binnen(self, wachtwoord):
+        """Aanmelden, of de allereerste keer een wachtwoord kiezen."""
+        with toegang_slot:
+            if self.path == "/api/aanmelden":
+                fout = ""
+            elif lees_toegang() is None:
+                fout = zet_wachtwoord(wachtwoord)
+            else:
+                fout = "Er is al een wachtwoord. Herlaad de pagina en meld je aan."
+        if self.path == "/api/aanmelden":
+            fout = controleer_wachtwoord(wachtwoord, self.client_address[0])
+        self.stuur(200, {"fout": fout}, code=None if fout else meld_toestel_aan())
+
+    def neem_opname_aan(self):
+        # Een vreemde website mag dit type niet zomaar sturen, net zoals bij JSON.
+        if self.headers.get_content_type() != "audio/wav":
+            return self.stuur(415, {"fout": "Alleen WAV"})
+        try:
+            lengte = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            lengte = 0
+        if not 44 < lengte <= (MAX_OPNAME + 5) * 32000 + 44:
+            return self.stuur(413, {"fout": "Opname te lang of leeg"})
+        opname = self.rfile.read(lengte)
+        # Alleen bij "vlot bellen" in de app. Een verslag blijft altijd op de telefoon.
+        cloud = lees_cloud() if self.headers.get("X-Vlot") == "1" and not verslag_verwacht() else None
+        if cloud:
+            try:
+                meet_opname(opname)
+                tekst = herken_cloud(cloud, opname)
+            except SpraakFout as fout:
+                return self.stuur(200, {"tekst": "", "fout": str(fout)})
+            if tekst is not None:
+                return self.stuur(200, {"tekst": tekst, "fout": "", "via": "cloud"})
+        if not lees_spraak():
+            return self.stuur(200, {"tekst": "", "fout": "De spraakherkenning is nog niet geïnstalleerd."})
+        if not maak_spraak_klaar():
+            return self.stuur(200, {"tekst": "", "fout": "De spraakherkenning start niet. Zie spraak/spraak.log."})
+        try:
+            self.stuur(200, {"tekst": herken(opname), "fout": ""})
+        except SpraakFout as fout:
+            self.stuur(200, {"tekst": "", "fout": str(fout)})
+
+
+def stand(vraag=None):
+    """Alles wat de pagina toont. 'vraag' zegt welk gesprek het toestel bekijkt en hoeveel berichten ervan."""
+    vandaag, cloud = date.today(), lees_cloud()
+    try:
+        bekijk, aantal = int((vraag or {}).get("bekijk", HOME)), int((vraag or {}).get("aantal", 60))
+    except (ValueError, TypeError):
+        bekijk, aantal = HOME, 60
+    aantal = max(1, min(aantal, 5000))
+    berichten = lees_berichten(aantal + 1, bekijk)
+    return {
+        "bekijk": bekijk, "gesprekken": lees_gesprekken(), "ouder": len(berichten) > aantal, "herinneringen": lees_herinneringen(),
+        "naam": lees_naam(), "vorige_afspraak": (vorige_afspraak(datetime.now()) or {}).get("titel", ""),
+        "versie": VERSIE, "lijst": lees_lijst(), "berichten": berichten[-aantal:], "bezig": bezig_in == bekijk, "bezig_in": bezig_in, "spraak": bool(lees_spraak()),
+        "cloud": cloud["aanbieder"].capitalize() if cloud else "",
+        "taken": [
+            {"id": t["id"], "titel": t["titel"], "klaar": t["klaar"], "soort": t["soort"], "moment": noem_moment(t),
+             "telaat": bool(t["dag"]) and t["dag"] < str(vandaag), "melding": bool(t["herinner"])}
+            for t in lees_taken(ook_klaar=True)
+        ],
+        "meldingen": lees_meldingen(), "meldingfout": melding_fout,
+        "toestellen": len((lees_toegang() or {}).get("toestellen", ())),
+        "modellen": [{"id": n, "naam": noem_model(n) + (" (gewone vragen)" if n in DENKMODELLEN else "")} for n in lees_modellen()], "lokaal_model": gekozen_model(),
+        "ophalen": [{"id": n, "naam": naam, "grootte": mb} for n, (naam, mb) in BEKENDE_MODELLEN.items()
+                    if mb and lees_modellen() and n not in lees_modellen()],
+        "geheugen": lees_feiten(), "geheugen_cloud": geheugen_mag_mee(),
+        "backup": {"opgehaald": lees_instelling("backup_opgehaald"), "kopieen": lees_kopieen()},
+        "vandaag": vandaag.isoformat(), "agendas": agendas_zonder_link(),
+        "afspraken": [
+            {**a, "uren": noem_uren(a).rstrip(":"), "dag": dag.isoformat(), "dagnaam": noem_dag(dag).capitalize()}
+            for a in zoek_afspraken(vandaag, vandaag + timedelta(days=AGENDA_SCHERM - 1))
+            for dag in [max(vandaag, date.fromisoformat(a["begin"][:10]))]
+        ],
+    }
+
+
+# ---------------------------------------------------------------- 11. Webpagina
+
+AANMELDEN = r"""<!DOCTYPE html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Assistent</title>
+<link rel="icon" href="data:,">
+<style>
+:root { color-scheme: light dark; --rand: light-dark(#dce2e0, #323b38); --accent: light-dark(#17695a, #6fcbb6); }
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100dvh; display: grid; place-items: center; padding: 20px; font: 16px/1.45 system-ui, sans-serif;
+  background: light-dark(#f4f6f5, #141817); color: light-dark(#1c2422, #e8edeb); }
+form { width: 100%; max-width: 360px; display: grid; gap: 8px; padding: 24px; border: 1px solid var(--rand); border-radius: 16px; background: light-dark(#ffffff, #1e2422); }
+h1 { font-size: 1.25rem; margin: 0; } p { margin: 0 0 6px; } label { font-size: .9rem; margin-top: 6px; }
+input, button { font: inherit; padding: 12px 14px; border-radius: 12px; }
+input[type=password], input[type=text] { width: 100%; border: 1px solid var(--rand); background: transparent; color: inherit; }
+.toon { display: flex; gap: 8px; align-items: center; } .toon input { width: 18px; height: 18px; accent-color: var(--accent); }
+button { margin-top: 8px; border: 0; background: var(--accent); color: light-dark(#ffffff, #0c211c); font-weight: 600; cursor: pointer; }
+button:disabled { opacity: .5; }
+small { color: light-dark(#5c6865, #9eaba7); } code { font-family: ui-monospace, monospace; }
+#fout { color: light-dark(#a3341f, #f2a08e); } #fout:empty, [hidden] { display: none; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+</style>
+</head>
+<body data-soort="@SOORT@">
+<form id="f">
+  <h1 id="titel">Aanmelden</h1>
+  <p id="uitleg">Dit hoef je maar een keer te doen op dit toestel.</p>
+  <input type="text" name="username" value="assistent" autocomplete="username" hidden>
+  <label for="w">Wachtwoord</label>
+  <input id="w" type="password" required maxlength="200" autocomplete="current-password" autofocus>
+  <label for="w2" hidden>Nog eens</label>
+  <input id="w2" type="password" maxlength="200" autocomplete="new-password" hidden>
+  <label class="toon"><input type="checkbox" id="toon"> Toon wat ik typ</label>
+  <div id="fout" role="alert"></div>
+  <button id="knop">Aanmelden</button>
+  <small id="voet">Vergeten? Open Termux op de telefoon met de assistent en typ <code>assistent wachtwoord</code>.</small>
+</form>
+<script>
+const $ = id => document.getElementById(id), nieuw = document.body.dataset.soort === "nieuw";
+if (nieuw) {
+  $("titel").textContent = "Kies een wachtwoord";
+  $("uitleg").textContent = "Vanaf nu kan alleen wie dit wachtwoord kent je agenda, taken en gesprekken zien. Neem minstens 8 tekens, en geen wachtwoord dat je al ergens anders gebruikt.";
+  $("w").autocomplete = "new-password"; $("w2").hidden = document.querySelector("[for=w2]").hidden = false; $("w2").required = true;
+  $("knop").textContent = "Wachtwoord bewaren";
+  $("voet").textContent = "Bewaar het in je wachtwoordbeheerder. Je andere toestellen vragen het een keer.";
+}
+$("toon").onchange = () => { $("w").type = $("w2").type = $("toon").checked ? "text" : "password"; };
+$("f").onsubmit = async e => {
+  e.preventDefault(); $("fout").textContent = "";
+  if (nieuw && $("w").value.trim() !== $("w2").value.trim()) { $("fout").textContent = "Dat is niet twee keer hetzelfde."; return; }
+  $("knop").disabled = true;
+  try {
+    const r = await fetch(nieuw ? "/api/wachtwoord-kiezen" : "/api/aanmelden",
+      {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({wachtwoord: $("w").value})});
+    const s = await r.json();
+    if (!s.fout) return location.reload();
+    $("fout").textContent = s.fout;
+  } catch { $("fout").textContent = "Geen verbinding met de assistent. Draait hij nog in Termux?"; }
+  $("knop").disabled = false; $("w").select();
+};
+</script>
+</body>
+</html>
+"""
+
+HTML = r"""<!DOCTYPE html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+<title>Assistent</title>
+<link rel="icon" href="data:,">
+<script>document.documentElement.dataset.stijl = {gloed: "gloed", speels: "speels"}[localStorage.getItem("stijl")] || "rustig";</script>
+<style>
+:root { color-scheme: light dark;
+  --vlak: light-dark(#f4f6f5, #141817); --kaart: light-dark(#ffffff, #1e2422);
+  --tekst: light-dark(#1c2422, #e8edeb); --zacht: light-dark(#5c6865, #9eaba7);
+  --rand: light-dark(#dce2e0, #323b38); --accent: light-dark(#17695a, #6fcbb6);
+  --op-accent: light-dark(#ffffff, #0c211c); --fout: light-dark(#a3341f, #f2a08e); }
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { font: 16px/1.45 system-ui, sans-serif; background: var(--vlak); color: var(--tekst);
+  display: grid; height: 100dvh; }
+button, input { font: inherit; color: inherit; }
+button { cursor: pointer; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+section { min-height: 0; display: flex; flex-direction: column; }
+#chat { grid-area: chat; }
+#lijst, #agenda, #taken, #meer { grid-area: zij; background: var(--kaart); border-left: 1px solid var(--rand); }
+h1 { font-size: 1.1rem; margin: 0; padding: 16px 20px; }
+#berichten { flex: 1; overflow-y: auto; padding: 8px 20px 16px; display: flex; flex-direction: column; gap: 10px; }
+.b { max-width: min(85%, 560px); padding: 9px 14px; border-radius: 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ik { align-self: flex-end; background: var(--accent); color: var(--op-accent); }
+.assistent, .fout, .wacht { align-self: flex-start; background: var(--kaart); border: 1px solid var(--rand); }
+.fout { color: var(--fout); }
+.herinnering { align-self: flex-start; background: var(--kaart); border: 2px solid var(--accent); font-weight: 600; }
+#taken > div { padding: 0 20px 20px; border-top: 1px solid var(--rand); overflow-y: auto; flex: none; max-height: 60%; }
+#taken p { margin: 6px 0; font-size: .9rem; } #taken ol { margin: 6px 0; padding-left: 20px; font-size: .9rem; }
+#taken li div { min-width: 0; } #taken li small { display: block; font-size: .85rem; }
+#taken ol li { display: list-item; border: 0; padding: 3px 0; }
+#kanaal { user-select: all; font-family: ui-monospace, monospace; overflow-wrap: anywhere; }
+.vink { display: flex; gap: 10px; align-items: flex-start; font-size: .9rem; margin: 10px 0; }
+.vink input { width: 18px; height: 18px; flex: none; accent-color: var(--accent); }
+a { color: var(--accent); }
+.voet { display: block; margin-top: 4px; font-size: .8rem; color: var(--zacht); }
+.wacht, .leeg { color: var(--zacht); }
+form { display: flex; gap: 8px; padding: 12px 20px 16px; }
+form input { flex: 1; min-width: 0; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--rand); background: var(--kaart); }
+form button { padding: 0 20px; border: 0; border-radius: 12px; background: var(--accent); color: var(--op-accent); font-weight: 600; }
+button:disabled { opacity: .5; cursor: default; }
+form #mic, form #bel { flex: none; width: 48px; padding: 0; display: grid; place-items: center; background: var(--kaart); color: var(--accent); border: 1px solid var(--rand); }
+#stop { background: var(--fout); color: var(--kaart); }
+#mic svg, #bel svg { width: 22px; height: 22px; }
+#mic[aria-pressed=true] { background: var(--accent); color: var(--op-accent); box-shadow: 0 0 0 calc(var(--luid, 0) * 9px) color-mix(in srgb, var(--accent) 35%, transparent); }
+#spraakrij { display: flex; flex-wrap: wrap; gap: 4px 18px; align-items: center; padding: 0 20px 14px; font-size: .9rem; color: var(--zacht); }
+#spraakrij label { display: flex; gap: 8px; align-items: center; padding: 4px 0; cursor: pointer; }
+#spraakrij input { width: 18px; height: 18px; accent-color: var(--accent); }
+#model, #lokaalmodel { font: inherit; color: var(--tekst); background: var(--kaart); border: 1px solid var(--rand); border-radius: 8px; padding: 5px 6px; }
+#s-status { flex-basis: 100%; } #s-status:empty { display: none; }
+#formulier { padding-bottom: 8px; }
+#s-hulp { margin: 0 20px 12px; padding: 14px 16px; border: 1px solid var(--rand); border-radius: 12px; background: var(--kaart); font-size: .95rem; max-height: 50dvh; overflow-y: auto; }
+#s-hulp ol { margin: 8px 0; padding-left: 22px; } #s-hulp li { display: list-item; border: 0; padding: 4px 0; } #s-hulp p { margin: 0; }
+#s-hulp code { user-select: all; overflow-wrap: anywhere; font: .9em ui-monospace, monospace; background: var(--vlak); padding: 2px 5px; border-radius: 5px; }
+ul { flex: 1; overflow-y: auto; list-style: none; margin: 0; padding: 0 12px; }
+li { display: flex; align-items: center; border-bottom: 1px solid var(--rand); }
+li label { flex: 1; min-width: 0; display: flex; gap: 12px; align-items: center; padding: 12px 8px; cursor: pointer; overflow-wrap: anywhere; }
+li input { width: 20px; height: 20px; flex: none; accent-color: var(--accent); }
+li small { color: var(--zacht); font-size: .9rem; }
+li.af span { text-decoration: line-through; color: var(--zacht); }
+li button { border: 0; background: none; color: var(--zacht); width: 44px; height: 44px; font-size: 1.2rem; }
+.leeg { padding: 8px 20px; }
+#wis { margin: 12px 20px 16px; padding: 10px; border: 1px solid var(--rand); border-radius: 12px; background: none; }
+nav { grid-area: nav; display: flex; background: var(--kaart); }
+nav button { background: none; }
+#meer { overflow-y: auto; padding: 0 20px 24px; } #meer p { margin: 6px 0; font-size: .9rem; } #meer .zacht { color: var(--zacht); }
+#meer form { display: grid; gap: 6px; padding: 10px 0; } #meer form label { font-size: .9rem; margin-top: 4px; }
+#meer form input { width: 100%; background: var(--vlak); } #meer form button { padding: 12px; margin-top: 6px; }
+#meer h2 { margin-top: 24px; } #meer .goed { color: var(--accent); }
+body:not([data-tab=lijst]) #lijst, body:not([data-tab=taken]) #taken, body[data-tab=lijst] #agenda, body[data-tab=taken] #agenda,
+body:not([data-tab=meer]) #meer, body[data-tab=meer] #agenda { display: none; }
+#afspraken { flex: 1; overflow-y: auto; padding: 0 20px 20px; }
+h2 { font-size: .95rem; margin: 18px 0 4px; }
+.a { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 10px; padding: 8px 0; border-bottom: 1px solid var(--rand); }
+.a time { color: var(--zacht); font-size: .9rem; padding-top: 1px; font-variant-numeric: tabular-nums; }
+.a b { font-weight: 500; overflow-wrap: anywhere; }
+.a small, .g small { display: block; color: var(--zacht); font-size: .85rem; overflow-wrap: anywhere; }
+.stip::before { content: ""; display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; background: var(--s); }
+[data-soort=School] { --s: light-dark(#2f6fc4, #7fb0f0); } [data-soort=Zelfstandig] { --s: light-dark(#b8640f, #eda55c); }
+[data-soort="Privé"] { --s: light-dark(#8a4bb0, #cb9be6); }
+.g { display: flex; align-items: center; gap: 8px; padding: 8px 0; border-bottom: 1px solid var(--rand); }
+.g div { flex: 1; min-width: 0; }
+.knop { margin-top: 14px; padding: 10px 14px; border: 1px solid var(--rand); border-radius: 12px; background: none; }
+.g .knop { margin: 0; padding: 8px 10px; font-size: .9rem; }
+#koppel { display: grid; gap: 6px; padding: 14px 0; }
+#koppel label { font-size: .9rem; margin-top: 6px; }
+#koppel input, #koppel select { width: 100%; padding: 11px 12px; border-radius: 10px; border: 1px solid var(--rand); background: var(--vlak); color: inherit; font: inherit; }
+#koppel button { padding: 12px; margin-top: 8px; }
+#koppel small { color: var(--zacht); }
+.mis { color: var(--fout) !important; margin: 4px 0; }
+[hidden] { display: none !important; }
+@media (max-width: 760px) {
+  #chat, #lijst, #agenda, #taken, #meer { grid-area: inhoud; border: 0; }
+  #berichten { padding-top: 14px; }
+}
+#lijst h1 { display: none; } #producten { padding-top: 6px; }
+/* --- Stijlen: "rustig" volgt licht of donker van het toestel --- */
+:root { --rond: 14px; --vlam: var(--accent); }
+:root[data-stijl=gloed] { color-scheme: dark; --rond: 6px;
+  --vlak: #070b14; --kaart: #0f1727; --tekst: #e2ebf7; --zacht: #93a5bd; --rand: #26354e; --accent: #82c9ff; --op-accent: #04121f; --fout: #ff9f8c; --vlam: #ffb765; }
+:root[data-stijl=speels] { color-scheme: light; --rond: 22px;
+  --vlak: #ffe6a3; --kaart: #fffaf0; --tekst: #3a2140; --zacht: #6d5367; --rand: #e6c878; --accent: #0b665d; --op-accent: #ffffff; --fout: #a32a16; --vlam: #e8553d; }
+
+/* --- Schermen --- */
+body { grid-template: "nav gesprekken chat" minmax(0, 1fr) / 108px 280px minmax(0, 1fr); }
+body[data-tab=home] { grid-template: "nav home" minmax(0, 1fr) / 108px minmax(0, 1fr); }
+body:not([data-tab=home], [data-tab=chat]) { grid-template: "nav chat zij" minmax(0, 1fr) / 108px minmax(0, 1fr) 380px; }
+#home { grid-area: home; }
+body[data-tab=home] > section:not(#home), body:not([data-tab=home]) #home { display: none; }
+body[data-tab=chat] #agenda { display: none; }
+nav { flex-direction: column; gap: 4px; padding: 10px 6px; border: 0; border-right: 1px solid var(--rand); overflow-y: auto; }
+nav button, nav [data-naar=meer] { position: relative; flex: none; display: grid; justify-items: center; align-content: center; gap: 3px; min-height: 56px;
+  padding: 6px 2px; font-size: .74rem; line-height: 1.2; border: 0; border-radius: var(--rond); color: var(--zacht); }
+nav [data-naar=meer] { margin-top: auto; }
+nav button[aria-pressed=true] { color: var(--accent); background: color-mix(in srgb, var(--accent) 13%, transparent); }
+nav svg { width: 23px; height: 23px; }
+.tel { position: absolute; top: 4px; left: calc(50% + 6px); min-width: 18px; padding: 0 5px; border-radius: 9px; background: var(--accent); color: var(--op-accent);
+  font-size: .7rem; line-height: 18px; font-weight: 700; text-align: center; }
+[data-naar=home] .tel { background: var(--fout); color: var(--kaart); }
+.icoon { flex: none; width: 44px; height: 44px; display: grid; place-items: center; padding: 0; border: 0; border-radius: var(--rond); background: none; color: var(--zacht); }
+.icoon:hover { color: var(--accent); } .icoon svg { width: 21px; height: 21px; }
+.link { border: 0; background: none; padding: 6px 0; color: var(--accent); font-size: .85rem; font-weight: 600; text-align: left; }
+
+/* --- Gesprekken --- */
+#gesprekken { grid-area: gesprekken; background: var(--kaart); border-right: 1px solid var(--rand); }
+body:not([data-tab=chat]) #gesprekken { grid-area: chat; z-index: 2; border-right: 0; }
+body:not([data-tab=chat], .open) #gesprekken { display: none; }
+#g-boven { display: grid; gap: 8px; padding: 14px 14px 10px; }
+#nieuw { padding: 11px 14px; border: 0; border-radius: var(--rond); background: var(--accent); color: var(--op-accent); font-weight: 600; }
+#zoek { width: 100%; padding: 9px 12px; border: 1px solid var(--rand); border-radius: var(--rond); background: var(--vlak); }
+#gesprekken ul { padding: 0 8px 12px; } #gesprekken li { border: 0; }
+#gesprekken li button { flex: 1; min-width: 0; width: auto; height: auto; min-height: 48px; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 8px; align-items: center;
+  padding: 8px 10px; border-radius: var(--rond); text-align: left; font-size: .95rem; color: var(--tekst); }
+#gesprekken li span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#gesprekken li small { font-size: .78rem; } #gesprekken li small + small { grid-column: 1 / -1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#gesprekken li button[aria-current=true] { background: color-mix(in srgb, var(--accent) 13%, transparent); font-weight: 600; }
+#chatkop { display: flex; align-items: center; gap: 2px; min-height: 56px; padding: 4px 10px 4px 20px; border-bottom: 1px solid var(--rand); }
+#chatkop h1 { flex: 1; min-width: 0; padding: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+body[data-tab=chat] #g-open { display: none; }
+#naamform { flex: 1; padding: 0; } #naamform input { padding: 8px 12px; } #naamform button { padding: 0 14px; }
+#chatkop .knop { margin: 0; padding: 7px 11px; font-size: .85rem; }
+#apart-balk { display: flex; flex-wrap: wrap; gap: 0 14px; align-items: center; padding: 8px 20px; font-size: .9rem; background: color-mix(in srgb, var(--accent) 11%, transparent); }
+#ouder { align-self: center; margin: 0; padding: 7px 12px; font-size: .85rem; }
+.b { border-radius: var(--rond); }
+
+/* --- Home --- */
+#home { position: relative; overflow: hidden; }
+[data-stijl=gloed] #home { background: radial-gradient(ellipse 60% 55% at 50% 42%, #14284a, transparent); }
+#h-kop { position: absolute; z-index: 1; inset: 0 0 auto 0; display: flex; justify-content: space-between; align-items: start; padding: 20px 16px 0 28px; pointer-events: none; }
+#h-kop button { pointer-events: auto; } #h-knoppen { display: flex; }
+#h-uur { display: block; font-size: 3.4rem; line-height: 1; font-weight: 300; font-variant-numeric: tabular-nums; }
+#h-datum { color: var(--zacht); }
+[data-stijl=gloed] #h-uur { font-weight: 200; letter-spacing: .04em; color: var(--accent); }
+[data-stijl=speels] #h-uur { font-weight: 800; letter-spacing: -.03em; }
+#midden { flex: 1; min-height: 0; position: relative; display: flex; flex-direction: column; }
+#podium { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; align-items: center; }
+#figuur { flex: 1; min-height: 0; width: 100%; display: block; }
+#bijschrift { margin: 0; padding: 4px 24px 14px; min-height: 2.6em; text-align: center; text-wrap: balance; font-size: 1.05rem; color: var(--zacht); }
+#zweef { position: absolute; inset: 100px 28px 12px; display: flex; flex-direction: column; justify-content: flex-end; gap: 12px; pointer-events: none; }
+.kaartje { pointer-events: auto; position: relative; flex: none; max-width: min(360px, 31%); padding: 11px 15px; border-radius: var(--rond); background: var(--kaart); border: 1px solid var(--rand);
+  overflow-wrap: anywhere; box-shadow: 0 6px 18px rgb(0 0 0 / .1); animation: kom .7s cubic-bezier(.2, .8, .3, 1); transition: opacity .9s, transform .9s ease-in; }
+.kaartje.ik { align-self: flex-end; background: var(--accent); border-color: transparent; color: var(--op-accent); }
+.kaartje.assistent, .kaartje.fout { align-self: flex-start; padding-right: 40px; }
+.kaartje.weg { opacity: 0; transform: translateY(-70px); }
+.kaartje .tekst { white-space: pre-wrap; max-height: 11lh; overflow: hidden; }
+.kaartje .tekst.lang { mask-image: linear-gradient(#000 75%, transparent); }
+.kaartje .rij { display: flex; flex-wrap: wrap; gap: 0 16px; }
+.kaartje > .icoon { position: absolute; top: 0; right: 0; width: 40px; height: 40px; font-size: 1.2rem; }
+@keyframes kom { from { opacity: 0; transform: translateY(50px); } }
+#onder { width: 100%; max-width: 780px; margin: 0 auto; }
+#vast { display: grid; gap: 8px; padding: 0 20px; max-height: 34dvh; overflow-y: auto; }
+#vast:not(:empty) { padding-bottom: 12px; }
+.blijf { display: flex; align-items: center; gap: 12px; padding: 10px 14px; border: 2px solid var(--vlam); border-radius: var(--rond); background: var(--kaart); font-weight: 600; }
+.blijf span { flex: 1; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; } .blijf .knop { margin: 0; }
+#dag { display: grid; grid-template-columns: 1.4fr 1fr 1fr; padding: 0 20px 6px; }
+#dag button { min-width: 0; padding: 6px 12px; border: 0; border-left: 1px solid var(--rand); background: none; text-align: left; }
+#dag button:first-child { border: 0; }
+#dag small, #dag b, #dag span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#dag small, #dag span { font-size: .82rem; color: var(--zacht); } #dag b { font-weight: 600; }
+#dag button:hover b { color: var(--accent); }
+#home #modelkeuze, #home #lm-rij, #home #s-status { display: none; } #home #spraakrij { justify-content: center; }
+[data-stijl=speels] :is(.kaartje, .blijf, #dag b, #chatnaam) { font-weight: 600; }
+
+/* --- Stijl kiezen --- */
+#stijlen { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; border: 0; padding: 0; margin: 8px 0 0; }
+#stijlen label { display: grid; gap: 6px; justify-items: center; padding: 6px 6px 10px; border: 1px solid var(--rand); border-radius: 12px; cursor: pointer; font-size: .9rem; }
+#stijlen label:has(:checked) { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); font-weight: 600; }
+#stijlen label:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
+#stijlen input { position: absolute; opacity: 0; pointer-events: none; } #stijlen label { position: relative; }
+#stijlen canvas { width: 100%; height: 64px; border-radius: 8px; }
+
+@media (max-width: 760px) {
+  body, body[data-tab=home], body:not([data-tab=home], [data-tab=chat]) { grid-template: "inhoud" minmax(0, 1fr) "nav" auto / minmax(0, 1fr); }
+  #home, #gesprekken, body:not([data-tab=chat]) #gesprekken { grid-area: inhoud; border: 0; }
+  body:not([data-tab=chat]) #chat, body[data-tab=chat]:not(.open) #gesprekken { display: none; }
+  body[data-tab=chat] #gesprekken { z-index: 2; }
+  body[data-tab=chat] #g-open { display: grid; }
+  nav { flex-direction: row; gap: 0; padding: 4px 4px max(4px, env(safe-area-inset-bottom)); border: 0; border-top: 1px solid var(--rand); }
+  nav button { flex: 1 1 auto; min-height: 50px; font-size: .69rem; } nav [data-naar=meer] { flex: 0 1 44px; margin: 0; }
+  #chatkop { padding-left: 6px; } #chatkop h1 { display: block; }
+  #h-kop { padding: 16px 8px 0 20px; } #h-uur { font-size: 2.7rem; }
+  #podium { padding-top: 76px; }
+  /* Verschijnen er berichten, dan schuift de assistent op om plaats te maken. */
+  #zweef { position: static; flex: 0 1 0; min-height: 0; overflow: hidden; padding: 0 16px 10px; transition: flex-grow .6s ease; }
+  [data-stijl=rustig] .praat #podium { padding-top: 58px !important; }
+  .praat #zweef { flex-grow: 2.4; } .praat #podium { padding-top: 14px; } .praat #h-datum { display: none; } .praat #bijschrift { min-height: 0; padding-bottom: 8px; }
+  .kaartje { max-width: 88%; box-shadow: none; } .kaartje .tekst { max-height: 6lh; }
+  #dag, #vast { padding-left: 8px; padding-right: 8px; } #dag button { padding: 6px 10px; }
+  form { padding-left: 12px; padding-right: 12px; }
+}
+@media (max-width: 760px) and (max-height: 520px) { nav, #home #spraakrij, #dag { display: none; } #h-datum { display: none; } #podium, .praat #podium { padding-top: 8px; } #h-kop { padding-top: 8px; } #h-uur { font-size: 1.6rem; } .kaartje .tekst { max-height: 3lh; } }
+/* Een telefoon die dwars staat, bijvoorbeeld als vast scherm. */
+@media (min-width: 761px) and (max-height: 520px) {
+  nav { padding: 4px 6px; gap: 0; } nav button, nav [data-naar=meer] { min-height: 44px; } nav button span { display: none; }
+  #h-kop { padding-top: 12px; } #h-uur { font-size: 2.4rem; } 
+  #bijschrift { min-height: 0; padding-bottom: 8px; } #formulier { padding-top: 6px; } #home #spraakrij { display: none; }
+  /* Klok links, assistent in het midden, berichten rechts. */
+  #midden { flex-direction: row; } .praat #podium { padding-left: 190px; } .praat #dag { display: none; }
+  #zweef { position: static; flex: 0 0 0; overflow: hidden; } .praat #zweef { flex-basis: 48%; margin-top: 54px; padding: 0 20px 8px 0; }
+  .kaartje { max-width: 100%; box-shadow: none; } .kaartje .tekst { max-height: 4lh; } #vast { max-height: 74px; }
+}
+@media (prefers-reduced-motion: reduce) { .kaartje, #zweef { animation: none; transition: none; } }
+/* --- Agenda per dag, week en maand --- */
+body[data-tab=agenda]:not([data-tab=home], [data-tab=chat]) { grid-template: "nav zij" minmax(0, 1fr) / 108px minmax(0, 1fr); }
+body[data-tab=agenda] #chat, body[data-tab=agenda] #gesprekken { display: none; }
+#agenda { position: relative; border: 0; background: var(--vlak); }
+#a-kop { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 10px 16px; }
+#a-titel { flex: 1; min-width: 150px; padding: 0; font-size: 1.25rem; }
+#a-titel::first-letter { text-transform: uppercase; }
+#a-kop .knop { margin: 0; padding: 8px 12px; }
+#a-blad { display: flex; align-items: center; }
+#a-soort { display: flex; padding: 3px; border-radius: var(--rond); background: var(--kaart); border: 1px solid var(--rand); }
+#a-soort button { padding: 6px 13px; border: 0; border-radius: calc(var(--rond) - 3px); background: none; font-size: .92rem; }
+#a-soort button[aria-pressed=true] { background: var(--accent); color: var(--op-accent); font-weight: 600; }
+#a-rollen { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 16px 10px; align-items: center; font-size: .88rem; }
+#a-rollen button[data-soort] { padding: 5px 12px; border: 1px solid var(--s); border-radius: 99px; background: color-mix(in srgb, var(--s) 22%, var(--kaart)); }
+#a-rollen button[data-soort][aria-pressed=false] { background: none; border-color: var(--rand); color: var(--zacht); text-decoration: line-through; }
+#a-beeld { flex: 1; min-height: 0; display: flex; flex-direction: column; border-top: 1px solid var(--rand); background: var(--kaart); }
+.af, .afd { --v: color-mix(in srgb, var(--s, var(--zacht)) 24%, var(--kaart)); background: var(--v); color: var(--tekst); border: 0; text-align: left; overflow: hidden; }
+.botst { box-shadow: inset 0 0 0 2px var(--fout); }
+.botst b::before { content: "⚠ "; color: var(--fout); }
+/* week en dag */
+#w-kop, #w-heel, #w-uren { display: grid; grid-template-columns: 48px repeat(var(--n), minmax(0, 1fr)); }
+#w-kop, #w-heel { padding-right: var(--balk, 0px); border-bottom: 1px solid var(--rand); }
+#w-kop button { padding: 6px 2px; border: 0; background: none; font-size: .85rem; color: var(--zacht); line-height: 1.25; }
+#w-kop b { display: grid; place-items: center; width: 32px; height: 32px; margin: 2px auto 0; border-radius: 50%; font-size: 1.1rem; font-weight: 500; color: var(--tekst); }
+#w-kop .nu b, .m-dag.nu > b { background: var(--accent) !important; color: var(--op-accent) !important; font-weight: 700 !important; }
+#w-heel > div { min-width: 0; padding: 3px 2px; display: grid; gap: 2px; align-content: start; } #w-heel { max-height: 108px; overflow-y: auto; }
+#w-heel > span { padding: 5px 4px; font-size: .68rem; color: var(--zacht); }
+.afd { display: block; width: 100%; padding: 3px 7px; border-radius: min(6px, var(--rond)); font-size: .78rem; line-height: 1.3; white-space: nowrap; text-overflow: ellipsis; }
+.taak { background: none; border: 1px dashed color-mix(in srgb, var(--s, var(--zacht)) 70%, var(--kaart)); }
+.taak.klaar { text-decoration: line-through; color: var(--zacht); }
+#w-rol { flex: 1; min-height: 0; overflow-y: auto; } #w-uren { position: relative; height: calc(24 * var(--uur)); --uur: 52px;
+  background: repeating-linear-gradient(var(--rand) 0 1px, transparent 1px var(--uur)); }
+#w-tijd span { display: block; height: var(--uur); padding: 2px 6px 0 0; text-align: right; font-size: .72rem; color: var(--zacht); background: var(--kaart); }
+.w-dag { position: relative; border-left: 1px solid var(--rand); } .w-dag.nu { background: color-mix(in srgb, var(--accent) 6%, transparent); }
+.af { position: absolute; display: flex; flex-direction: column; padding: 4px 6px; border-radius: min(8px, var(--rond)); font-size: .82rem; line-height: 1.25; outline: 1px solid var(--kaart); overflow-wrap: anywhere; hyphens: auto; }
+.af b { display: block; font-weight: 600; } .af small { display: block; font-size: .75rem; }
+.voorbij { opacity: .62; }
+#w-nu { position: absolute; left: 0; right: 0; height: 2px; background: var(--fout); z-index: 1; pointer-events: none; }
+#w-nu::before { content: ""; position: absolute; left: -4px; top: -4px; width: 10px; height: 10px; border-radius: 50%; background: inherit; }
+/* maand */
+#m-kop { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); padding: 6px 0; text-align: center; font-size: .82rem; color: var(--zacht); }
+#m-vakken { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); grid-auto-rows: minmax(0, 1fr); }
+.m-dag { min-width: 0; display: flex; flex-direction: column; gap: 2px; padding: 4px; border: 0; border-top: 1px solid var(--rand); border-left: 1px solid var(--rand); background: none; text-align: left; overflow: hidden; }
+.m-dag:nth-child(7n + 1) { border-left: 0; } .m-dag:hover { background: color-mix(in srgb, var(--accent) 7%, transparent); }
+.m-dag > b { flex: none; display: grid; place-items: center; width: 26px; height: 26px; border-radius: 50%; font-weight: 500; font-size: .9rem; }
+.m-dag.ander > b { color: var(--zacht); opacity: .65; } .m-dag > span { flex: none; } .m-dag > small { font-size: .74rem; color: var(--zacht); padding-left: 6px; }
+/* lijst, agenda's en details */
+#afspraken { background: var(--kaart); } #afspraken > * { max-width: 720px; }
+#a-detail { position: absolute; z-index: 3; inset: 0 0 0 auto; width: min(380px, 100%); overflow-y: auto; padding: 8px 20px 24px; background: var(--kaart); border-left: 1px solid var(--rand); box-shadow: -12px 0 30px rgb(0 0 0 / .14); }
+#a-detail .kop { display: flex; align-items: center; } #a-detail h1 { flex: 1; padding: 10px 0; }
+#a-detail dl { margin: 0; } #a-detail dt { font-size: .82rem; color: var(--zacht); margin-top: 10px; } #a-detail dd { margin: 0; overflow-wrap: anywhere; }
+#a-detail .rij { display: block; width: 100%; margin: 4px 0; padding: 8px 12px; border-radius: min(10px, var(--rond)); font-size: .92rem; white-space: normal; }
+#a-detail .rij small { display: block; }
+#a-detail form { padding: 10px 0 0; } #a-detail form input { background: var(--vlak); }
+@media (max-width: 760px) {
+  body[data-tab=agenda]:not([data-tab=home], [data-tab=chat]) { grid-template: "inhoud" minmax(0, 1fr) "nav" auto / minmax(0, 1fr); }
+  #a-kop { padding: 6px 8px 6px 14px; } #a-titel { display: block; order: -2; font-size: 1.1rem; } #a-blad { order: -1; } #a-vandaag { padding: 5px 10px !important; } #a-soort { flex: 1; } #a-soort button { flex: 1; padding: 7px 4px; }
+  #a-rollen { padding: 0 14px 8px; flex-wrap: nowrap; overflow-x: auto; } #a-rollen button[data-soort] { flex: none; padding: 4px 11px; }
+  #w-kop, #w-heel, #w-uren { grid-template-columns: 30px repeat(var(--n), minmax(0, 1fr)); }
+  #w-tijd span { font-size: .66rem; padding-right: 4px; } #w-heel > span { font-size: 0; }
+  body:not([data-beeld=dag]) .af { padding: 2px 3px; font-size: .68rem; line-height: 1.15; hyphens: auto; } body:not([data-beeld=dag]) .af small { display: none; }
+  body:not([data-beeld=dag]) .afd { padding: 2px 3px; font-size: .64rem; text-overflow: clip; border-radius: 4px; }
+  .m-dag { padding: 2px 1px; align-items: stretch; } .m-dag > b { align-self: center; } .m-dag > small { padding: 0; text-align: center; font-size: .66rem; }
+  #a-detail { inset: auto 0 0; width: 100%; max-height: 78%; border: 0; border-top: 1px solid var(--rand); border-radius: var(--rond) var(--rond) 0 0; box-shadow: 0 -12px 30px rgb(0 0 0 / .18); }
+}
+@media (max-height: 520px) { #a-kop { padding: 4px 12px; } #a-rollen { display: none; } #w-kop button { padding: 0; display: flex; justify-content: center; align-items: center; gap: 6px; } #w-kop b { margin: 0; width: 26px; height: 26px; font-size: .95rem; } #w-heel { max-height: 50px; } .m-dag > b { width: 20px; height: 20px; font-size: .78rem; } }
+/* --- Verslagen --- */
+body[data-tab=verslagen]:not([data-tab=home], [data-tab=chat]) { grid-template: "nav zij" minmax(0, 1fr) / 108px minmax(0, 1fr); }
+body[data-tab=verslagen] :is(#chat, #gesprekken, #agenda), body:not([data-tab=verslagen]) #verslagen { display: none; }
+#verslagen { grid-area: zij; overflow-y: auto; padding: 0 24px 32px; } #verslagen > * { width: 100%; max-width: 720px; margin: 0 auto; flex: none; }
+#v-form { display: grid; gap: 8px; padding: 18px 0 8px; } #v-form h1 { padding: 0 0 4px; font-size: 1.25rem; } #v-form label { font-size: .9rem; color: var(--zacht); }
+#verslagen select, #verslagen textarea, #verslagen input, #stem { min-width: 0; font: inherit; color: inherit; padding: 11px 12px; border: 1px solid var(--rand); border-radius: min(12px, var(--rond)); background: var(--kaart); }
+#v-tekst { resize: vertical; min-height: 7.5em; }
+#v-knoppen { display: flex; gap: 8px; } #v-knoppen button { margin: 0; min-height: 50px; } #v-bewaar { flex: 1; }
+#v-mic { flex: 1.3; display: flex; justify-content: center; align-items: center; gap: 8px; background: var(--kaart); color: var(--accent); border: 1px solid var(--accent); }
+#v-mic svg { width: 22px; height: 22px; } #v-mic[aria-pressed=true] { background: var(--accent); color: var(--op-accent); box-shadow: 0 0 0 calc(var(--luid, 0) * 9px) color-mix(in srgb, var(--accent) 35%, transparent); }
+#v-status { margin: 0; min-height: 1.5em; font-size: .9rem; color: var(--zacht); }
+#v-boven { display: flex; align-items: center; gap: 16px; } #v-boven h2 { flex: 1; margin: 0; } #v-zoek { flex: 0 1 220px; padding: 8px 12px !important; }
+.verslag { margin-top: 12px; padding: 14px 16px; border: 1px solid var(--rand); border-radius: var(--rond); background: var(--kaart); }
+.verslag h3 { margin: 0; font-size: 1rem; overflow-wrap: anywhere; } .verslag > small { color: var(--zacht); font-size: .85rem; }
+.verslag > p { margin: 8px 0; white-space: pre-wrap; overflow-wrap: anywhere; } .verslag .acties { display: flex; flex-wrap: wrap; gap: 0 18px; margin-top: 6px; }
+.v-ja { display: flex; align-items: center; gap: 8px; font-size: .92rem; } .v-ja span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.v-open { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin: 6px 0; padding: 8px 10px; border: 1px dashed var(--accent); border-radius: min(12px, var(--rond)); }
+.v-open > small { flex: 0 0 66px; color: var(--zacht); font-size: .82rem; } .v-open input { flex: 1 1 130px; padding: 7px 9px !important; background: var(--vlak) !important; }
+.v-open input.kort { flex: 0 1 84px; } .v-open input[type=date] { flex: 0 1 150px; } .v-open .knop { margin: 0; padding: 7px 12px; border-color: var(--accent); color: var(--accent); font-weight: 600; } .v-open .mis { flex-basis: 100%; margin: 0; font-size: .88rem; }
+.v-open .icoon { width: 34px; height: 36px; font-size: 1.2rem; }
+#h-verslag { display: flex; align-items: center; gap: 8px; width: calc(100% - 40px); margin: 0 20px 6px; padding: 9px 12px; border: 1px solid var(--rand); border-radius: var(--rond); background: var(--kaart); text-align: left; }
+#h-verslag svg { flex: none; width: 20px; height: 20px; color: var(--accent); } #h-verslag b { flex: none; font-weight: 600; } #h-verslag span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--zacht); font-size: .88rem; }
+#stem { width: 100%; }
+@media (max-width: 760px) {
+  body[data-tab=verslagen]:not([data-tab=home], [data-tab=chat]) { grid-template: "inhoud" minmax(0, 1fr) "nav" auto / minmax(0, 1fr); }
+  #verslagen { grid-area: inhoud; padding: 0 14px 24px; } nav [data-naar=verslagen] { display: none; }
+  #h-verslag { width: calc(100% - 24px); margin: 2px 12px 6px; }
+  .v-open > small:first-child { flex-basis: 100%; } .v-open input.kort { flex: 0 1 76px; } .v-open input[type=date] { flex: 0 1 138px; } .v-open input:not(.kort, [type=date]) { flex-basis: 100%; } .v-open .knop { margin-left: auto; }
+  #v-zoek { flex: 0 1 150px; }
+}
+@media (max-height: 520px) { #h-verslag { display: none; } }
+nav .let-op { color: var(--fout); }
+</style>
+</head>
+<body data-tab="home">
+<nav>
+<button type="button" data-naar="home" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 11 12 4l8 7v8a1 1 0 0 1-1 1h-4v-6H9v6H5a1 1 0 0 1-1-1z"/></svg><span>Home</span><b class="tel" hidden></b></button>
+<button type="button" data-naar="chat" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v11H10l-4 4v-4H4z"/></svg><span>Chat</span><b class="tel" hidden></b></button>
+<button type="button" data-naar="agenda" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="5" width="16" height="15" rx="2"/><path d="M4 10h16M8 3v4M16 3v4"/></svg><span>Agenda</span><b class="tel" hidden></b></button>
+<button type="button" data-naar="taken" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 7 2 2 3-4M4 16l2 2 3-4M13 7h7M13 16h7"/></svg><span>Taken</span><b class="tel" hidden></b></button>
+<button type="button" data-naar="verslagen" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h9l4 4v14H6z"/><path d="M9.5 11h6M9.5 15h6"/></svg><span>Verslagen</span><b class="tel" hidden></b></button>
+<button type="button" data-naar="lijst" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h3l2 10h10l2-7H7"/><circle cx="9.5" cy="19" r="1"/><circle cx="16.5" cy="19" r="1"/></svg><span>Boodschappen</span><b class="tel" hidden></b></button>
+<button type="button" data-naar="meer" aria-pressed="false" aria-label="Instellingen" title="Instellingen"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="3"/><circle cx="8" cy="17" r="3"/></svg></button></nav>
+<section id="home">
+  <div id="h-kop">
+    <div><time id="h-uur"></time><span id="h-datum"></span></div>
+    <div id="h-knoppen">
+      <button type="button" class="icoon" id="h-stijl" aria-label="Andere stijl" title="Andere stijl"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v17M12 8h6M12 12h8M12 16h6"/></svg></button>
+      <button type="button" class="icoon" id="h-oog"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3"/><path id="oog-streep" d="M4 4l16 16"/></svg></button>
+    </div>
+  </div>
+  <div id="midden">
+    <div id="podium"><canvas id="figuur" aria-hidden="true"></canvas><p id="bijschrift"></p></div>
+    <div id="zweef" aria-live="polite"></div>
+  </div>
+  <div id="onder">
+    <div id="vast" role="status"></div>
+    <div id="dag"></div>
+    <button type="button" id="h-verslag"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h9l4 4v14H6z"/><path d="M9.5 11h6M9.5 15h6"/></svg><b>Nieuw verslag</b><span id="h-bij"></span></button>
+    <div id="plek-home"></div>
+  </div>
+</section>
+<section id="gesprekken" aria-label="Gesprekken">
+  <div id="g-boven">
+    <button type="button" id="nieuw">Nieuw gesprek</button>
+    <input id="zoek" type="search" aria-label="Zoek in je gesprekken" placeholder="Zoeken" maxlength="80" autocomplete="off">
+  </div>
+  <div class="leeg" id="g-niets" hidden>Niets gevonden.</div>
+  <ul id="g-items"></ul>
+</section>
+<section id="chat">
+  <div id="chatkop">
+    <button type="button" class="icoon" id="g-open" aria-label="Alle gesprekken" title="Alle gesprekken"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/></svg></button>
+    <h1 id="chatnaam">Home</h1>
+    <form id="naamform" hidden><input id="naam" aria-label="Naam van dit gesprek" maxlength="60" required autocomplete="off"><button>Bewaar</button></form>
+    <button type="button" class="knop" id="g-apart" title="Zet het laatste stuk van Home in een eigen gesprek" hidden>Eigen gesprek maken</button>
+    <button type="button" class="icoon" id="g-naam" aria-label="Naam wijzigen" title="Naam wijzigen" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 20 1-4L16 5l3 3L8 19z"/></svg></button>
+    <button type="button" class="icoon" id="g-weg" aria-label="Gesprek verwijderen" title="Gesprek verwijderen" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg></button>
+  </div>
+  <div id="apart-balk" hidden>Dit stuk van Home heeft nu een eigen gesprek.<button type="button" class="link" id="apart-terug">Ongedaan maken</button></div>
+  <div id="berichten" aria-live="polite"><button type="button" class="knop" id="ouder" hidden>Eerdere berichten tonen</button></div>
+  <div id="plek-chat"><div id="invoerblok">
+  <form id="formulier">
+    <input id="invoer" aria-label="Je bericht" placeholder="Bv. herinner me morgen om 9 uur aan de garage" maxlength="2000" autocomplete="off">
+    <button type="button" id="mic" aria-label="Spreek je bericht in" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button>
+    <button type="button" id="bel" class="mic-stijl" aria-label="Bellen" title="Bellen" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4h4l2 5-2.5 1.5a11 11 0 0 0 5 5L15 13l5 2v4a1 1 0 0 1-1 1A15 15 0 0 1 4 5a1 1 0 0 1 1-1z"/></svg></button>
+    <button id="stuur">Stuur</button>
+    <button type="button" id="stop" hidden>Stop</button>
+  </form>
+  <div id="s-hulp" hidden></div>
+  <div id="spraakrij">
+    <span id="s-status" role="status"></span>
+    <label id="modelkeuze">Model <select id="model"><option value="auto">Automatisch</option><option value="lokaal">Lokaal</option><option value="cloud">Cloud</option></select></label>
+    <label id="lm-rij" hidden>Op de telefoon <select id="lokaalmodel"></select></label>
+    <label title="Alleen als je je vraag inspreekt"><input type="checkbox" id="s-voorlezen">Antwoord voorlezen</label>
+    <label title="Na elk antwoord luister ik opnieuw"><input type="checkbox" id="s-doorpraten">Blijven luisteren</label>
+  </div>
+  </div></div>
+</section>
+<section id="agenda">
+  <div id="a-kop">
+    <h1 id="a-titel"></h1>
+    <div id="a-blad">
+      <button type="button" class="icoon" id="a-terug" aria-label="Vorige"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m14 6-6 6 6 6"/></svg></button>
+      <button type="button" class="knop" id="a-vandaag">Vandaag</button>
+      <button type="button" class="icoon" id="a-verder" aria-label="Volgende"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m10 6 6 6-6 6"/></svg></button>
+    </div>
+    <div id="a-soort" role="group" aria-label="Weergave">
+      <button type="button" data-beeld="dag">Dag</button><button type="button" data-beeld="week">Week</button><button type="button" data-beeld="maand">Maand</button><button type="button" data-beeld="lijst">Lijst</button>
+    </div>
+  </div>
+  <div id="a-rollen" role="group" aria-label="Toon of verberg">
+    <button type="button" data-soort="School">School</button><button type="button" data-soort="Zelfstandig">Zelfstandig</button><button type="button" data-soort="Privé">Privé</button>
+    <button type="button" id="a-geen" class="link" hidden>Koppel je eerste agenda</button>
+  </div>
+  <div id="a-beeld"></div>
+  <div id="a-detail" role="dialog" aria-label="Details" hidden></div>
+  <div id="afspraken" hidden>
+    <div id="dagen"></div>
+    <h2>Gekoppelde agenda's</h2>
+    <div id="gekoppeld"></div>
+    <button type="button" class="knop" id="open">Agenda koppelen</button>
+    <button type="button" class="knop" id="bijwerken">Nu bijwerken</button>
+    <form id="koppel" hidden autocomplete="off">
+      <label for="k-link">Geheime agendalink (iCal of ICS)</label>
+      <input id="k-link" type="password" required autocomplete="off" placeholder="https://… of webcal://…">
+      <small>Behandel deze link als een wachtwoord. Hij wordt alleen op de telefoon met de assistent bewaard.</small>
+      <label for="k-naam">Naam</label>
+      <input id="k-naam" maxlength="40" placeholder="Bv. Outlook werk">
+      <label for="k-soort">Soort</label>
+      <select id="k-soort"><option>School</option><option>Zelfstandig</option><option>Privé</option></select>
+      <div class="mis" id="k-fout" role="alert"></div>
+      <button id="k-knop">Koppelen</button>
+    </form>
+  </div>
+</section>
+<section id="verslagen">
+  <form id="v-form" autocomplete="off">
+    <h1 id="v-kop">Nieuw verslag</h1>
+    <label for="v-afspraak">Bij welke afspraak?</label>
+    <select id="v-afspraak"></select>
+    <textarea id="v-tekst" aria-label="Je verslag" rows="5" maxlength="6000" placeholder="Bv. Kraan vervangen, 2 uur gewerkt, materiaal 45 euro. Vrijdag offerte sturen."></textarea>
+    <div id="v-knoppen">
+      <button type="button" id="v-mic" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg><span>Inspreken</span></button>
+      <button id="v-bewaar">Bewaar</button>
+      <button type="button" class="knop" id="v-niet" hidden>Annuleer</button>
+    </div>
+    <p id="v-status" role="status"></p>
+  </form>
+  <div id="v-boven"><h2>Eerdere verslagen</h2><input id="v-zoek" type="search" aria-label="Zoek in je verslagen" placeholder="Zoeken" maxlength="80" autocomplete="off"></div>
+  <p class="zacht" id="v-leeg"></p>
+  <div id="v-lijst"></div>
+</section>
+<section id="taken">
+  <div class="leeg" id="taken-leeg" hidden style="border:0">Geen taken. Zeg in de chat bijvoorbeeld: "Herinner me morgen om 9 uur aan de garage."</div>
+  <ul id="taaklijst"></ul>
+  <div>
+    <button type="button" class="knop" id="taken-wis" hidden>Afgewerkte taken wissen</button>
+    <h2>Meldingen op je telefoon</h2>
+    <div id="m-uit">
+      <p>Zonder meldingen zie je een herinnering alleen op deze pagina. Met de gratis app ntfy krijg je ze ook op je telefoon.</p>
+      <button type="button" class="knop" id="m-aan">Meldingen inschakelen</button>
+    </div>
+    <div id="m-in" hidden>
+      <ol>
+        <li>Installeer <b>ntfy</b> uit de Play Store op je telefoon.</li>
+        <li>Open deze pagina op die telefoon en tik op <a id="m-link">kanaal openen in ntfy</a>. Of tik in ntfy op + en typ dit kanaal: <span id="kanaal"></span></li>
+        <li>Stuur een test.</li>
+      </ol>
+      <label class="vink"><input type="checkbox" id="m-taak"><span>Toon de taak in de melding. De tekst gaat dan via ntfy en Google. Staat dit uit, dan zegt de melding alleen dat er een herinnering is.</span></label>
+      <div class="mis" id="m-fout" role="status"></div>
+      <button type="button" class="knop" id="m-test">Test sturen</button>
+      <button type="button" class="knop" id="m-stop">Uitschakelen</button>
+    </div>
+  </div>
+</section>
+<section id="meer">
+  <h2>Naam van je assistent</h2>
+  <form id="n-form" autocomplete="off">
+    <input id="n-naam" aria-label="Naam" maxlength="40" required>
+    <button>Bewaar</button>
+    <p id="n-uitslag" role="status"></p>
+  </form>
+  <div id="stem-rij" hidden>
+    <h2>Stem op dit toestel</h2>
+    <select id="stem" aria-label="Stem"></select>
+    <button type="button" class="knop" id="stem-proef">Beluister</button>
+  </div>
+  <h2>Stijl op dit toestel</h2>
+  <fieldset id="stijlen" aria-label="Stijl">
+    <label><input type="radio" name="stijl" value="rustig"><canvas data-stijl="rustig"></canvas>Rustig</label>
+    <label><input type="radio" name="stijl" value="gloed"><canvas data-stijl="gloed"></canvas>Gloed</label>
+    <label><input type="radio" name="stijl" value="speels"><canvas data-stijl="speels"></canvas>Speels</label>
+  </fieldset>
+  <p class="zacht">Rustig wordt donker als je toestel op donker staat.</p>
+  <button type="button" class="knop" id="app-instellingen" hidden>Instellingen van de app</button>
+  <h2>Geheugen</h2>
+  <p id="g-leeg">Ik weet nog niets over je. Zeg in de chat bijvoorbeeld: "Onthoud dat ik op maandag om 8.30 uur les geef."</p>
+  <div id="g-lijst"></div>
+  <form id="g-form" autocomplete="off">
+    <label for="g-tekst">Zelf iets toevoegen</label>
+    <input id="g-tekst" required maxlength="250" placeholder="Bv. Mijn vaste leverancier voor hout is …">
+    <button>Onthouden</button>
+    <p id="g-uitslag" role="status"></p>
+  </form>
+  <label class="vink"><input type="checkbox" id="g-cloud"><span>Groq mag mijn geheugen gebruiken bij moeilijke vragen. Het gaat dan naar servers in de VS. Staat dit uit, dan gebruikt alleen het model op de telefoon het.</span></label>
+  <div id="lm-ophalen" hidden>
+    <h2>Extra modellen</h2>
+    <p>Open op de telefoon met de assistent een nieuwe sessie in Termux en plak een van deze regels. Gebruik wifi. Daarna kun je het model kiezen onder de chat.</p>
+    <div id="lm-lijst"></div>
+  </div>
+  <h2>Back-up</h2>
+  <p id="b-stand"></p>
+  <p class="zacht">Hierin zitten je boodschappen, taken, gesprekken, verslagen en geheugen. Je wachtwoord, Groq-sleutel, agendalinks en meldingenkanaal zitten er niet in. Die stel je op een nieuwe telefoon opnieuw in.</p>
+  <button type="button" class="knop" id="b-haal">Back-up ophalen op dit toestel</button>
+  <label class="vink"><input type="checkbox" id="b-auto"><span>Elke week vanzelf ophalen op dit toestel, als deze pagina openstaat. Handig op je pc.</span></label>
+  <h2>Terugzetten</h2>
+  <p>De assistent bewaart zelf elke dag een kopie, tot 7 dagen terug. Terugzetten vervangt je huidige boodschappen, taken, gesprekken, verslagen en geheugen.</p>
+  <div id="b-kopieen"></div>
+  <button type="button" class="knop" id="b-kies">Back-upbestand kiezen</button>
+  <input type="file" id="b-bestand" accept=".json,application/json" hidden>
+  <p id="b-uitslag" role="status"></p>
+  <h2>Wachtwoord</h2>
+  <p id="w-stand"></p>
+  <form id="w-form">
+    <input type="text" name="username" value="assistent" autocomplete="username" hidden>
+    <label for="w-oud">Huidig wachtwoord</label>
+    <input id="w-oud" type="password" required maxlength="200" autocomplete="current-password">
+    <label for="w-nieuw">Nieuw wachtwoord (minstens 8 tekens)</label>
+    <input id="w-nieuw" type="password" required minlength="8" maxlength="200" autocomplete="new-password">
+    <button id="w-knop">Wachtwoord wijzigen</button>
+    <p id="w-uitslag" role="status"></p>
+  </form>
+  <button type="button" class="knop" id="w-af">Dit toestel afmelden</button>
+  <button type="button" class="knop" id="w-andere">Alle andere toestellen afmelden</button>
+</section>
+<section id="lijst">
+  <h1>Boodschappen</h1>
+  <div class="leeg" id="leeg" hidden>Je lijst is leeg. Vraag in de chat om iets toe te voegen.</div>
+  <ul id="producten"></ul>
+  <button type="button" id="wis" hidden>Afgevinkte producten wissen</button>
+</section>
+<script>
+const $ = id => document.getElementById(id);
+const HOME = 1;
+let huidig = Number(localStorage.getItem("gesprek") ?? HOME), aantal = 60, ouderGevraagd = false;
+const ouderKnop = $("ouder");
+let onderweg = null, vorigeChat = "", vorigeLijst = "", vorigeAgenda = "", vorigeTaken = "", laatsteMelding = null, nummer = 0, offline = false;
+
+function maak(soort, klasse, tekst) {
+  const e = document.createElement(soort);
+  if (klasse) e.className = klasse;
+  if (tekst !== undefined) e.textContent = tekst;
+  return e;
+}
+function tel(tab, aantal) {
+  const b = document.querySelector(`[data-naar=${tab}] .tel`);
+  b.textContent = aantal; b.hidden = !aantal;
+}
+function toonAgenda(s) {
+  const sleutel = JSON.stringify([s.afspraken, s.agendas, s.vandaag]);
+  if (sleutel === vorigeAgenda || !s.agendas) return;
+  vorigeAgenda = sleutel;
+  const delen = [];
+  let dag = "";
+  for (const a of s.afspraken) {
+    if (a.dag !== dag) { dag = a.dag; delen.push(maak("h2", "", (dag === s.vandaag ? "Vandaag, " + a.dagnaam.toLowerCase() : a.dagnaam))); }
+    const rij = maak("div", "a"), info = maak("div"), bron = maak("small", "stip", a.agenda);
+    bron.dataset.soort = a.soort;
+    info.append(maak("b", "", a.titel));
+    if (a.plaats) info.append(maak("small", "", a.plaats));
+    info.append(bron);
+    rij.append(maak("time", "", a.uren), info);
+    delen.push(rij);
+  }
+  if (!delen.length) delen.push(maak("p", "leeg", s.agendas.length ? "Geen afspraken in de komende 14 dagen." : "Koppel hieronder je eerste agenda."));
+  $("dagen").replaceChildren(...delen);
+  $("gekoppeld").replaceChildren(...s.agendas.map(a => {
+    const rij = maak("div", "g"), info = maak("div"), naam = maak("span", "stip", a.naam);
+    naam.dataset.soort = a.soort;
+    info.append(naam, maak("small", "", a.soort + (a.bijgewerkt ? ", bijgewerkt " + a.bijgewerkt.slice(5, 16).replace("-", "/").replace(/^(..).(..)/, "$2/$1") : "")));
+    if (a.fout) info.append(maak("small", "mis", a.fout));
+    const weg = maak("button", "knop", "Ontkoppelen");
+    weg.type = "button"; weg.setAttribute("aria-label", a.naam + " ontkoppelen");
+    // Twee keer tikken, zodat je niet per ongeluk ontkoppelt.
+    weg.onclick = () => {
+      if (weg.dataset.zeker) return doe("/api/agenda-ontkoppelen", {id: a.id});
+      weg.dataset.zeker = "1"; weg.textContent = "Zeker?";
+      setTimeout(() => { delete weg.dataset.zeker; weg.textContent = "Ontkoppelen"; }, 4000);
+    };
+    rij.append(info, weg);
+    return rij;
+  }));
+  $("bijwerken").hidden = !s.agendas.length;
+}
+function toonTaken(s) {
+  if (!s.taken) return;
+  // Een nieuwe herinnering: geluid en een teken in de titel van het tabblad.
+  const nieuwste = Math.max(0, ...s.herinneringen.map(b => b.id));
+  if (laatsteMelding !== null && nieuwste > laatsteMelding) { piep(); document.title = "⏰ Herinnering"; }
+  laatsteMelding = nieuwste;
+  const sleutel = JSON.stringify([s.taken, s.meldingen, s.meldingfout]);
+  if (sleutel === vorigeTaken) return;
+  vorigeTaken = sleutel;
+  $("taaklijst").replaceChildren(...s.taken.map(t => {
+    const li = maak("li", t.klaar ? "af" : ""), label = maak("label"), vak = maak("input"), info = maak("div");
+    vak.type = "checkbox"; vak.checked = !!t.klaar;
+    vak.onchange = () => { vorigeTaken = ""; doe("/api/taak-vink", {id: t.id, klaar: vak.checked}); };
+    info.append(maak("span", "", t.titel));
+    if (t.moment) info.append(maak("small", t.telaat && !t.klaar ? "mis" : "", (t.telaat && !t.klaar ? "Te laat: " : t.melding ? "⏰ " : "") + t.moment));
+    if (t.soort) { const s = maak("small", "stip", t.soort); s.dataset.soort = t.soort; info.append(s); }
+    label.append(vak, info);
+    const weg = maak("button", "", "×");
+    weg.type = "button"; weg.setAttribute("aria-label", t.titel + " verwijderen");
+    weg.onclick = () => doe("/api/taak-verwijder", {id: t.id});
+    li.append(label, weg);
+    return li;
+  }));
+  const open = s.taken.filter(t => !t.klaar).length;
+  tel("taken", open);
+  $("taken-leeg").hidden = s.taken.length > 0;
+  $("taken-wis").hidden = open === s.taken.length;
+  const m = s.meldingen;
+  $("m-uit").hidden = !!m; $("m-in").hidden = !m;
+  if (m) { $("kanaal").textContent = m.kanaal; $("m-link").href = "ntfy://ntfy.sh/" + m.kanaal; $("m-taak").checked = !!m.toon_taak; }
+  $("m-fout").textContent = s.meldingfout || ""; $("m-fout").className = "mis";
+}
+let geluid = null;
+document.addEventListener("pointerdown", () => { document.title = laatste.naam || "Assistent"; try { geluid ??= new AudioContext(); geluid.resume(); } catch {} });
+document.addEventListener("keydown", () => { document.title = laatste.naam || "Assistent"; });
+function piep() {
+  if (!geluid) return;
+  for (const start of [0, .35, .7]) {
+    const toon = geluid.createOscillator(), sterkte = geluid.createGain(), t = geluid.currentTime + start;
+    toon.frequency.value = 880; sterkte.gain.setValueAtTime(.25, t); sterkte.gain.exponentialRampToValueAtTime(.001, t + .3);
+    toon.connect(sterkte).connect(geluid.destination); toon.start(t); toon.stop(t + .3);
+  }
+}
+function toonModel(s) {
+  const optie = $("model").querySelector("[value=cloud]");
+  if (s.cloud === undefined) return;
+  optie.textContent = s.cloud || "Cloud (niet ingesteld)"; optie.disabled = !s.cloud;
+  if (!s.cloud && $("model").value === "cloud") $("model").value = "auto";
+}
+// Een knop die pas werkt na een tweede tik, zodat je niet per ongeluk iets kwijtraakt.
+function zeker(knop, actie) {
+  const tekst = knop.textContent;
+  knop.type = "button";
+  knop.onclick = () => {
+    if (knop.dataset.zeker) { delete knop.dataset.zeker; knop.textContent = tekst; return actie(); }
+    knop.dataset.zeker = "1"; knop.textContent = "Zeker?";
+    setTimeout(() => { delete knop.dataset.zeker; knop.textContent = tekst; }, 4000);
+  };
+  return knop;
+}
+const dagNL = d => new Date(d.replace(" ", "T")).toLocaleDateString("nl-BE", {weekday: "long", day: "numeric", month: "long"});
+let vorigeModellen = "";
+function toonModellen(s) {
+  const sleutel = JSON.stringify([s.modellen, s.lokaal_model, s.ophalen]);
+  if (!s.modellen || sleutel === vorigeModellen) return;
+  vorigeModellen = sleutel;
+  $("lm-rij").hidden = s.modellen.length < 2;
+  $("lokaalmodel").replaceChildren(...s.modellen.map(m => { const o = maak("option", "", m.naam); o.value = m.id; return o; }));
+  $("lokaalmodel").value = s.lokaal_model;
+  $("lm-ophalen").hidden = !s.ophalen.length;
+  $("lm-lijst").replaceChildren(...s.ophalen.map(m => {
+    const rij = maak("div", "g"), info = maak("div", "", `${m.naam} (${m.grootte})`), regel = maak("small", "", "ollama pull " + m.id);
+    regel.style.userSelect = "all"; info.append(regel); rij.append(info);
+    return rij;
+  }));
+}
+let naam = "", vorigeMeer = "", vorigGeheugen = "";
+function toonGeheugen(s) {
+  const sleutel = JSON.stringify([s.geheugen, s.geheugen_cloud]);
+  if (!s.geheugen || sleutel === vorigGeheugen) return;
+  vorigGeheugen = sleutel;
+  $("g-leeg").hidden = s.geheugen.length > 0;
+  $("g-cloud").checked = s.geheugen_cloud;
+  $("g-lijst").replaceChildren(...s.geheugen.map(f => {
+    const rij = maak("div", "g"), weg = zeker(maak("button", "knop", "Wissen"), () => doe("/api/feit-weg", {id: f.id}));
+    weg.setAttribute("aria-label", "Wissen: " + f.tekst);
+    rij.append(maak("div", "", f.tekst), weg);
+    return rij;
+  }));
+}
+function toonMeer(s) {
+  const sleutel = JSON.stringify([s.backup, s.toestellen, s.vandaag]);
+  if (!s.backup || sleutel === vorigeMeer) return;
+  vorigeMeer = sleutel;
+  const op = s.backup.opgehaald, dagen = op ? Math.round((Date.now() - new Date(op.replace(" ", "T"))) / 864e5) : 999;
+  $("b-stand").textContent = !op ? "Je hebt nog geen back-up buiten de telefoon met de assistent. Gaat die stuk, dan ben je alles kwijt."
+    : "Laatst opgehaald op " + dagNL(op) + (dagen > 14 ? ". Dat is lang geleden, haal een nieuwe op." : ".");
+  $("b-stand").className = dagen > 14 ? "mis" : "";
+  document.querySelector("[data-naar=meer]").classList.toggle("let-op", dagen > 14);
+  $("b-kopieen").replaceChildren(...s.backup.kopieen.map(naam => {
+    const rij = maak("div", "g"), info = maak("div"), voor = naam.includes("voor");
+    info.append(maak("span", "", dagNL(naam.slice(0, 10))));
+    if (voor) info.append(maak("small", "", `zoals het was voor het terugzetten om ${naam.slice(11, 13)}:${naam.slice(13, 15)}`));
+    rij.append(info, zeker(maak("button", "knop", "Terugzetten"), () => zetTerug("/api/kopie-terugzetten", {naam})));
+    return rij;
+  }));
+  $("w-stand").textContent = s.toestellen === 1 ? "Alleen dit toestel is aangemeld." : `Er zijn ${s.toestellen} toestellen of browsers aangemeld.`;
+  $("w-andere").hidden = s.toestellen < 2;
+}
+function toon(s) {
+  toonModel(s);
+  toonModellen(s);
+  toonGeheugen(s);
+  if (s.naam && s.naam !== naam) { if (document.title === (naam || "Assistent")) document.title = s.naam; naam = s.naam; if (document.activeElement !== $("n-naam")) $("n-naam").value = naam; }
+  $("h-bij").textContent = s.vorige_afspraak && !verborgen ? "bij " + s.vorige_afspraak : "";
+  toonMeer(s);
+  toonAgenda(s);
+  if (s.agendas) $("a-geen").hidden = s.agendas.length > 0;
+  toonTaken(s);
+  toonHome(s);
+  toonStop();
+  if (s.gesprekken?.length && huidig && !s.gesprekken.some(g => g.id === huidig)) return kiesGesprek(HOME);  // elders verwijderd
+  if (s.gesprekken) toonGesprekken(s);
+  if (s.bekijk === huidig || offline) toonChat(s);
+  toonLijst(s);
+}
+function toonChat(s) {
+  const chat = s.bekijk === huidig ? s.berichten.map(b => [b.rol, b.tekst, b.bron, b.melding, b.terug && b.id]) : [], hier = onderweg?.gesprek === huidig;
+  if (hier && !(s.bezig && chat.some(([r, t], i) => r === "ik" && t === onderweg.tekst && i === chat.length - 1))) chat.push(["ik", onderweg.tekst]);
+  if (hier || s.bezig) chat.push(["wacht", "Even denken…"]);
+  if (offline) chat.push(["fout", "Geen verbinding met de assistent. Draait hij nog in Termux?"]);
+  if (!chat.length && huidig !== HOME) chat.push(["assistent", "Waarover gaat dit gesprek? Je agenda, taken, boodschappen en mijn geheugen ken ik hier ook."]);
+  if (!chat.length) chat.push(["assistent", `Hallo, ik ben ${s.naam || "je assistent"}! Vraag me iets over je agenda, laat me je ergens aan herinneren, zeg wat er op je boodschappenlijst moet, of vertel me iets dat ik moet onthouden.`]);
+  const chatSleutel = JSON.stringify(chat);
+  if (chatSleutel !== vorigeChat) {
+    vorigeChat = chatSleutel;
+    const vanOnder = $("berichten").scrollHeight - $("berichten").scrollTop;
+    ouderKnop.hidden = !s.ouder;
+    $("berichten").replaceChildren(ouderKnop, ...chat.map(([r, t, bron, melding, terug], i) => {
+      const e = maak("div", "b " + r, t);
+      const voet = voetVan(bron, melding);
+      if (voet) e.append(maak("small", "voet", voet));
+      if (terug && i >= chat.length - 8) e.append(terugKnop(terug));
+      return e;
+    }));
+    $("berichten").scrollTop = $("berichten").scrollHeight - (ouderGevraagd ? vanOnder : 0);
+    ouderGevraagd = false;
+  }
+}
+function terugKnop(id, daarna) {
+  const k = maak("button", "link", "Ongedaan maken");
+  k.type = "button"; k.style.display = "block";
+  k.onclick = async () => { k.disabled = true; const s = await haal("/api/ongedaan", {id}); toon(laatste); if (s) daarna?.(s); else k.disabled = false; };
+  return k;
+}
+function voetVan(bron, melding) { return bron === "cloud" ? "☁ via de cloud" + (melding ? ", " + melding : "") : melding; }
+function toonLijst(s) {
+  const lijstSleutel = JSON.stringify(s.lijst);
+  if (lijstSleutel === vorigeLijst) return;
+  vorigeLijst = lijstSleutel;
+  $("producten").replaceChildren(...s.lijst.map(p => {
+    const li = maak("li", p.afgevinkt ? "af" : ""), label = maak("label"), vak = maak("input");
+    vak.type = "checkbox"; vak.checked = !!p.afgevinkt;
+    vak.onchange = () => doe("/api/vink", {id: p.id, afgevinkt: vak.checked});
+    label.append(vak, maak("span", "", p.product));
+    if (p.hoeveelheid) label.append(maak("small", "", p.hoeveelheid));
+    const weg = maak("button", "", "×");
+    weg.type = "button"; weg.setAttribute("aria-label", p.product + " verwijderen");
+    weg.onclick = () => doe("/api/verwijder", {id: p.id});
+    li.append(label, weg);
+    return li;
+  }));
+  const open = s.lijst.filter(p => !p.afgevinkt).length;
+  tel("lijst", open);
+  $("leeg").hidden = s.lijst.length > 0;
+  $("wis").hidden = open === s.lijst.length;
+}
+let laatsteFout = "", laatste = {lijst: [], berichten: [], afspraken: [], herinneringen: [], bezig: false};
+async function haal(pad, gegevens) {
+  const mijn = ++nummer;
+  try {
+    const r = await fetch(gegevens ? pad : `${pad}?bekijk=${huidig}&aantal=${aantal}`,
+      gegevens && {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({...gegevens, bekijk: huidig, aantal})});
+    if (r.status === 401) { location.reload(); return false; }
+    if (!r.ok) throw new Error(r.status);
+    const s = await r.json();
+    offline = false;
+    if ("fout" in s) laatsteFout = s.fout;
+    if (gegevens?.gesprek === 0 && huidig === 0 && s.gesprek) { zetHuidig(s.gesprek); vorigeChat = ""; }  // het nieuwe gesprek bestaat nu
+    if (mijn === nummer || pad === "/api/bericht") laatste = s;
+    // Intussen van gesprek gewisseld? Haal dan meteen het juiste op.
+    if (laatste.bekijk !== huidig && !s.aanmelden) setTimeout(() => haal("/api/stand").then(() => toon(laatste)));
+    return s;
+  } catch { offline = true; return false; }
+}
+async function doe(pad, gegevens) { vorigeLijst = ""; await haal(pad, gegevens); toon(laatste); }
+// Sturen terwijl hij nog nadenkt, onderbreekt hem: je nieuwe bericht gaat voor.
+$("formulier").onsubmit = async e => {
+  e.preventDefault();
+  const tekst = $("invoer").value.trim(), gesprek = doel();
+  if (!tekst) return;
+  if (NIEUW_VERSLAG.test(tekst)) { $("invoer").value = ""; return nieuwVerslag(); }
+  if (onderweg) { $("invoer").value = ""; await stopAlles(); }
+  stopSpraak(); verstuur(tekst, gesprek);
+};
+let lopendeVraag = null;
+async function stopAlles() {
+  stopSpraak();
+  if (!onderweg && !laatste.bezig_in) return;
+  const nummer = onderweg?.nummer || "", gesprek = onderweg ? onderweg.gesprek : laatste.bezig_in;
+  $("stop").disabled = true;
+  try { await fetch("/api/stop", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({nummer, gesprek})}); } catch {}
+  await lopendeVraag;
+  $("stop").disabled = false;
+}
+$("stop").onclick = () => stopAlles();
+$("invoer").addEventListener("input", () => toonStop());
+function toonStop() {
+  const bezig = !!onderweg || laatste.bezig_in === doel() || ["herkent", "denkt", "leest"].includes(spraak.fase), stop = bezig && !$("invoer").value.trim();
+  $("stop").hidden = !stop; $("stuur").hidden = stop;
+}
+function verstuur(tekst, gesprek = doel()) {
+  if (!tekst || onderweg) return Promise.resolve(false);
+  return lopendeVraag = verstuurNu(tekst, gesprek);
+}
+async function verstuurNu(tekst, gesprek) {
+  const nummer = Math.random().toString(36).slice(2) + Date.now();
+  onderweg = {tekst, gesprek, nummer}; $("invoer").value = "";
+  let mijn = null;
+  if (gesprek === HOME) {
+    [...$("zweef").children].forEach(laatGaan);
+    mijn = kaartje("ik", tekst);
+  }
+  toon(laatste);
+  const s = await haal("/api/bericht", {tekst, gesprek, nummer, model: $("model").value}), gelukt = s && !s.fout && s.antwoord;
+  onderweg = null;
+  if (!gelukt && doel() === gesprek && !$("invoer").value) $("invoer").value = tekst;
+  if (mijn) {
+    if (gelukt) {
+      const a = s.antwoord, vraagt = a.rol === "fout" || a.tekst.includes("⚠") || /\?\s*$/.test(a.tekst);
+      const k = kaartje(a.rol, a.tekst, voetVan(a.bron, a.melding), vraagt);
+      if (a.terug) k.querySelector(".rij").prepend(terugKnop(a.id, s => { laatGaan(k); kaartje("assistent", s.antwoord.tekst); }));
+      verdwijnNa(mijn, 5000);
+    } else { laatGaan(mijn); kaartje("fout", s ? s.fout : "Dat is niet aangekomen. Je tekst staat nog klaar om opnieuw te sturen.", "", true); }
+  }
+  toon(laatste);
+  return gelukt;
+}
+
+// --- Spraak: inspreken ---
+// fase: "" (rust), "start", "luistert", "herkent", "denkt" of "leest"
+const spraak = {fase: "", beurt: 0, stop: null};
+// In de Android-app doet de app zelf de opname en het voorlezen. Ze meldt met vanApp() wat er gebeurt.
+const app = window.AssistentApp;
+let appKlaar = null, appGelezen = null;  // wachten op de tekst, of op het einde van het voorlezen
+window.vanApp = ({soort, tekst = "", waarde = 0}) => {
+  const rond = uitslag => { const k = appKlaar; appKlaar = null; k?.(uitslag); };
+  const gelezen = probleem => { const k = appGelezen; appGelezen = null; figuur.spreekt = figuur.echt = false; k?.(probleem); };
+  if (soort === "luistert") { if (!appKlaar) { stopAlles(); luister(true); } zetFase("luistert", "Ik luister. Ik stop vanzelf als je zwijgt."); }
+  else if (soort === "niveau") { if (spraak.fase === "leest") figuur.echt = true; geluidErbij(Math.min(1, waarde)); for (const k of ["mic", "v-mic"]) $(k).style.setProperty("--luid", waarde); }
+  else if (soort === "herkent") { if (appKlaar) zetFase("herkent", "Ik schrijf op wat je zei…"); }
+  else if (soort === "tekst") { if (!appKlaar) luister(true); rond({tekst}); }
+  else if (soort === "leest") figuur.spreekt = true;
+  else if (soort === "gelezen") gelezen("");
+  else if (soort === "gestopt") { rond(null); gelezen(""); }
+  else if (soort === "fout") { if (appKlaar) rond({fout: tekst}); else if (appGelezen) gelezen(tekst); else zetFase("", tekst); }
+};
+if (app) {
+  $("bel").hidden = $("app-instellingen").hidden = false;
+  $("bel").onclick = () => { stopAlles(); app.bel(); };
+  $("app-instellingen").onclick = () => app.instellingen();
+}
+let stilte = 1800;  // na zoveel stilte ben je klaar met spreken; bij een verslag mag je langer nadenken
+const MAX_OPNAME = 58000, GEEN_STEM = 8000;  // milliseconden
+function zetFase(fase, tekst = "") {
+  spraak.fase = fase;
+  $("mic").setAttribute("aria-pressed", ["start", "luistert"].includes(fase));
+  $("mic").setAttribute("aria-label", fase === "luistert" ? "Klaar met spreken" : fase === "start" ? "Stoppen" : fase ? "Onderbreken en iets anders zeggen" : "Spreek je bericht in");
+  $("mic").style.setProperty("--luid", 0);
+  $("s-status").textContent = tekst;
+  $("v-mic").setAttribute("aria-pressed", ["start", "luistert"].includes(fase)); $("v-mic").style.setProperty("--luid", 0);
+  $("v-mic").lastChild.textContent = fase === "luistert" ? "Klaar" : fase === "start" ? "Stoppen" : "Inspreken";
+  if (document.body.dataset.tab === "verslagen") $("v-status").textContent = tekst;
+  toonHome(laatste); toonStop();
+}
+function stopSpraak(tekst = "") {
+  spraak.beurt++;
+  spraak.stop?.(false);
+  if (app) {
+    if (appKlaar) { const k = appKlaar; appKlaar = null; app.stopLuisteren(); k(null); }
+    if (appGelezen) { const k = appGelezen; appGelezen = null; app.stopLezen(); k(""); }
+    figuur.spreekt = figuur.echt = false;
+  }
+  if ("speechSynthesis" in window) speechSynthesis.cancel();
+  zetFase("", tekst);
+}
+function hulp(...delen) { const plek = document.body.dataset.tab === "verslagen" ? $("v-form") : $("invoerblok"); if ($("s-hulp").parentNode !== plek) plek.insertBefore($("s-hulp"), plek === $("v-form") ? null : $("spraakrij")); $("s-hulp").replaceChildren(...delen); $("s-hulp").hidden = !delen.length; }
+function stappen(titel, ...regels) {
+  const lijst = maak("ol");
+  for (const regel of regels) {
+    const li = maak("li");
+    // Tekst tussen ` ` wordt een kopieerbaar stukje.
+    regel.split("`").forEach((t, i) => li.append(i % 2 ? maak("code", "", t) : t));
+    lijst.append(li);
+  }
+  const dicht = maak("button", "knop", "Sluiten");
+  dicht.type = "button"; dicht.onclick = () => hulp();
+  hulp(maak("p", "", titel), lijst, dicht);
+}
+$("mic").onclick = () => tikMicrofoon(luister);
+function tikMicrofoon(luister) {
+  if (spraak.fase === "luistert") return app ? app.stopLuisteren() : spraak.stop(true);  // klaar met spreken
+  if (spraak.fase === "start") return stopSpraak();
+  if (spraak.fase || onderweg) stopAlles();  // onderbreken en meteen iets anders zeggen
+  if (!$("s-hulp").hidden) return hulp();
+  if (!laatste.spraak) return stappen("De spraakherkenning is nog niet geïnstalleerd op de telefoon met de assistent:",
+    "Stop de assistent in Termux met CTRL + C.", "Typ `assistent spraak` en druk op Enter.", "Start daarna opnieuw met `assistent`.");
+  if (app) { luister(); return true; }
+  if (!navigator.mediaDevices?.getUserMedia) {
+    const edge = /Edg/.test(navigator.userAgent) ? "edge" : "chrome";
+    return stappen("Je browser geeft de microfoon nog niet vrij voor dit adres. Dat stel je een keer in, per toestel:",
+      `Open een nieuw tabblad en plak dit in de adresbalk: \`${edge}://flags/#unsafely-treat-insecure-origin-as-secure\``,
+      `Plak in het tekstvak: \`${location.origin}\``,
+      "Zet de keuze ernaast of eronder op Enabled.",
+      "Kies onderaan Relaunch. De browser herstart.",
+      "Open de assistent opnieuw en tik op de microfoon.");
+  }
+  // Binnen deze tik een lege zin uitspreken: anders weigert Android het voorlezen later.
+  if ("speechSynthesis" in window) { speechSynthesis.cancel(); const leeg = new SpeechSynthesisUtterance(" "); leeg.volume = 0; speechSynthesis.speak(leeg); }
+  luister();
+  return true;
+}
+// De opname in de browser. Geeft {tekst, fout}, of null als er niets te horen was.
+async function hoor(nog) {
+  // Terwijl je spreekt, start de spraakherkenning op de achtergrond.
+  fetch("/api/spraak-klaar", {method: "POST", headers: {"Content-Type": "application/json"}, body: "{}"}).catch(() => {});
+  let opname;
+  try { opname = await neemOp(nog); }
+  catch (fout) {
+    return {fout: fout.name === "NotAllowedError" ? "Je hebt de microfoon geweigerd. Tik links in de adresbalk om ze toe te laten."
+      : fout.name === "NotFoundError" ? "Ik vind geen microfoon op dit toestel." : "De microfoon werkt niet. Gebruikt een andere app ze?"};
+  }
+  if (!nog() || !opname) return null;
+  zetFase("herkent", "Ik schrijf op wat je zei…");
+  try {
+    const r = await fetch("/api/spraak", {method: "POST", headers: {"Content-Type": "audio/wav"}, body: opname});
+    return await r.json();
+  } catch { return {fout: "Geen verbinding met de assistent."}; }
+}
+async function luister(appBegon = false) {
+  const beurt = ++spraak.beurt, nog = () => beurt === spraak.beurt, gesprek = doel();
+  zetFase("start", "Microfoon wordt gestart…");
+  const uitslag = await (app ? new Promise(k => { appKlaar = k; if (!appBegon) app.luister(); }) : hoor(nog));
+  if (!nog()) return;
+  if (!uitslag) return zetFase("", app ? "" : "Ik hoorde niets.");
+  if (uitslag.fout || !uitslag.tekst) return zetFase("", uitslag.fout || "Ik heb je niet verstaan. Probeer het nog eens.");
+  if (onderweg) await lopendeVraag;  // de vorige vraag wordt nog gestopt
+  if (!nog()) return;
+  if (NIEUW_VERSLAG.test(uitslag.tekst)) return nieuwVerslag({spreek: true});
+  zetFase("denkt");
+  const antwoord = await verstuur(uitslag.tekst, gesprek), gelukt = !!antwoord;
+  if (!nog()) return;
+  if (antwoord && antwoord.bron !== "gestopt" && $("s-voorlezen").checked) {
+    zetFase("leest", "Iets fout? Tik op Stop, of op de microfoon om iets anders te zeggen.");
+    const probleem = await leesVoor(antwoord.tekst, nog);
+    if (!nog()) return;
+    if (probleem) return zetFase("", probleem);
+  }
+  zetFase("");
+  if (gelukt && $("s-doorpraten").checked && !document.hidden) luister();
+}
+async function neemOp(nog) {
+  const bron = await navigator.mediaDevices.getUserMedia({audio: {channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true}});
+  let ctx;
+  const sluit = () => { bron.getTracks().forEach(t => t.stop()); ctx?.close(); spraak.stop = null; };
+  if (!nog()) { sluit(); return null; }
+  try {
+    ctx = new AudioContext({sampleRate: 16000});
+    await ctx.resume();
+    if (!nog()) { sluit(); return null; }
+    return await new Promise(klaar => {
+      const stukken = [], knoop = ctx.createScriptProcessor(1024, 1, 1), per = 1024 / 16;  // ms per stuk
+      let ruis = .01, stem = 0, stil = 0, tijd = 0, voorbij = false;
+      const einde = goed => {
+        if (voorbij) return;
+        voorbij = true; knoop.onaudioprocess = null; sluit();
+        klaar(goed && stem >= 200 ? maakWav(stukken) : null);
+      };
+      spraak.stop = einde;
+      bron.getTracks()[0].onended = () => einde(true);
+      knoop.onaudioprocess = e => {
+        const d = new Float32Array(e.inputBuffer.getChannelData(0));
+        stukken.push(d); tijd += per;
+        const luid = Math.sqrt(d.reduce((s, x) => s + x * x, 0) / d.length);
+        // De ruis in de kamer volgen: snel naar beneden, traag naar boven.
+        ruis = luid < ruis ? ruis * .8 + luid * .2 : Math.min(ruis * 1.01, .03);
+        if (luid > Math.max(.006, ruis * 2.5)) { stem += per; stil = 0; } else stil += per;
+        for (const k of ["mic", "v-mic"]) $(k).style.setProperty("--luid", Math.min(1, luid * 12).toFixed(2));
+        geluidErbij(Math.min(1, luid * 9));
+        if (stem < 200 ? tijd > GEEN_STEM : stil > stilte || tijd > MAX_OPNAME) einde(true);
+      };
+      ctx.createMediaStreamSource(bron).connect(knoop); knoop.connect(ctx.destination);
+      zetFase("luistert", "Ik luister. Ik stop vanzelf als je zwijgt.");
+    });
+  } catch (fout) { sluit(); throw fout; }
+}
+function maakWav(stukken) {
+  const lengte = stukken.reduce((s, d) => s + d.length, 0), v = new DataView(new ArrayBuffer(44 + lengte * 2));
+  const tekst = (p, t) => [...t].forEach((c, i) => v.setUint8(p + i, c.charCodeAt(0)));
+  tekst(0, "RIFF"); v.setUint32(4, 36 + lengte * 2, true); tekst(8, "WAVEfmt "); v.setUint32(16, 16, true);
+  v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, 16000, true); v.setUint32(28, 32000, true);
+  v.setUint16(32, 2, true); v.setUint16(34, 16, true); tekst(36, "data"); v.setUint32(40, lengte * 2, true);
+  let p = 44;
+  for (const d of stukken) for (const x of d) { v.setInt16(p, Math.max(-1, Math.min(1, x)) * 32767, true); p += 2; }
+  return new Blob([v], {type: "audio/wav"});
+}
+
+// --- Spraak: voorlezen ---
+function spreekbaar(tekst) {
+  const uur = (_, u, m) => +u + " uur" + (+m ? " " + +m : "");
+  return tekst
+    .replace(/(\d{1,2}:\d\d)\s*[-–]\s*(\d{1,2}:\d\d)/g, "$1 tot $2").replace(/\b(\d{1,2}):(\d\d)\b/g, uur)
+    .replace(/https?:\/\/\S+/g, "een link").replace(/^\s*[-•*]\s+/gm, "").replace(/[*_#`>|]/g, "").replace(/⚠/g, "Let op:")
+    .replace(/(\d) ?x (?=\S)/g, "$1 ").replace(/[\p{Extended_Pictographic}\u2713\uFE0F]/gu, "").trim();
+}
+function kiesStem() {
+  const nl = speechSynthesis.getVoices().filter(s => /^nl/i.test(s.lang));
+  // Alleen stemmen op het toestel zelf: andere sturen je antwoord naar Google of Microsoft.
+  const eigen = nl.filter(s => s.localService), belg = s => /^nl[-_]BE/i.test(s.lang);
+  const gekozen = eigen.find(s => s.voiceURI === localStorage.getItem("stem"));
+  if (gekozen) return gekozen;
+  // Liefst een vrouwelijke stem, en dan een Vlaamse. Browsers zeggen het geslacht niet, dus kijken we naar de naam.
+  const punten = s => (/fenna|colette|dena|hanna|ellen|claire|female|vrouw/i.test(s.name) ? 4 : /frank|bart|maarten|arnaud|xander|\bmale|\bman\b/i.test(s.name) ? 0 : 2) + belg(s);
+  return eigen.sort((a, b) => punten(b) - punten(a))[0];
+}
+function toonStemmen() {
+  if (app || !("speechSynthesis" in window)) return;
+  const eigen = speechSynthesis.getVoices().filter(s => /^nl/i.test(s.lang) && s.localService);
+  $("stem-rij").hidden = eigen.length < 2;
+  $("stem").replaceChildren(...eigen.map(s => { const o = maak("option", "", s.name); o.value = s.voiceURI; return o; }));
+  if (eigen.length) $("stem").value = kiesStem().voiceURI;
+}
+async function leesVoor(tekst, nog) {
+  if (app) return new Promise(k => { appGelezen = k; app.leesVoor(spreekbaar(tekst)); });
+  if (!("speechSynthesis" in window)) return "Deze browser kan niet voorlezen.";
+  if (!speechSynthesis.getVoices().length) await new Promise(k => { speechSynthesis.addEventListener("voiceschanged", k, {once: true}); setTimeout(k, 1500); });
+  const stem = kiesStem(), android = /Android/.test(navigator.userAgent);
+  if (!stem && !android) return "Voorlezen lukt nog niet: installeer een Nederlandse stem in Windows (Instellingen, Tijd en taal, Spraak) en herstart de browser.";
+  // Per zin voorlezen, want browsers breken lange stukken af.
+  for (const zin of spreekbaar(tekst).split(/\n+|(?<=[.!?])\s+/).filter(z => /[\p{L}\p{N}]/u.test(z))) {
+    if (!nog()) return "";
+    const fout = await new Promise(klaar => {
+      const u = new SpeechSynthesisUtterance(zin);
+      spraak.zin = u;  // bijhouden, anders ruimt Chrome hem soms te vroeg op
+      if (stem) u.voice = stem;
+      u.lang = stem ? stem.lang.replace("_", "-") : "nl-NL";
+      const op = setTimeout(() => { speechSynthesis.cancel(); klaar("Het voorlezen lukte niet op dit toestel."); }, 8000 + zin.length * 150);
+      u.onstart = () => { figuur.spreekt = true; };
+      u.onboundary = () => { figuur.puls = 1; };  // een nieuw woord
+      u.onend = () => { figuur.spreekt = false; clearTimeout(op); klaar(""); };
+      u.onerror = e => { figuur.spreekt = false; clearTimeout(op); klaar(["canceled", "interrupted"].includes(e.error) ? "" : "Het voorlezen lukte niet op dit toestel."); };
+      speechSynthesis.speak(u);
+    });
+    if (fout) return fout;
+  }
+  return "";
+}
+$("model").value = localStorage.getItem("model") || "auto";
+$("model").onchange = () => localStorage.setItem("model", $("model").value);
+for (const [id, begin] of [["s-voorlezen", "1"], ["s-doorpraten", "0"]]) {
+  $(id).checked = (localStorage.getItem(id) ?? begin) === "1";
+  $(id).onchange = () => { localStorage.setItem(id, $(id).checked ? "1" : "0"); if (id === "s-voorlezen" && spraak.fase === "leest") stopSpraak(); };
+}
+document.addEventListener("keydown", e => { if (e.key === "Escape" && (spraak.fase || onderweg)) stopAlles(); });
+if ("speechSynthesis" in window) speechSynthesis.getVoices();  // stemmen alvast laden
+$("wis").onclick = () => doe("/api/wis-afgevinkt", {});
+function kies(tab) {
+  wissel(() => { document.body.dataset.tab = tab; });
+  document.body.classList.remove("open");
+  document.querySelectorAll("nav button").forEach(x => x.setAttribute("aria-pressed", x.dataset.naar === tab));
+  if (tab !== "verslagen") stilte = 1800;
+  $("invoer").placeholder = tab === "home" ? "Vraag of zeg iets" : "Bv. herinner me morgen om 9 uur aan de garage";
+  $("berichten").scrollTop = $("berichten").scrollHeight;
+  if (tab === "meer") { toonVoorbeelden(); toonStemmen(); }
+  if (tab === "verslagen") haalVerslagen();
+  if (tab === "agenda") toonBeeld();
+  draai();
+}
+document.querySelectorAll("nav button").forEach(k => k.onclick = () => kies(k.dataset.naar));
+$("taken-wis").onclick = () => doe("/api/taken-wissen", {});
+$("m-aan").onclick = () => doe("/api/meldingen", {aan: true, toon_taak: false});
+$("m-stop").onclick = () => doe("/api/meldingen", {aan: false, toon_taak: false});
+$("m-taak").onchange = () => doe("/api/meldingen", {aan: true, toon_taak: $("m-taak").checked});
+$("m-test").onclick = async () => {
+  $("m-test").disabled = true; $("m-fout").textContent = "";
+  const gelukt = await haal("/api/melding-test", {});
+  $("m-test").disabled = false;
+  $("m-fout").textContent = !gelukt ? "Geen verbinding met de assistent." : laatsteFout || "Verstuurd. Kijk op je telefoon.";
+  $("m-fout").className = gelukt && !laatsteFout ? "" : "mis";
+};
+$("open").onclick = () => { $("koppel").hidden = !$("koppel").hidden; if (!$("koppel").hidden) { $("koppel").scrollIntoView({block: "end"}); $("k-link").focus(); } };
+$("bijwerken").onclick = async () => {
+  $("bijwerken").disabled = true; $("bijwerken").textContent = "Bezig…";
+  await doe("/api/agenda-bijwerken", {});
+  $("bijwerken").disabled = false; $("bijwerken").textContent = "Nu bijwerken";
+};
+$("koppel").onsubmit = async e => {
+  e.preventDefault();
+  $("k-knop").disabled = true; $("k-knop").textContent = "Even testen…"; $("k-fout").textContent = "";
+  const gelukt = await haal("/api/agenda-koppelen", {link: $("k-link").value, naam: $("k-naam").value, soort: $("k-soort").value});
+  $("k-knop").disabled = false; $("k-knop").textContent = "Koppelen";
+  $("k-fout").textContent = gelukt ? laatsteFout : "Geen verbinding met de assistent.";
+  if (gelukt && !laatsteFout) { $("koppel").reset(); $("koppel").hidden = true; $("afspraken").scrollTop = 0; }
+  toon(laatste);
+};
+function meld(id, tekst, fout) { $(id).textContent = tekst; $(id).className = fout ? "mis" : "goed"; }
+function haalBackup() {
+  const a = maak("a"); a.href = "/api/backup"; a.download = "";
+  document.body.append(a); a.click(); a.remove();
+  localStorage.setItem("backup-laatst", Date.now());
+}
+$("b-haal").onclick = haalBackup;
+$("b-auto").checked = localStorage.getItem("backup-auto") === "1";
+$("b-auto").onchange = () => { localStorage.setItem("backup-auto", $("b-auto").checked ? "1" : "0"); weekBackup(); };
+function weekBackup() {
+  if ($("b-auto").checked && Date.now() - (localStorage.getItem("backup-laatst") || 0) > 7 * 864e5) haalBackup();
+}
+async function zetTerug(pad, gegevens) {
+  meld("b-uitslag", "Bezig…");
+  vorigeLijst = vorigeTaken = vorigeMeer = vorigGeheugen = "";
+  const gelukt = await haal(pad, gegevens);
+  meld("b-uitslag", gelukt ? laatste.tekst || laatsteFout : "Terugzetten lukte niet. Probeer het opnieuw.", !gelukt || laatsteFout);
+  laatsteMelding = null;  // oude herinneringen uit de back-up niet laten piepen
+  toon(laatste);
+}
+$("b-kies").onclick = () => $("b-bestand").click();
+$("b-bestand").onchange = async () => {
+  const bestand = $("b-bestand").files[0];
+  $("b-bestand").value = "";
+  if (!bestand) return;
+  let inhoud;
+  try { inhoud = JSON.parse(await bestand.text()); if (inhoud.soort !== "assistent-backup") throw 0; }
+  catch { return meld("b-uitslag", "Dit is geen back-up van je assistent.", true); }
+  meld("b-uitslag", "");
+  $("b-uitslag").append(zeker(maak("button", "knop", `Back-up van ${dagNL(inhoud.gemaakt)} terugzetten`), () => zetTerug("/api/backup-terugzetten", inhoud)));
+};
+$("lokaalmodel").onchange = async () => {
+  $("lokaalmodel").disabled = true; vorigeModellen = "";
+  const gelukt = await haal("/api/lokaal-model", {naam: $("lokaalmodel").value});
+  $("lokaalmodel").disabled = false;
+  if (gelukt && !spraak.fase) $("s-status").textContent = "Het eerste antwoord duurt wat langer, want het model moet nog laden.";
+  toon(laatste);
+};
+$("g-form").onsubmit = async e => {
+  e.preventDefault();
+  const gelukt = await haal("/api/feit-nieuw", {tekst: $("g-tekst").value});
+  if (gelukt && !laatsteFout) $("g-tekst").value = "";
+  meld("g-uitslag", !gelukt ? "Geen verbinding met de assistent." : laatsteFout, true);
+  toon(laatste);
+};
+$("g-cloud").onchange = () => doe("/api/geheugen-cloud", {aan: $("g-cloud").checked});
+$("w-form").onsubmit = async e => {
+  e.preventDefault();
+  $("w-knop").disabled = true; meld("w-uitslag", "");
+  const gelukt = await haal("/api/wachtwoord-wijzigen", {oud: $("w-oud").value, nieuw: $("w-nieuw").value});
+  $("w-knop").disabled = false;
+  if (gelukt && !laatsteFout) $("w-form").reset();
+  meld("w-uitslag", !gelukt ? "Geen verbinding met de assistent." : laatsteFout || "Gewijzigd. Je andere toestellen vragen het nieuwe wachtwoord.", !gelukt || laatsteFout);
+};
+zeker($("w-af"), async () => { if (await haal("/api/afmelden", {alle_andere: false})) location.reload(); });
+zeker($("w-andere"), () => doe("/api/afmelden", {alle_andere: true}));
+async function ververs() {
+  await haal("/api/stand"); toon(laatste);  // ook op de achtergrond, voor herinneringen
+  if (laatste.aanmelden) return location.reload();
+  if (!offline) weekBackup();
+  // Nieuwe versie van de assistent? Herlaad, maar niet terwijl je iets typt.
+  if (laatste.versie && laatste.versie !== "@VERSIE@" && !onderweg && !spraak.fase && !$("invoer").value && !$("k-link").value && !$("g-tekst").value && !$("w-oud").value && !$("w-nieuw").value && !$("zoek").value && !$("v-tekst").value && !document.activeElement?.closest("#v-lijst, #n-form") && $("naamform").hidden && !$("a-nieuw")?.value && !Object.values(concept).some(t => t)) return location.reload();
+  setTimeout(ververs, 3000);
+}
+// --- De assistent op Home ---
+// Een patroon van staafjes met drie gezichten. In rust staat het stil en kost het niets, want
+// de telefoon die dit toont, rekent soms ook aan het antwoord.
+const STIJLEN = ["rustig", "gloed", "speels"];
+let stijl = document.documentElement.dataset.stijl;
+const figuur = {fase: "rust", geluid: Array(40).fill(0), staaf: Array(40).fill(0), oog: 1, open: 0, klok: 0, vorige: 0, puls: 0, spreekt: false, timer: 0};
+const stilstaan = matchMedia("(prefers-reduced-motion: reduce)");
+function kleur(naam) { return getComputedStyle(document.documentElement).getPropertyValue(naam).trim(); }
+let verf = {};
+function haalVerf() {
+  // Via een element, want een variabele met light-dark() is zelf nog geen kleur.
+  const proef = maak("i"); document.body.append(proef);
+  for (const naam of ["accent", "vlam", "tekst", "vlak", "rand"]) { proef.style.color = `var(--${naam})`; verf[naam] = getComputedStyle(proef).color; }
+  proef.remove();
+}
+function geluidErbij(sterkte) { figuur.geluid.pop(); figuur.geluid.unshift(sterkte); }
+function zetFiguur(fase) {
+  if (fase === figuur.fase) return;
+  figuur.fase = fase; figuur.geluid.fill(0); figuur.puls = 0;
+  draai();
+}
+function draai() {
+  if (figuur.timer || document.hidden || document.body.dataset.tab !== "home") return;
+  const stap = () => {
+    figuur.timer = 0;
+    const bezig = beweeg();
+    teken($("figuur"), stijl, figuur, verf);
+    if (bezig && !document.hidden && document.body.dataset.tab === "home")
+      // Tijdens het denken traag: dan heeft het model de rekenkracht nodig.
+      figuur.timer = setTimeout(() => requestAnimationFrame(stap), figuur.fase === "denk" ? 70 : 28);
+  };
+  figuur.timer = setTimeout(stap);
+}
+function beweeg() {
+  const nu = performance.now(), f = figuur;
+  if (stilstaan.matches) { f.staaf = f.staaf.map((_, i) => f.fase === "rust" ? 0 : .5 * Math.exp(-i / 9)); f.oog = 1; f.open = f.fase === "spreek" ? .5 : 0; return false; }
+  f.klok = nu / 1000;
+  if (f.fase === "spreek" && !f.echt && nu - f.vorige > 55) {
+    // De browser geeft het geluid van de stem niet door. Elk woord geeft een stoot, en waar de
+    // stem geen woorden meldt, bootsen we lettergrepen na. Tussen zinnen valt het stil.
+    f.vorige = nu;
+    if (f.spreekt && f.puls < .25) f.puls = .45 + Math.random() * .55;
+    geluidErbij(f.puls * (.7 + Math.random() * .3)); f.puls *= .72;
+  }
+  let meest = 0;
+  f.staaf = f.staaf.map((v, i) => {
+    const doel = f.fase === "denk" ? .1 + .28 * Math.max(0, Math.sin(f.klok * 3.2 - i * .3)) ** 2 : f.fase === "rust" ? 0 : f.geluid[i] * Math.exp(-i / 22);
+    const nieuw = v + (doel - v) * .4;
+    meest = Math.max(meest, Math.abs(nieuw - doel));
+    return nieuw;
+  });
+  f.open += ((f.fase === "rust" || f.fase === "denk" ? 0 : f.geluid[0]) - f.open) * .5;
+  f.oog = nu < f.knipper ? .1 : 1;
+  return f.fase !== "rust" || meest > .004 || f.open > .01 || nu < f.knipper;
+}
+// Alleen het speelse figuurtje knippert met de ogen, om de paar seconden.
+setInterval(() => { if (stijl === "speels" && !stilstaan.matches) { figuur.knipper = performance.now() + 130; draai(); } }, 5200);
+
+function teken(doek, stijl, f, verf) {
+  const schaal = Math.min(2, devicePixelRatio || 1), b = doek.clientWidth, h = doek.clientHeight;
+  if (!b || !h) return;
+  if (doek.width !== Math.round(b * schaal) || doek.height !== Math.round(h * schaal)) { doek.width = Math.round(b * schaal); doek.height = Math.round(h * schaal); }
+  const c = doek.getContext("2d");
+  c.setTransform(schaal, 0, 0, schaal, 0, 0); c.clearRect(0, 0, b, h);
+  c.translate(b / 2, h / 2); c.lineCap = "round"; c.lineJoin = "round";
+  ({rustig: tekenRustig, gloed: tekenGloed, speels: tekenSpeels})[stijl](c, b, h, f, verf);
+}
+function tekenRustig(c, b, h, f, verf) {
+  const breed = Math.min(b * .86, 560), n = 24, stap = breed / (2 * n - 1), hoog = Math.min(h * .8, 230);
+  c.strokeStyle = verf.accent; c.lineWidth = Math.max(2, stap * .48);
+  for (let i = -n + 1; i < n; i++) {
+    const d = Math.abs(i), rust = 5 + 20 * Math.exp(-((d / 7) ** 2)), l = Math.min(1, rust / hoog + f.staaf[d]) * hoog / 2;
+    c.globalAlpha = 1 - .72 * d / n;
+    c.beginPath(); c.moveTo(i * stap, -l); c.lineTo(i * stap, l); c.stroke();
+  }
+  c.globalAlpha = 1;
+}
+function tekenGloed(c, b, h, f, verf) {
+  const buiten = Math.min(b, h) * .47, r = buiten * .62, n = 36, warm = f.fase === "spreek" ? verf.vlam : verf.accent, luid = f.staaf[0] + f.staaf[3];
+  const kern = c.createRadialGradient(0, 0, 0, 0, 0, r);
+  kern.addColorStop(0, warm); kern.addColorStop(1, "transparent");
+  c.globalAlpha = Math.min(.75, .2 + luid * .4); c.fillStyle = kern; c.beginPath(); c.arc(0, 0, r, 0, 7); c.fill();
+  c.strokeStyle = warm; c.lineWidth = 1; c.globalAlpha = .35; c.beginPath(); c.arc(0, 0, r * .93, 0, 7); c.stroke();
+  // Elke straal twee keer: breed en zwak voor de gloed, dun en fel erbovenop.
+  for (const [dikte, sterk] of [[Math.max(5, r * .075), .16], [Math.max(1.5, r * .02), .95]]) {
+    c.lineWidth = dikte; c.globalAlpha = sterk; c.beginPath();
+    for (let i = -n + 1; i <= n; i++) {
+      const hoek = Math.PI / 2 + i * Math.PI / n, l = r + (buiten - r) * Math.min(1, .07 + f.staaf[Math.min(39, Math.abs(i))]);
+      c.moveTo(Math.cos(hoek) * r, Math.sin(hoek) * r); c.lineTo(Math.cos(hoek) * l, Math.sin(hoek) * l);
+    }
+    c.stroke();
+  }
+  c.globalAlpha = 1;
+}
+function tekenSpeels(c, b, h, f, verf) {
+  const m = Math.min(b / 2.7, h / 2.45, 165), luister = f.fase === "luister", denk = f.fase === "denk";
+  c.scale(m, m); c.translate(0, .12);
+  const inkt = verf.tekst, rek = 1 + f.open * .05;
+  c.fillStyle = verf.rand; c.beginPath(); c.ellipse(0, .98, .72, .07, 0, 0, 7); c.fill();
+  // Geluid van de stem, links en rechts.
+  c.strokeStyle = verf.accent; c.lineWidth = .06;
+  for (let i = 0; i < 3; i++) for (const kant of [-1, 1]) {
+    const l = f.staaf[2 + i * 4] * (luister ? .42 : .2);
+    if (l > .015) { c.beginPath(); c.moveTo(kant * (1.06 + i * .13), .1 - l); c.lineTo(kant * (1.06 + i * .13), .1 + l); c.stroke(); }
+  }
+  c.save(); c.translate(0, .95); c.scale(2 - rek, rek); c.rotate(denk ? Math.sin(f.klok * 1.6) * .035 : 0); c.translate(0, -.95);
+  // Sprietje, lijf en wangen.
+  c.strokeStyle = verf.accent; c.lineWidth = .07; c.beginPath(); c.moveTo(0, -.8); c.quadraticCurveTo(.02, -1, .1, -1.08); c.stroke();
+  c.fillStyle = verf.accent; c.beginPath(); c.ellipse(.23, -1.12, .16, .08, -.35, 0, 7); c.fill();
+  c.fillStyle = verf.vlam; c.beginPath(); c.moveTo(0, -.85);
+  c.bezierCurveTo(.62, -.85, .93, -.42, .93, .16); c.bezierCurveTo(.93, .74, .6, .95, 0, .95);
+  c.bezierCurveTo(-.6, .95, -.93, .74, -.93, .16); c.bezierCurveTo(-.93, -.42, -.62, -.85, 0, -.85); c.fill();
+  c.fillStyle = "rgb(255 255 255 / .28)";
+  for (const kant of [-1, 1]) { c.beginPath(); c.ellipse(kant * .6, .27, .13, .085, 0, 0, 7); c.fill(); }
+  // Ogen: groter bij het luisteren, omhoog bij het denken.
+  const groot = luister ? .2 : .17, kijkX = denk ? .055 : 0, kijkY = denk ? -.07 : luister ? 0 : .015;
+  for (const kant of [-1, 1]) {
+    c.fillStyle = "#fff"; c.beginPath(); c.ellipse(kant * .34, -.1, groot, groot * 1.15 * f.oog, 0, 0, 7); c.fill();
+    if (f.oog > .5) { c.fillStyle = inkt; c.beginPath(); c.arc(kant * .34 + kijkX, -.1 + kijkY, .095, 0, 7); c.fill();
+      c.fillStyle = "#fff"; c.beginPath(); c.arc(kant * .34 + kijkX + .035, -.14 + kijkY, .03, 0, 7); c.fill(); }
+  }
+  // De mond is zelf het geluidspatroon.
+  c.strokeStyle = inkt; c.lineWidth = .06;
+  if (f.fase === "spreek") for (let i = -4; i <= 4; i++) {
+    const l = .015 + f.staaf[Math.abs(i) * 2] * .24 * (1 - Math.abs(i) / 7);
+    c.beginPath(); c.moveTo(i * .085, .42 - l); c.lineTo(i * .085, .42 + l); c.stroke();
+  } else { c.beginPath(); if (denk) { c.moveTo(-.1, .43); c.lineTo(.13, .4); } else if (luister) c.ellipse(0, .42, .07, .055, 0, 0, 7); else c.arc(0, .26, .26, .5, Math.PI - .5); c.stroke(); }
+  c.restore();
+}
+function zetStijl(nieuw) {
+  stijl = STIJLEN.includes(nieuw) ? nieuw : "rustig";
+  document.documentElement.dataset.stijl = stijl; localStorage.setItem("stijl", stijl);
+  document.querySelector(`#stijlen [value=${stijl}]`).checked = true;
+  haalVerf(); draai();
+}
+document.querySelectorAll("#stijlen input").forEach(k => k.onchange = () => zetStijl(k.value));
+$("h-stijl").onclick = () => zetStijl(STIJLEN[(STIJLEN.indexOf(stijl) + 1) % 3]);
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { haalVerf(); draai(); toonVoorbeelden(); });
+function toonVoorbeelden() {
+  const donker = matchMedia("(prefers-color-scheme: dark)").matches;
+  const kleuren = {rustig: donker ? ["#141817", "#6fcbb6"] : ["#f4f6f5", "#17695a"], gloed: ["#070b14", "#82c9ff"], speels: ["#ffe6a3", "#0b665d"]};
+  document.querySelectorAll("#stijlen canvas").forEach(doek => {
+    const naam = doek.dataset.stijl, [vlak, accent] = kleuren[naam];
+    doek.style.background = vlak;
+    teken(doek, naam, {fase: "rust", staaf: figuur.staaf.map((_, i) => naam === "speels" ? 0 : .35 * Math.abs(Math.sin(i * 1.3)) * Math.exp(-i / 14)), oog: 1, open: 0, klok: 0},
+      {accent, vlam: "#e8553d", tekst: "#3a2140", rand: "#e6c878"});
+  });
+}
+new ResizeObserver(() => { if (document.body.dataset.tab === "home") teken($("figuur"), stijl, figuur, verf); }).observe($("figuur"));
+document.addEventListener("visibilitychange", draai);
+
+// --- Zwevende berichten ---
+function kaartje(rol, tekst, voet, blijft) {
+  const e = maak("div", "kaartje " + rol), inhoud = maak("div", "tekst", tekst);
+  e.append(inhoud);
+  if (voet) e.append(maak("small", "voet", voet));
+  if (rol !== "ik") {
+    const dicht = maak("button", "icoon", "×"), rij = maak("div", "rij");
+    dicht.type = "button"; dicht.setAttribute("aria-label", "Sluiten"); dicht.onclick = () => laatGaan(e);
+    e.append(dicht);
+    if (rol === "assistent") {
+      const lees = maak("button", "link", "Lees verder in Chat"), apart = maak("button", "link", "Eigen gesprek maken");
+      lees.type = apart.type = "button";
+      lees.onclick = () => { kiesGesprek(HOME); kies("chat"); laatGaan(e); };
+      apart.onclick = zetApart;
+      lees.hidden = true; rij.append(lees, apart); e.append(rij);
+    }
+    e.onpointerenter = () => e.vast = true; e.onpointerleave = () => e.vast = false;
+  }
+  $("zweef").append(e); $("home").classList.add("praat");
+  if (inhoud.scrollHeight > inhoud.clientHeight + 4) { inhoud.classList.add("lang"); const l = e.querySelector(".link"); if (l) l.hidden = false; }
+  // Past het niet meer, dan zweeft het oudste weg.
+  const kaarten = [...$("zweef").children].filter(k => !k.classList.contains("weg"));
+  kaarten.slice(0, -4).forEach(laatGaan);
+  if (!blijft && rol !== "ik") verdwijnNa(e, Math.min(90000, 9000 + tekst.length * 65));
+  return e;
+}
+function verdwijnNa(e, tijd) {
+  setTimeout(() => e.vast || spraak.fase === "leest" ? verdwijnNa(e, 3000) : laatGaan(e), tijd);
+}
+function laatGaan(e) {
+  if (e.classList.contains("weg")) return;
+  e.classList.add("weg");
+  setTimeout(() => { e.remove(); if (!$("zweef").children.length) $("home").classList.remove("praat"); }, 950);
+}
+
+// --- Klok, dag en herinneringen ---
+let verborgen = localStorage.getItem("verborgen") === "1", vorigHome = "";
+function toonHome(s) {
+  const nu = new Date(), uur = nu.getHours(), twee = n => String(n).padStart(2, "0");
+  $("h-uur").textContent = `${twee(uur)}:${twee(nu.getMinutes())}`;
+  $("h-datum").textContent = nu.toLocaleDateString("nl-BE", {weekday: "long", day: "numeric", month: "long"});
+  const fase = ["start", "luistert"].includes(spraak.fase) ? "luister" : spraak.fase === "leest" ? "spreek" : spraak.fase || onderweg ? "denk" : "rust";
+  zetFiguur(fase);
+  $("bijschrift").textContent = $("s-status").textContent || (offline ? "Geen verbinding met de assistent. Draait hij nog in Termux?" : fase === "denk" ? "Even denken…"
+    : uur < 6 ? "Goedenacht" : uur < 12 ? "Goedemorgen" : uur < 18 ? "Goedemiddag" : "Goedenavond");
+  if (!s.gesprekken) return;
+  const straks = `${nu.getFullYear()}-${twee(nu.getMonth() + 1)}-${twee(nu.getDate())} ${twee(uur)}:${twee(nu.getMinutes())}`;
+  const afspraak = s.afspraken.find(a => !a.heledag && a.begin >= straks) || s.afspraken.find(a => a.heledag), taken = s.taken.filter(t => !t.klaar), lijst = s.lijst.filter(p => !p.afgevinkt);
+  const morgen = new Date(nu.getFullYear(), nu.getMonth(), nu.getDate() + 1), dagVan = a => a.dag === s.vandaag ? "Vandaag" : a.dag === `${morgen.getFullYear()}-${twee(morgen.getMonth() + 1)}-${twee(morgen.getDate())}` ? "Morgen" : a.dagnaam;
+  const sleutel = JSON.stringify([afspraak, taken, lijst, s.herinneringen, verborgen]);
+  if (sleutel === vorigHome) return;
+  vorigHome = sleutel;
+  const vak = (tab, kop, groot, klein) => {
+    const k = maak("button"); k.type = "button"; k.onclick = () => kies(tab);
+    k.append(maak("small", "", kop), maak("b", "", groot), maak("span", "", verborgen ? "" : klein));
+    return k;
+  };
+  $("dag").replaceChildren(
+    afspraak ? vak("agenda", "Volgende afspraak", dagVan(afspraak) + (afspraak.heledag ? "" : " " + afspraak.begin.slice(11, 16)), afspraak.titel) : vak("agenda", "Agenda", "Niets gepland", ""),
+    vak("taken", "Taken", taken.length ? taken.length + " open" : "Alles klaar", taken[0]?.titel || ""),
+    vak("lijst", "Boodschappen", lijst.length ? lijst.length + " te kopen" : "Lijst is leeg", lijst.slice(0, 3).map(p => p.product).join(", ")));
+  const meer = s.herinneringen.length - 3;
+  $("vast").replaceChildren(...s.herinneringen.slice(0, 3).reverse().map((h, i, alle) => {
+    const rij = maak("div", "blijf"), ok = maak("button", "knop", "Gezien");
+    ok.type = "button"; ok.hidden = i < alle.length - 1;  // een knop voor allemaal
+    ok.onclick = () => doe("/api/herinnering-gezien", {id: s.herinneringen[0].id});
+    rij.append(maak("span", "", (verborgen ? "⏰ Je hebt een herinnering" : h.tekst) + (ok.hidden || meer < 1 ? "" : `\n… en nog ${meer}, zie Chat.`)), ok);
+    return rij;
+  }));
+  tel("home", s.herinneringen.length);
+}
+$("h-oog").onclick = () => { verborgen = !verborgen; localStorage.setItem("verborgen", verborgen ? "1" : "0"); toonOog(); toonHome(laatste); };
+function toonOog() {
+  $("h-oog").setAttribute("aria-pressed", verborgen);
+  $("h-oog").title = verborgen ? "Details tonen" : "Details verbergen voor wie meekijkt"; $("h-oog").setAttribute("aria-label", $("h-oog").title);
+  $("oog-streep").style.display = verborgen ? "" : "none";
+}
+toonOog();
+setInterval(() => toonHome(laatste), 5000);
+
+// --- Gesprekken ---
+let gevonden = null, vorigeGesprekken = "";
+function doel() { return document.body.dataset.tab === "home" ? HOME : huidig; }
+const concept = {};  // wat je in elk gesprek al getypt had
+function wissel(actie) {
+  concept[doel()] = $("invoer").value;
+  actie();
+  $("invoer").value = concept[doel()] || "";
+  toonStop();
+  const home = document.body.dataset.tab === "home", plek = $(home ? "plek-home" : "plek-chat");
+  if ($("invoerblok").parentNode !== plek) plek.append($("invoerblok"));
+}
+function zetHuidig(id) { huidig = id; localStorage.setItem("gesprek", id); }
+function kiesGesprek(id) {
+  document.body.classList.remove("open");
+  if (id === huidig) return;
+  wissel(() => zetHuidig(id));
+  aantal = 60; vorigeChat = ""; $("naamform").hidden = true; $("apart-balk").hidden = true;
+  $("berichten").replaceChildren(ouderKnop); ouderKnop.hidden = true;
+  toon(laatste); haal("/api/stand").then(() => toon(laatste));
+}
+function toonGesprekken(s) {
+  const nu = s.gesprekken.find(g => g.id === huidig);
+  $("chatnaam").textContent = nu ? nu.naam : "Nieuw gesprek";
+  $("chatnaam").hidden = !$("naamform").hidden;
+  $("g-naam").hidden = $("g-weg").hidden = !nu || huidig === HOME || !$("naamform").hidden;
+  $("g-apart").hidden = huidig !== HOME || !s.berichten.some(b => b.rol === "ik");
+  const sleutel = JSON.stringify([s.gesprekken, huidig, gevonden, s.vandaag]);
+  if (sleutel === vorigeGesprekken) return;
+  vorigeGesprekken = sleutel;
+  const lijst = gevonden ? s.gesprekken.filter(g => gevonden.some(v => v.id === g.id)) : s.gesprekken;
+  $("g-items").replaceChildren(...lijst.map(g => {
+    const li = maak("li"), k = maak("button"), t = g.tijd && new Date(g.tijd.replace(" ", "T"));
+    k.type = "button"; k.onclick = () => { if (document.body.dataset.tab === "home") kies("chat"); kiesGesprek(g.id); };
+    k.setAttribute("aria-current", g.id === huidig);
+    k.append(maak("span", "", g.naam), maak("small", "", !t ? "" : t.toDateString() === new Date().toDateString() ? t.toLocaleTimeString("nl-BE", {hour: "2-digit", minute: "2-digit"}) : t.toLocaleDateString("nl-BE", {day: "numeric", month: "short"})));
+    const stuk = gevonden?.find(v => v.id === g.id)?.stuk;
+    if (stuk) k.append(maak("small", "", stuk));
+    li.append(k);
+    return li;
+  }));
+  $("g-niets").hidden = lijst.length > 0;
+}
+$("g-open").onclick = () => document.body.classList.toggle("open");
+$("nieuw").onclick = () => { kiesGesprek(0); $("invoer").focus(); };
+let zoekTimer;
+$("zoek").oninput = () => {
+  clearTimeout(zoekTimer);
+  zoekTimer = setTimeout(async () => {
+    const tekst = $("zoek").value.trim();
+    let uit = null;
+    if (tekst) try {
+      const r = await fetch("/api/gesprek-zoek", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({tekst})});
+      uit = (await r.json()).gevonden || [];
+    } catch { uit = []; }
+    if (tekst === $("zoek").value.trim()) { gevonden = uit; toonGesprekken(laatste); }
+  }, 250);
+};
+$("g-naam").onclick = () => { $("naamform").hidden = false; toonGesprekken(laatste); $("naam").value = $("chatnaam").textContent; $("naam").select(); };
+$("naam").onkeydown = e => { if (e.key === "Escape") { $("naamform").hidden = true; toonGesprekken(laatste); } };
+$("naamform").onsubmit = async e => { e.preventDefault(); $("naamform").hidden = true; await doe("/api/gesprek-naam", {id: huidig, naam: $("naam").value}); };
+{ // Verwijderen pas na een tweede tik.
+  const knop = $("g-weg"), beeld = [...knop.childNodes]; let terug;
+  const herstel = () => { clearTimeout(terug); delete knop.dataset.zeker; knop.className = "icoon"; knop.replaceChildren(...beeld); };
+  knop.onclick = async () => {
+    if (!knop.dataset.zeker) { knop.dataset.zeker = "1"; knop.className = "knop mis"; knop.textContent = "Verwijderen?"; terug = setTimeout(herstel, 4000); return; }
+    herstel();
+    const id = huidig;
+    if (await haal("/api/gesprek-weg", {id})) { delete concept[id]; kiesGesprek(HOME); }
+  };
+}
+$("g-apart").onclick = zetApart;
+async function zetApart() {
+  const s = await haal("/api/gesprek-apart", {});
+  if (!s || !s.gesprek) { zetFase(spraak.fase, s ? s.fout : ""); return toon(laatste); }
+  [...$("zweef").children].forEach(laatGaan);
+  kiesGesprek(s.gesprek); kies("chat");
+  $("apart-balk").hidden = false; vorigeChat = "";
+  toon(laatste);
+}
+$("apart-terug").onclick = async () => { const id = huidig; const s = await haal("/api/gesprek-op-home", {id}); if (s && !s.fout) kiesGesprek(HOME); };
+ouderKnop.onclick = async () => { aantal += 200; ouderGevraagd = true; await haal("/api/stand"); toon(laatste); };
+
+// --- Agenda per dag, week en maand ---
+const agenda = {beeld: localStorage.getItem("agendabeeld") || "week", dag: null, uit: new Set(JSON.parse(localStorage.getItem("agenda-uit") || "[]")),
+  data: null, van: "", tot: "", sleutel: "", open: null, gerold: ""};
+const isoDag = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const vanDag = t => new Date(+t.slice(0, 4), +t.slice(5, 7) - 1, +t.slice(8, 10));
+const schuif = (t, n) => { const d = vanDag(t); d.setDate(d.getDate() + n); return isoDag(d); };
+const maandagVan = t => schuif(t, -((vanDag(t).getDay() + 6) % 7));
+const schrijf = (t, opties) => vanDag(t).toLocaleDateString("nl-BE", opties);
+const minuten = t => +t.slice(11, 13) * 60 + +t.slice(14, 16);
+function agendaBereik() {
+  const d = agenda.dag;
+  if (agenda.beeld === "dag") return [d, d];
+  if (agenda.beeld === "week") return [maandagVan(d), schuif(maandagVan(d), 6)];
+  const eerste = d.slice(0, 8) + "01", laatste = schuif(isoDag(new Date(+d.slice(0, 4), +d.slice(5, 7), 1)), -1);
+  return [maandagVan(eerste), schuif(maandagVan(laatste), 6)];
+}
+async function haalAgenda() {
+  if (document.body.dataset.tab !== "agenda" || agenda.beeld === "lijst") return;
+  const [van, tot] = agendaBereik();
+  try {
+    const r = await fetch(`/api/agenda?van=${van}&tot=${tot}`);
+    if (!r.ok) return;
+    const data = await r.json();
+    if (agendaBereik().join() !== [van, tot].join()) return;  // intussen verder gebladerd
+    Object.assign(agenda, {data, van, tot});
+    tekenAgenda();
+  } catch {}
+}
+// Alles wat op deze dag valt. Wat over middernacht loopt, staat op beide dagen.
+function vanDeDag(dag) {
+  const morgen = schuif(dag, 1) + " 00:00", begin = dag + " 00:00", {afspraken, taken} = agenda.data;
+  const past = a => !agenda.uit.has(a.soort) && a.begin < morgen && (a.einde > begin || a.begin >= begin);
+  const hier = afspraken.filter(past), heel = a => a.heledag || a.begin <= begin && a.einde >= morgen;
+  const tijd = hier.filter(a => !heel(a)).map(a => {
+    const van = a.begin < begin ? 0 : minuten(a.begin), tot = a.einde >= morgen ? 1440 : minuten(a.einde);
+    return {a, van, tot: Math.max(tot, van), hoogTot: Math.max(tot, Math.min(1440, van + 25))};
+  }).sort((x, y) => x.van - y.van || y.tot - x.tot);
+  for (const x of tijd) x.botst = tijd.filter(y => y !== x && x.van < y.tot && y.van < x.tot).map(y => y.a);
+  // Wat overlapt, komt naast elkaar.
+  let groep = [], einde = -1;
+  const sluit = () => { const n = Math.max(0, ...groep.map(x => x.kolom + 1)); groep.forEach(x => x.kolommen = n); groep = []; };
+  for (const x of tijd) {
+    if (x.van >= einde) { sluit(); einde = -1; }
+    const bezet = new Set(groep.filter(y => y.hoogTot > x.van).map(y => y.kolom));
+    x.kolom = 0; while (bezet.has(x.kolom)) x.kolom++;
+    groep.push(x); einde = Math.max(einde, x.hoogTot);
+  }
+  sluit();
+  return {heel: hier.filter(heel), tijd, taken: taken.filter(t => t.dag === dag && !(t.soort && agenda.uit.has(t.soort)))};
+}
+function kiesbaar(soort, klasse, rol, actie, ...inhoud) {
+  const k = maak(soort, klasse);
+  if (rol) k.dataset.soort = rol;
+  if (soort === "button") k.type = "button";
+  k.onclick = e => { e.stopPropagation(); actie(); };
+  k.append(...inhoud);
+  return k;
+}
+const strook = (a, dag) => kiesbaar("button", "afd", a.soort, () => toonDetail({dag, a}), a.titel);
+const taakStrook = (t, dag) => kiesbaar("button", "afd taak" + (t.klaar ? " klaar" : ""), t.soort, () => toonDetail({dag}), (t.klaar ? "☑ " : "☐ ") + (t.uur ? t.uur + " " : "") + t.titel);
+function tekenAgenda() {
+  if (!agenda.data) return;
+  const vandaag = isoDag(new Date()), nu = new Date().getHours() * 60 + new Date().getMinutes();
+  const sleutel = JSON.stringify([agenda.data, agenda.beeld, agenda.dag, [...agenda.uit], vandaag]);
+  if (sleutel !== agenda.sleutel) {
+    agenda.sleutel = sleutel;
+    (agenda.beeld === "maand" ? tekenMaand : tekenWeek)(vandaag);
+    if (agenda.open) toonDetail(agenda.open);
+  }
+  const lijn = $("w-nu"); if (lijn) lijn.style.top = `calc(${nu / 60} * var(--uur))`;
+}
+function tekenWeek(vandaag) {
+  const dagen = [], oud = $("w-rol")?.scrollTop, kop = maak("div"), heel = maak("div"), rol = maak("div"), uren = maak("div"), tijd = maak("div");
+  for (let d = agenda.van; d <= agenda.tot; d = schuif(d, 1)) dagen.push(d);
+  kop.id = "w-kop"; heel.id = "w-heel"; rol.id = "w-rol"; uren.id = "w-uren"; tijd.id = "w-tijd";
+  $("a-beeld").style.setProperty("--n", dagen.length);
+  for (let u = 0; u < 24; u++) tijd.append(maak("span", "", u ? innerWidth > 760 ? u + ":00" : u : ""));
+  kop.append(maak("span")); heel.append(maak("span", "", "hele dag")); uren.append(tijd);
+  let vroegst = 480, ietsHeel = false;
+  for (const dag of dagen) {
+    const alles = vanDeDag(dag), vak = maak("div", "w-dag" + (dag === vandaag ? " nu" : "")), boven = maak("div");
+    const k = kiesbaar("button", dag === vandaag ? "nu" : "", "", () => toonDetail({dag}), schrijf(dag, {weekday: innerWidth > 760 || dagen.length === 1 ? "long" : "short"}), maak("b", "", +dag.slice(8)));
+    k.setAttribute("aria-label", schrijf(dag, {weekday: "long", day: "numeric", month: "long"}));
+    kop.append(k);
+    boven.append(...alles.heel.map(a => strook(a, dag)), ...alles.taken.map(t => taakStrook(t, dag)));
+    ietsHeel ||= boven.children.length > 0;
+    heel.append(boven);
+    for (const x of alles.tijd) {
+      if (x.van >= 300) vroegst = Math.min(vroegst, x.van);
+      const blok = kiesbaar("button", "af" + (x.botst.length ? " botst" : "") + (`${dag} ${x.a.einde.slice(11)}` < `${vandaag} ${new Date().toTimeString().slice(0, 5)}` ? " voorbij" : ""), x.a.soort, () => toonDetail({dag, a: x.a}),
+        maak("b", "", x.a.titel), maak("small", "", x.a.uren + (x.a.plaats ? ", " + x.a.plaats : "")));
+      // Op een smalle telefoon schuiven botsende afspraken over elkaar, anders is er niets meer te lezen.
+      const smal = innerWidth <= 760 && dagen.length > 1, links = x.kolom / x.kolommen * (smal ? 45 : 100);
+      Object.assign(blok.style, {top: `calc(${x.van / 60} * var(--uur))`, height: `calc(${(x.hoogTot - x.van) / 60} * var(--uur) - 1px)`,
+        left: `calc(${links}% + 1px)`, width: `calc(${smal ? 100 - links : 100 / x.kolommen}% - 3px)`});
+      if (x.botst.length) blok.title = "Botst met " + x.botst.map(a => a.titel).join(" en ");
+      vak.append(blok);
+    }
+    if (dag === vandaag) { const lijn = maak("div"); lijn.id = "w-nu"; vak.append(lijn); }
+    uren.append(vak);
+  }
+  heel.hidden = !ietsHeel;
+  rol.append(uren);
+  $("a-beeld").replaceChildren(kop, heel, rol);
+  $("a-beeld").style.setProperty("--balk", rol.offsetWidth - rol.clientWidth + "px");
+  // Begin bij het eerste dat gepland staat, of blijf waar je was.
+  const plek = agenda.van + agenda.beeld;
+  rol.scrollTop = agenda.gerold === plek && oud !== undefined ? oud : Math.max(0, vroegst / 60 - .4) * (uren.offsetHeight / 24);
+  agenda.gerold = plek;
+}
+function tekenMaand(vandaag) {
+  const kop = maak("div"), vakken = maak("div"), maand = agenda.dag.slice(0, 7);
+  kop.id = "m-kop"; vakken.id = "m-vakken";
+  for (let i = 0; i < 7; i++) kop.append(maak("span", "", schrijf(schuif(agenda.van, i), {weekday: "short"})));
+  $("a-beeld").replaceChildren(kop, vakken);
+  for (let d = agenda.van; d <= agenda.tot; d = schuif(d, 1)) {
+    const dag = d, vak = kiesbaar("div", "m-dag" + (dag === vandaag ? " nu" : "") + (dag.slice(0, 7) !== maand ? " ander" : ""), "", () => toonDetail({dag}), maak("b", "", +dag.slice(8)));
+    vak.tabIndex = 0; vak.setAttribute("role", "button"); vak.setAttribute("aria-label", schrijf(dag, {weekday: "long", day: "numeric", month: "long"}));
+    vak.onkeydown = e => { if (e.key === "Enter" && e.target === vak) toonDetail({dag}); };
+    vakken.append(vak);
+  }
+  // Zoveel tonen als er past, en de rest tellen.
+  const hoog = vakken.firstChild.clientHeight - vakken.querySelector("b").offsetHeight - 10, smal = innerWidth <= 760, regel = smal ? 17 : 24;
+  const ruimte = Math.max(0, Math.floor(hoog / regel));
+  [...vakken.children].forEach((vak, i) => {
+    const dag = schuif(agenda.van, i), alles = vanDeDag(dag);
+    const stukken = [...alles.heel.map(a => strook(a, dag)), ...alles.tijd.map(x => { const s = strook(x.a, dag); s.textContent = ""; s.append(maak("b", "", (smal ? "" : x.a.begin.slice(11) + " ") + x.a.titel)); s.firstChild.style.fontWeight = 400; if (x.botst.length) s.classList.add("botst"); return s; }),
+      ...alles.taken.map(t => taakStrook(t, dag))];
+    const toon = stukken.length <= ruimte ? stukken.length : Math.max(0, ruimte - 1);
+    vak.append(...stukken.slice(0, toon));
+    if (stukken.length > toon) vak.append(maak("small", "", (toon ? "+" : "") + (stukken.length - toon)));
+  });
+}
+function toonDetail(wat) {
+  if (!agenda.data) return;
+  const {dag} = wat, alles = vanDeDag(dag), oudeTekst = $("a-nieuw")?.value || "", had = document.activeElement?.id === "a-nieuw";
+  // Na het bijwerken kan een afspraak verschoven zijn: zoek ze opnieuw.
+  const a = wat.a && agenda.data.afspraken.find(b => b.titel === wat.a.titel && b.begin === wat.a.begin && b.agenda === wat.a.agenda);
+  agenda.open = a ? {dag, a} : {dag};
+  const kop = maak("div", "kop"), delen = [kop], dagnaam = schrijf(dag, {weekday: "long", day: "numeric", month: "long"});
+  const titel = maak("h1", "", a ? a.titel : dagnaam[0].toUpperCase() + dagnaam.slice(1));
+  kop.append(titel, kiesbaar("button", "icoon", "", sluitDetail, "×")); kop.lastChild.setAttribute("aria-label", "Sluiten");
+  if (a) {
+    const lijst = maak("dl"), rij = (naam, ...w) => { const dd = maak("dd"); dd.append(...w); lijst.append(maak("dt", "", naam), dd); };
+    const bron = maak("span", "stip", `${a.soort} (${a.agenda})`); bron.dataset.soort = a.soort;
+    rij("Wanneer", `${dagnaam}, ${a.uren}`);
+    if (a.plaats) rij("Waar", a.plaats);
+    rij("Agenda", bron);
+    const botst = alles.tijd.find(x => x.a === a)?.botst || [];
+    if (botst.length) { rij("Botst met", ...botst.map(b => kiesbaar("button", "afd rij", b.soort, () => toonDetail({dag, a: b}), b.titel, maak("small", "", b.uren)))); lijst.lastChild.previousSibling.classList.add("mis"); }
+    delen.push(lijst, kiesbaar("button", "knop", "", () => nieuwVerslag({sleutel: [a.begin, a.agenda, a.titel].join("|"), afspraak: a}), "Verslag maken"), maak("br"), kiesbaar("button", "link", "", () => toonDetail({dag}), "Toon de hele dag"));
+  } else {
+    delen.push(...[...alles.heel.map(b => ({a: b, botst: []})), ...alles.tijd].map(x => kiesbaar("button", "afd rij" + (x.botst.length ? " botst" : ""), x.a.soort, () => toonDetail({dag, a: x.a}), maak("b", "", x.a.titel), maak("small", "", x.a.uren + (x.a.plaats ? ", " + x.a.plaats : "")))));
+    if (delen.length === 1) delen.push(maak("p", "", "Geen afspraken."));
+    if (agenda.beeld !== "dag") delen.push(kiesbaar("button", "link", "", () => { agenda.dag = dag; kiesBeeld("dag"); }, "Open deze dag"));
+  }
+  delen.push(maak("h2", "", a ? "Taken op deze dag" : "Taken"));
+  for (const t of alles.taken) {
+    const label = maak("label", "vink"), vak = maak("input");
+    vak.type = "checkbox"; vak.checked = !!t.klaar;
+    vak.onchange = async () => { await doe("/api/taak-vink", {id: t.id, klaar: vak.checked}); haalAgenda(); };
+    label.append(vak, maak("span", "", (t.uur ? t.uur + " " : "") + t.titel));
+    delen.push(label);
+  }
+  if (!alles.taken.length) delen.push(maak("p", "", "Nog geen taken."));
+  const form = maak("form"), veld = maak("input"), fout = maak("div", "mis");
+  veld.id = "a-nieuw"; veld.required = true; veld.maxLength = 120; veld.placeholder = "Taak voor deze dag"; veld.setAttribute("aria-label", "Nieuwe taak voor deze dag"); veld.autocomplete = "off"; veld.value = oudeTekst;
+  form.append(veld, maak("button", "", "Bewaar"));
+  form.onsubmit = async e => {
+    e.preventDefault();
+    const s = await haal("/api/taak-nieuw", {titel: veld.value, dag, soort: a?.soort || ""});
+    fout.textContent = !s ? "Geen verbinding met de assistent." : s.fout;
+    if (s && !s.fout) { veld.value = ""; toon(laatste); haalAgenda(); }
+  };
+  delen.push(form, fout);
+  $("a-detail").replaceChildren(...delen); $("a-detail").hidden = false;
+  if (had) veld.focus();
+}
+function sluitDetail() { agenda.open = null; $("a-detail").hidden = true; $("a-detail").replaceChildren(); }
+function kiesBeeld(beeld) {
+  agenda.beeld = beeld; localStorage.setItem("agendabeeld", beeld); document.body.dataset.beeld = beeld;
+  sluitDetail(); toonBeeld();
+}
+function toonBeeld() {
+  const d = agenda.dag ||= isoDag(new Date()), [van, tot] = agendaBereik(), lijst = agenda.beeld === "lijst";
+  document.querySelectorAll("#a-soort button").forEach(k => k.setAttribute("aria-pressed", k.dataset.beeld === agenda.beeld));
+  const maandNaam = {month: innerWidth > 760 || agenda.beeld === "maand" ? "long" : "short", year: "numeric"};
+  $("a-titel").textContent = lijst ? "Komende 14 dagen" : agenda.beeld === "dag" ? schrijf(d, {weekday: "short", day: "numeric", month: "long"}) : agenda.beeld === "maand" ? schrijf(d, maandNaam)
+    : van.slice(0, 7) === tot.slice(0, 7) ? `${+van.slice(8)} tot ${+tot.slice(8)} ${schrijf(tot, maandNaam)}` : `${schrijf(van, {day: "numeric", month: "short"})} tot ${schrijf(tot, {day: "numeric", month: "short", year: "numeric"})}`;
+  $("a-blad").hidden = $("a-rollen").hidden = $("a-beeld").hidden = lijst; $("afspraken").hidden = !lijst;
+  $("a-geen").hidden = !laatste.agendas || laatste.agendas.length > 0;
+  document.querySelectorAll("#a-rollen button[data-soort]").forEach(k => k.setAttribute("aria-pressed", !agenda.uit.has(k.dataset.soort)));
+  haalAgenda();
+}
+function blader(n) {
+  const d = vanDag(agenda.dag);
+  if (agenda.beeld === "maand") { d.setDate(1); d.setMonth(d.getMonth() + n); } else d.setDate(d.getDate() + n * (agenda.beeld === "week" ? 7 : 1));
+  agenda.dag = isoDag(d); sluitDetail(); toonBeeld();
+}
+document.querySelectorAll("#a-soort button").forEach(k => k.onclick = () => kiesBeeld(k.dataset.beeld));
+document.querySelectorAll("#a-rollen button[data-soort]").forEach(k => k.onclick = () => {
+  const s = k.dataset.soort; agenda.uit.has(s) ? agenda.uit.delete(s) : agenda.uit.add(s);
+  localStorage.setItem("agenda-uit", JSON.stringify([...agenda.uit])); k.setAttribute("aria-pressed", !agenda.uit.has(s)); tekenAgenda();
+});
+$("a-terug").onclick = () => blader(-1); $("a-verder").onclick = () => blader(1);
+$("a-vandaag").onclick = () => { agenda.dag = isoDag(new Date()); agenda.gerold = ""; agenda.sleutel = ""; sluitDetail(); toonBeeld(); };
+$("a-geen").onclick = () => { kiesBeeld("lijst"); $("open").click(); };
+document.addEventListener("keydown", e => {
+  if (document.body.dataset.tab !== "agenda" || /INPUT|SELECT/.test(e.target.tagName)) return;
+  if (e.key === "Escape") sluitDetail(); else if (e.key === "ArrowLeft") blader(-1); else if (e.key === "ArrowRight") blader(1);
+});
+{ // Vegen op een aanraakscherm.
+  let x = 0, y = 0;
+  $("a-beeld").addEventListener("touchstart", e => { x = e.touches[0].clientX; y = e.touches[0].clientY; }, {passive: true});
+  $("a-beeld").addEventListener("touchend", e => { const dx = e.changedTouches[0].clientX - x, dy = e.changedTouches[0].clientY - y; if (Math.abs(dx) > 70 && Math.abs(dx) > 2 * Math.abs(dy)) blader(dx < 0 ? 1 : -1); }, {passive: true});
+}
+let maatTimer;
+addEventListener("resize", () => { clearTimeout(maatTimer); maatTimer = setTimeout(() => { agenda.sleutel = ""; if (document.body.dataset.tab === "agenda") tekenAgenda(); }, 150); });
+document.body.dataset.beeld = agenda.beeld;
+setInterval(haalAgenda, 30000);
+
+// --- Verslagen ---
+// "Nieuw verslag" koppelt aan de afspraak waar je net van komt, tenzij je zelf een andere kiest.
+const NIEUW_VERSLAG = /^\W*((maak|start|open|begin|noteer|ik wil|doe)( me| eens| even| maar)* )?(een |mijn )?nieuwe? verslag(je)?\W*$/i;
+const verslag = {id: 0, data: null, sleutel: "", koppel: null, gekozen: false, fouten: {}};
+const vandaagIso = () => isoDag(new Date());
+const dagKort = d => d === vandaagIso() ? "vandaag" : d === schuif(vandaagIso(), -1) ? "gisteren" : schrijf(d, {weekday: "short", day: "numeric", month: "short"});
+async function vraagVerslagen(pad, gegevens) {
+  try {
+    const r = await fetch(pad, gegevens && {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(gegevens)});
+    if (r.status === 401) { location.reload(); return null; }
+    if (!r.ok) throw 0;
+    const s = await r.json();
+    verslag.data = s; toonKeuzes(); toonVerslagen();
+    return s;
+  } catch { $("v-status").textContent = "Geen verbinding met de assistent."; return null; }
+}
+let verslagKlok;
+async function haalVerslagen() {
+  clearTimeout(verslagKlok);
+  if (document.body.dataset.tab !== "verslagen") return;
+  await vraagVerslagen("/api/verslagen");
+  if (!verslag.data?.verslagen.some(v => v.bezig) && $("v-status").textContent.startsWith("Bewaard.")) $("v-status").textContent = "Bewaard.";
+  verslagKlok = setTimeout(haalVerslagen, verslag.data?.verslagen.some(v => v.bezig) ? 1500 : 15000);
+}
+function toonKeuzes() {
+  const {keuzes, voorstel} = verslag.data, kies = $("v-afspraak"), extra = verslag.koppel;
+  if (document.activeElement === kies) return;
+  const opties = keuzes.map(k => [k.sleutel, `${k.titel} (${dagKort(k.dag)}, ${k.uren})`]);
+  // Een afspraak uit de agenda, of van een ouder verslag, staat misschien niet in de lijst.
+  if (extra && !opties.some(([s]) => s === extra.sleutel)) opties.unshift([extra.sleutel, extra.naam]);
+  const waarde = verslag.gekozen ? kies.value : extra ? extra.sleutel : verslag.id ? "" : voorstel;
+  kies.replaceChildren(...[["", "Zonder afspraak"], ...opties].map(([w, t]) => { const o = maak("option", "", t); o.value = w; return o; }));
+  kies.value = waarde;
+  if (kies.selectedIndex < 0) kies.value = "";
+}
+$("v-afspraak").onchange = () => { verslag.gekozen = true; $("v-afspraak").blur(); };
+function zetVerslag(id, tekst, koppel) {
+  Object.assign(verslag, {id, koppel, gekozen: false});
+  $("v-tekst").value = tekst; bewaarConcept();
+  $("v-kop").textContent = id ? "Verslag wijzigen" : "Nieuw verslag";
+  $("v-niet").hidden = !id && !tekst; $("v-status").textContent = "";
+}
+// Een half verslag overleeft het herladen van de pagina, maar niet het sluiten.
+function bewaarConcept() { sessionStorage.setItem("verslag", verslag.id ? "" : $("v-tekst").value); }
+$("v-tekst").oninput = () => { bewaarConcept(); $("v-niet").hidden = !verslag.id && !$("v-tekst").value; };
+function nieuwVerslag({sleutel, afspraak, spreek} = {}) {
+  if (spraak.fase) stopSpraak();
+  // Was je al iets aan het schrijven, dan blijft dat staan.
+  if (verslag.id || afspraak) zetVerslag(0, verslag.id ? "" : $("v-tekst").value, afspraak ? {sleutel, naam: `${afspraak.titel} (${dagKort(afspraak.begin.slice(0, 10))}, ${afspraak.uren})`} : null);
+  if (document.body.dataset.tab !== "verslagen") kies("verslagen"); else haalVerslagen();
+  $("verslagen").scrollTop = 0;
+  if (spreek) dicteer(); else if (!app) $("v-mic").focus();
+}
+async function dicteer() {
+  const beurt = ++spraak.beurt, nog = () => beurt === spraak.beurt;
+  stilte = 3500;
+  zetFase("start", "Microfoon wordt gestart…");
+  const uitslag = await (app ? new Promise(k => { appKlaar = k; app.luister(); }) : hoor(nog));
+  if (!nog()) return;
+  if (!uitslag) return zetFase("", app ? "" : "Ik hoorde niets.");
+  if (uitslag.fout || !uitslag.tekst) return zetFase("", uitslag.fout || "Ik heb je niet verstaan. Probeer het nog eens.");
+  $("v-tekst").value = ($("v-tekst").value.trimEnd() + " " + uitslag.tekst).trim();
+  bewaarConcept(); $("v-niet").hidden = false;
+  zetFase("", "Kijk na en bewaar, of spreek nog iets in.");
+}
+$("v-mic").onclick = () => tikMicrofoon(dicteer);
+$("v-form").onsubmit = async e => {
+  e.preventDefault();
+  if (spraak.fase) return $("v-status").textContent = "Wacht even tot ik alles opgeschreven heb.";
+  $("v-bewaar").disabled = true;
+  const wijzig = verslag.id && !verslag.gekozen, s = await vraagVerslagen("/api/verslag", {id: verslag.id, tekst: $("v-tekst").value, ...(wijzig ? {} : {afspraak: $("v-afspraak").value})});
+  $("v-bewaar").disabled = false;
+  if (!s) return;
+  if (s.fout) return $("v-status").textContent = s.fout;
+  zetVerslag(0, "", null); toonKeuzes();
+  $("v-status").textContent = "Bewaard. Hieronder komen mijn voorstellen.";
+  haalVerslagen();
+};
+$("v-niet").onclick = () => { stopSpraak(); zetVerslag(0, "", null); if (verslag.data) toonKeuzes(); };
+$("v-zoek").oninput = () => toonVerslagen();
+const komma = g => String(g).replace(".", ","), euro = g => "€ " + (+g).toFixed(2).replace(".00", "").replace(".", ",");
+function toonVerslagen() {
+  const zoek = $("v-zoek").value.trim().toLowerCase(), sleutel = JSON.stringify([verslag.data.verslagen, zoek, verslag.fouten]);
+  // Niet hertekenen terwijl je in een voorstel typt.
+  if (sleutel === verslag.sleutel || $("v-lijst").contains(document.activeElement) && document.activeElement.tagName === "INPUT") return;
+  verslag.sleutel = sleutel;
+  const lijst = verslag.data.verslagen.filter(v => zoek.split(/\s+/).every(w => `${v.titel} ${v.plaats} ${v.tekst}`.toLowerCase().includes(w)));
+  $("v-leeg").textContent = lijst.length ? "" : zoek ? "Niets gevonden." : "Nog geen verslagen. Ze blijven op de telefoon met de assistent en gaan nooit naar Groq.";
+  $("v-zoek").hidden = !verslag.data.verslagen.length;
+  $("v-lijst").replaceChildren(...lijst.slice(0, 100).map(v => {
+    const e = maak("div", "verslag"), ja = v.voorstellen.filter(x => x.staat === "ja"), open = v.voorstellen.filter(x => x.staat === "open");
+    const waar = maak("small", v.soort ? "stip" : "", v.begin ? `${dagKort(v.begin.slice(0, 10))}, ${v.uren}${v.plaats ? ", " + v.plaats : ""}` : dagKort(v.gemaakt.slice(0, 10)));
+    if (v.soort) waar.dataset.soort = v.soort;
+    e.append(maak("h3", "", v.titel || "Losse notitie"), waar, maak("p", "", v.tekst));
+    for (const x of ja) {
+      const rij = maak("div", "v-ja"), terug = kiesbaar("button", "link", "", () => beslis(v, x, "open"), "Terug");
+      const tekst = x.soort === "uren" ? `${komma(x.getal)} uur` : x.soort === "materiaal" ? x.tekst + (x.getal ? ", " + euro(x.getal) : "") : `Taak: ${x.tekst}${x.dag ? ", " + dagKort(x.dag) : ""}`;
+      rij.append(maak("span", "", "✓ " + tekst), terug); e.append(rij);
+    }
+    const prijs = ja.filter(x => x.soort === "materiaal" && x.getal);
+    if (prijs.length > 1) e.append(maak("small", "", `Materiaal samen: ${euro(prijs.reduce((s, x) => s + +x.getal, 0))}`));
+    if (v.bezig) e.append(maak("small", "", "Ik zoek voorstellen…"));
+    else for (const x of open) e.append(openVoorstel(v, x));
+    const acties = maak("div", "acties"), erbij = (naam, soort) => kiesbaar("button", "link", "", () => vraagVerslagen("/api/verslag-voorstel", {id: v.id, actie: "nieuw", soort}), "+ " + naam);
+    if (!v.bezig) {
+      if (open.length > 1) acties.append(kiesbaar("button", "link", "", async () => { for (const rij of [...e.querySelectorAll(".v-open")]) await rij.neem(); }, "Alles overnemen"));
+      acties.append(erbij("uren", "uren"), erbij("materiaal", "materiaal"), erbij("taak", "taak"));
+    }
+    acties.append(kiesbaar("button", "link", "", () => {
+      zetVerslag(v.id, v.tekst, v.begin ? {sleutel: [v.begin, v.agenda, v.titel].join("|"), naam: `${v.titel} (${dagKort(v.begin.slice(0, 10))}, ${v.uren})`} : null);
+      toonKeuzes(); $("verslagen").scrollTop = 0; $("v-tekst").focus();
+    }, "Wijzigen"), zeker(maak("button", "link", "Verwijderen"), () => { if (verslag.id === v.id) zetVerslag(0, "", null); vraagVerslagen("/api/verslag-weg", {id: v.id}); }));
+    e.append(acties);
+    return e;
+  }));
+}
+async function beslis(v, x, actie, waarden = {}) {
+  const s = await vraagVerslagen("/api/verslag-voorstel", {id: v.id, nr: x.nr, actie, ...waarden});
+  if (s) { verslag.fouten[x.nr] = s.fout; if (s.fout) toonVerslagen(); else if (x.soort === "taak") haal("/api/stand").then(() => toon(laatste)); }
+  return s && !s.fout;
+}
+function openVoorstel(v, x) {
+  const rij = maak("div", "v-open"), veld = (klasse, waarde, naam, soort = "text") => { const i = maak("input", klasse); i.type = soort; i.value = waarde; i.placeholder = naam; i.setAttribute("aria-label", naam); return i; };
+  const tekst = veld("", x.tekst, x.soort === "taak" ? "Wat moet je doen?" : "Wat?"), dag = veld("", x.dag, "Dag", "date");
+  const getal = veld("kort", komma(x.getal), x.soort === "uren" ? "Aantal uren" : "Prijs in €"); getal.inputMode = "decimal"; tekst.maxLength = 160;
+  rij.append(maak("small", "", {uren: "Uren", materiaal: "Materiaal", taak: "Taak"}[x.soort]));
+  if (x.soort === "uren") { rij.append(getal); const uitleg = maak("small", "", x.tekst); uitleg.style.flex = "1"; rij.append(uitleg); }
+  if (x.soort === "materiaal") rij.append(tekst, getal);
+  if (x.soort === "taak") rij.append(tekst, dag);
+  rij.neem = () => { document.activeElement?.blur(); return beslis(v, x, "ja", x.soort === "uren" ? {getal: getal.value} : x.soort === "materiaal" ? {tekst: tekst.value, getal: getal.value} : {tekst: tekst.value, dag: dag.value}); };
+  const weg = kiesbaar("button", "icoon", "", () => beslis(v, x, "nee"), "×"); weg.setAttribute("aria-label", "Voorstel weglaten");
+  rij.append(kiesbaar("button", "knop", "", rij.neem, "Neem over"), weg);
+  rij.onkeydown = e => { if (e.key === "Enter" && e.target.tagName === "INPUT") rij.neem(); };
+  if (verslag.fouten[x.nr]) rij.append(maak("div", "mis", verslag.fouten[x.nr]));
+  return rij;
+}
+$("h-verslag").onclick = () => nieuwVerslag();
+$("v-tekst").value = sessionStorage.getItem("verslag") || ""; $("v-niet").hidden = !$("v-tekst").value;
+// De app opent "/#verslag" vanuit een snelkoppeling, ook als de pagina al openstaat.
+function leesHash() {
+  if (location.hash !== "#verslag") return;
+  history.replaceState(null, "", location.pathname);
+  nieuwVerslag({spreek: !!app});
+}
+addEventListener("hashchange", leesHash);
+$("n-form").onsubmit = async e => {
+  e.preventDefault();
+  const s = await haal("/api/naam", {naam: $("n-naam").value});
+  meld("n-uitslag", !s ? "Geen verbinding met de assistent." : s.fout || `Vanaf nu heet ik ${s.naam}.`, !s || s.fout);
+  $("n-naam").blur(); toon(laatste);
+};
+$("stem").onchange = () => localStorage.setItem("stem", $("stem").value);
+$("stem-proef").onclick = () => { speechSynthesis.cancel(); leesVoor(`Hallo, ik ben ${naam}.`, () => true); };
+
+zetStijl(stijl);
+kies("home");
+leesHash();
+ververs();
+</script>
+</body>
+</html>
+"""
+
+# Verandert zodra de pagina verandert; een open pagina herlaadt zichzelf dan.
+VERSIE = hashlib.sha256(HTML.encode()).hexdigest()[:12]
+
+# ---------------------------------------------------------------- 12. Starten
+
+
+def ollama_draait():
+    try:
+        with urllib.request.urlopen(OLLAMA_URL + "/api/version", timeout=3):
+            return True
+    except OSError:
+        return False
+
+
+def herstart_ollama():
+    """Alleen als wij Ollama zelf gestart hebben. Geeft True als hij weer draait."""
+    global ollama_proces
+    if not ollama_proces:
+        return False
+    print("AI reageerde niet meer na een onderbreking en wordt herstart.", flush=True)
+    ollama_proces.terminate()
+    try:
+        ollama_proces.wait(10)
+    except subprocess.TimeoutExpired:
+        ollama_proces.kill()
+        ollama_proces.wait()
+    ollama_proces = start_ollama()
+    return ollama_proces is not None and ollama_draait()
+
+
+def start_ollama():
+    """Start Ollama als dat nog niet draait. Geeft het proces terug, of None."""
+    if ollama_draait():
+        print("AI draait al.")
+        return None
+    if not shutil.which("ollama"):
+        print("Let op: Ollama is niet gevonden. De lijst werkt, de chat niet.")
+        return None
+    print("AI wordt gestart...")
+    logboek = open(MAP / "ollama.log", "w")
+    # Alleen bereikbaar vanaf de telefoon zelf; de pagina is de toegangspoort.
+    omgeving = dict(os.environ, OLLAMA_HOST="127.0.0.1:11434", OLLAMA_MAX_LOADED_MODELS="1")
+    proces = subprocess.Popen(
+        ["ollama", "serve"], stdout=logboek, stderr=logboek, env=omgeving,
+        start_new_session=True,
+    )
+    for _ in range(30):
+        if ollama_draait():
+            print("AI draait.")
+            break
+        time.sleep(1)
+    else:
+        print("Let op: de AI reageert nog niet. Zie ollama.log.")
+    return proces
+
+
+def wifi_adres():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        try:
+            s.connect(("192.168.0.1", 9))  # verstuurt niets, zoekt alleen het eigen adres
+            return s.getsockname()[0]
+        except OSError:
+            return None
+
+
+def stel_sleutel_in():
+    """Opdracht 'assistent sleutel': vraagt de sleutel, test hem en bewaart hem hier."""
+    aanbieder = sys.argv[2] if len(sys.argv) > 2 else "groq"
+    if aanbieder not in CLOUD_AANBIEDERS:
+        sys.exit(f"Onbekende aanbieder. Kies uit: {', '.join(CLOUD_AANBIEDERS)}")
+    print(f"Plak je sleutel van {aanbieder} en druk op Enter.")
+    print("Je ziet niets verschijnen, dat is normaal.")
+    sleutel = getpass.getpass("Sleutel: ").strip()
+    if not sleutel or not sleutel.isascii() or " " in sleutel:
+        sys.exit("Dat is geen geldige sleutel. Er is niets gewijzigd.")
+    try:
+        gegevens = json.loads(CLOUD_BESTAND.read_text(encoding="utf-8"))
+        if not isinstance(gegevens, dict) or gegevens.get("aanbieder") != aanbieder:
+            raise ValueError
+    except (OSError, ValueError):
+        gegevens = {"aanbieder": aanbieder}
+    gegevens["sleutel"] = sleutel
+    print("Even testen...")
+    try:
+        proef = {"model": CLOUD_AANBIEDERS[aanbieder]["model"], **gegevens}
+        ontleed(roep_cloud(proef, maak_berichten_proef())[0])
+    except (CloudFout, AIFout) as fout:
+        sys.exit(f"Niet gelukt: {fout}. Er is niets gewijzigd.")
+    schrijf_geheim(CLOUD_BESTAND, gegevens)
+    print("Gelukt! De sleutel werkt en staat alleen op deze telefoon.")
+    if not lees_cloud():
+        print("Vul in cloud.json nog de prijzen en de maandlimiet in. Tot dan blijft alles lokaal.")
+
+
+def maak_berichten_proef():
+    return [
+        {"role": "system", "content": SYSTEEM},
+        {"role": "user", "content": "Nieuwste vraag: zeg hallo"},
+    ]
+
+
+def start():
+    global db, ollama_proces
+    try:
+        server = ThreadingHTTPServer(("0.0.0.0", POORT), Pagina)
+    except OSError:
+        sys.exit(f"Poort {POORT} is al in gebruik. Draait de assistent al in een andere sessie?")
+    db = open_database()
+    herstel_na_uitval()
+    if shutil.which("termux-wake-lock"):
+        subprocess.run(["termux-wake-lock"], check=False)
+    threading.Thread(target=agenda_lus, daemon=True).start()
+    threading.Thread(target=herinner_lus, daemon=True).start()
+    threading.Thread(target=spraak_lus, daemon=True).start()
+    threading.Thread(target=backup_lus, daemon=True).start()
+    ollama_proces = start_ollama()
+    adres = wifi_adres()
+    print("\nDe assistent draait. Open in je browser:")
+    print(f"  op deze telefoon:  http://127.0.0.1:{POORT}")
+    if adres:
+        print(f"  op je pc:          http://{adres}:{POORT}")
+    print(f"\nModel op de telefoon: {noem_model(gekozen_model())}")
+    cloud = lees_cloud()
+    print(f"Cloudmodel: {cloud['aanbieder'] if cloud else 'niet ingesteld, alles blijft lokaal'}")
+    print(f"Agenda's: {len(lees_agendas())} gekoppeld")
+    print("Spraak: " + ("geïnstalleerd, start vanzelf als je de microfoon gebruikt" if lees_spraak()
+                        else "niet geïnstalleerd (opdracht: assistent spraak)"))
+    print("Wachtwoord: " + ("ingesteld" if lees_toegang() is not None else "nog niet, open de pagina en kies er een"))
+    print("\nLaat Termux open. Stoppen: CTRL + C\n", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nGestopt.")
+    finally:
+        server.server_close()
+        zet_instelling("model_bezig", "")  # gewoon gestopt, niet uitgevallen
+        if ollama_proces:
+            ollama_proces.terminate()
+        stop_spraak_proces()
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["sleutel"]:
+        stel_sleutel_in()
+    elif sys.argv[1:2] == ["spraak"]:
+        installeer_spraak()
+    elif sys.argv[1:2] == ["wachtwoord"]:
+        stel_wachtwoord_in()
+    else:
+        start()

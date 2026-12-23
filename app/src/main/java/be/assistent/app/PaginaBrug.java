@@ -1,0 +1,90 @@
+package be.assistent.app;
+
+import android.webkit.JavascriptInterface;
+import org.json.JSONException;
+import org.json.JSONObject;
+import java.io.IOException;
+import java.util.List;
+
+/** Wat de webpagina aan de app mag vragen: window.AssistentApp. De app antwoordt met window.vanApp(...). */
+final class PaginaBrug {
+    private final HoofdActivity scherm;
+    private final Server server;
+    private final Spreker spreker;
+    private volatile int beurt;
+    private volatile boolean klaar;
+
+    PaginaBrug(HoofdActivity s) { scherm = s; server = new Server(s); spreker = new Spreker(s); }
+
+    private void stuur(String soort, String tekst, double waarde) {
+        try {
+            scherm.naarPagina(new JSONObject().put("soort", soort).put("tekst", tekst == null ? "" : tekst).put("waarde", waarde).toString());
+        } catch (JSONException e) { /* kan niet */ }
+    }
+
+    @JavascriptInterface public String versie() { return BuildConfig.VERSION_NAME; }
+    @JavascriptInterface public void bel() { if (scherm.vertrouwd()) scherm.runOnUiThread(scherm::bel); }
+    @JavascriptInterface public void instellingen() { if (scherm.vertrouwd()) scherm.runOnUiThread(scherm::instellingen); }
+
+    @JavascriptInterface public void luister() { luister(""); }
+
+    /** Bij een verslag mag je langer nadenken voor de opname stopt. */
+    @JavascriptInterface public void luister(String soort) {
+        double stilte = "verslag".equals(soort) ? Opname.STILTE_VERSLAG : Opname.STILTE;
+        if (scherm.vertrouwd()) scherm.runOnUiThread(() -> scherm.metMicrofoon(() -> neemOp(stilte), () -> stuur("fout", "De app mag de microfoon niet gebruiken. Zet dat aan bij de rechten van de app.", 0)));
+    }
+
+    /** Klaar met spreken: wat er al is, wordt verwerkt. */
+    @JavascriptInterface public void stopLuisteren() { klaar = true; }
+
+    private void neemOp(double stilte) {
+        if (GesprekDienst.isAanHetBellen()) { stuur("fout", "Je bent al aan het bellen.", 0); return; }
+        int mijn = ++beurt;
+        klaar = false;
+        spreker.stop();
+        new Thread(() -> {
+            Microfoon mic = null;
+            GesprekDienst.pauze = true;
+            try {
+                server.maakSpraakKlaar();
+                mic = new Microfoon(scherm, false);
+                stuur("luistert", "", 0);
+                long[] laatst = {0};
+                List<short[]> op = Opname.neem(mic, new Stem(), null, 8000, stilte, () -> mijn == beurt, () -> klaar, n -> {
+                    long nu = System.currentTimeMillis();
+                    if (nu - laatst[0] > 60) { laatst[0] = nu; stuur("niveau", "", n); }
+                });
+                mic.sluit();
+                if (mijn != beurt) return;
+                if (op == null) { stuur("gestopt", "Ik hoorde niets.", 0); return; }
+                stuur("herkent", "", 0);
+                String t = server.versta(Wav.maak(op), false);
+                if (mijn != beurt) return;
+                if (t.isEmpty()) stuur("fout", "Ik heb je niet verstaan. Probeer het nog eens.", 0); else stuur("tekst", t, 0);
+            } catch (Server.Fout e) {
+                if (mijn == beurt) stuur("fout", e.getMessage(), 0);
+            } catch (IOException e) {
+                if (mijn == beurt) stuur("fout", mic == null ? e.getMessage() : "Geen verbinding met de assistent.", 0);
+            } catch (InterruptedException e) { /* scherm weg */
+            } finally {
+                if (mic != null) mic.sluit();
+                if (mijn == beurt) GesprekDienst.pauze = false;
+            }
+        }, "pagina-opname").start();
+    }
+
+    @JavascriptInterface public void leesVoor(String tekst) {
+        if (!scherm.vertrouwd() || tekst == null) return;
+        new Thread(() -> {
+            GesprekDienst.pauze = true;  // anders reageert het triggerwoord op de eigen stem
+            stuur("leest", "", 0);
+            String fout = spreker.zeg(tekst, false, () -> { GesprekDienst.pauze = false; stuur("gelezen", "", 0); });
+            if (fout != null) { GesprekDienst.pauze = false; stuur("fout", fout, 0); }
+        }).start();
+    }
+
+    @JavascriptInterface public void stopLezen() { spreker.stop(); GesprekDienst.pauze = false; stuur("gestopt", "", 0); }
+
+    void stopAlles() { beurt++; spreker.stop(); GesprekDienst.pauze = false; }
+    void sluit() { stopAlles(); spreker.sluit(); }
+}

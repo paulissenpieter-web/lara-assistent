@@ -1,0 +1,3 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- De assistent draait thuis zonder https. De app zelf laat alleen eigen (prive) adressen toe: zie Adres.java. Updates gaan altijd via https. -->
+<network-security-config><base-config cleartextTrafficPermitted="true" /></network-security-config>

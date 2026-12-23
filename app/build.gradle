@@ -1,0 +1,46 @@
+plugins { id 'com.android.application' version '8.13.2' }
+
+// Nummer en naam van de versie staan in versie.properties, zodat een script ze kan ophogen.
+def versie = new Properties()
+file('../versie.properties').withInputStream { versie.load(it) }
+
+android {
+    namespace 'be.assistent.app'
+    compileSdk 36
+    defaultConfig {
+        applicationId 'be.assistent.app'
+        minSdk 33          // OnePlus 10 Pro draait Android 13
+        targetSdk 36
+        versionCode versie.code.toInteger()
+        versionName versie.naam
+        buildConfigField 'String', 'UPDATE_ADRES', "\"${versie.adres ?: ''}\""
+        ndk { abiFilters(*(project.findProperty('abi') ?: 'arm64-v8a').split(',')) }
+    }
+    buildFeatures { buildConfig true }
+    signingConfigs {
+        uitgave {
+            // De sleutel staat bewust buiten het project.
+            if (System.getenv('SLEUTEL_BESTAND')) {
+                storeFile file(System.getenv('SLEUTEL_BESTAND'))
+                storePassword System.getenv('SLEUTEL_WACHTWOORD')
+                keyAlias 'assistent'
+                keyPassword System.getenv('SLEUTEL_WACHTWOORD')
+            }
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig System.getenv('SLEUTEL_BESTAND') ? signingConfigs.uitgave : null
+        }
+    }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+    lint { abortOnError true; checkReleaseBuilds true }
+}
+
+dependencies {
+    implementation 'com.alphacephei:vosk-android:0.3.75@aar'
+    implementation 'net.java.dev.jna:jna:5.18.1@aar'
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20250517'
+}

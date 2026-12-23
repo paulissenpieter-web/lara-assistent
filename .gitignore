@@ -1,0 +1,9 @@
+.gradle/
+build/
+local.properties
+*.jks
+*.p12
+*.pem
+sleutels/
+app/src/main/assets/model/
+__pycache__/
