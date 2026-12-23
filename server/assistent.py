@@ -67,7 +67,7 @@ from zoneinfo import ZoneInfo
 
 # ---------------------------------------------------------------- 1. Instellingen
 
-UITGAVE = 17  # het updateprogramma leest deze regel
+UITGAVE = 18  # het updateprogramma leest deze regel
 MAP = Path(__file__).resolve().parent
 DATABASE = Path(os.environ.get("ASSISTENT_DB", MAP / "assistent.db"))
 CLOUD_BESTAND = Path(os.environ.get("ASSISTENT_CLOUD", MAP / "cloud.json"))
@@ -2771,7 +2771,7 @@ wegwijzer_pauze = 0.0
 
 def wegwijzer():
     """De cloudinstellingen als Groq de weg mag wijzen, anders None."""
-    cloud = lees_cloud() if lees_instelling("wegwijzer", "0") == "1" and time.monotonic() >= wegwijzer_pauze else None
+    cloud = lees_cloud() if lees_instelling("wegwijzer", "1") == "1" and time.monotonic() >= wegwijzer_pauze else None
     model = cloud and CLOUD_AANBIEDERS[cloud["aanbieder"]].get("wegwijzer")
     return {**cloud, "model": model} if model else None
 
@@ -5083,6 +5083,74 @@ def zet_terug(inhoud):
     return True, tekst
 
 
+# --- Bijwerken ---
+# starter.py haalt nieuwe versies op, controleert ze en herstart de assistent. Wij kunnen alleen vragen
+# om nu te kijken, met een leeg bestand. Waar hij kijkt en wat hij aanvaardt, ligt vast in de starter.
+
+BIJWERK_ELKE = 3 * 3600  # seconden tussen twee keer kijken overdag
+BIJWERK_STIL = 15 * 60  # zolang moet er niets gebeurd zijn
+drukte = {"laatst": time.monotonic(), "lopend": 0}  # verzoeken van de pagina en de app
+drukte_slot = threading.Lock()
+
+
+def starter_draait():
+    """Houdt starter.py deze assistent in de gaten, en weet hij waar nieuwe versies staan?"""
+    try:
+        import fcntl  # bestaat niet op Windows
+        if not json.loads((MAP / "update.json").read_text(encoding="utf-8")).get("adres"):
+            return False
+        with open(MAP / "starter.slot") as slot:
+            try:
+                fcntl.flock(slot, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True  # vergrendeld door de starter
+    except (ImportError, OSError, ValueError, AttributeError):
+        pass
+    return False
+
+
+def lees_bijwerken():
+    try:
+        logboek = MAP / "update.log"
+        regel, tijd = logboek.read_text(encoding="utf-8").strip().rpartition("\n")[2], logboek.stat().st_mtime
+    except (OSError, ValueError):
+        regel, tijd = "", 0
+    return {"kan": starter_draait(), "uitgave": UITGAVE, "regel": regel[:300], "tijd": tijd,
+            "loopt": "wordt geïnstalleerd" in regel and time.time() - tijd < 600}
+
+
+def vraag_bijwerken():
+    """Geeft een foutmelding of ''."""
+    if not starter_draait():
+        return "Het updateprogramma draait niet."
+    if ai_slot.locked() or proef["bezig"]:
+        return "Ik ben nog bezig. Probeer het zo meteen opnieuw."
+    try:
+        (MAP / "update-nu").touch()
+    except OSError:
+        return "Dat lukte niet. Probeer het opnieuw."
+    zet_instelling("bijwerken_gekeken", str(int(time.time())))
+    return ""
+
+
+def mag_overdag_bijwerken():
+    """Alleen als niemand de assistent gebruikt. 's Nachts kijkt de starter zelf."""
+    with drukte_slot:
+        rustig = not drukte["lopend"] and time.monotonic() - drukte["laatst"] > BIJWERK_STIL
+    lang_geleden = abs(time.time() - int(lees_instelling("bijwerken_gekeken", "0"))) > BIJWERK_ELKE
+    return rustig and lang_geleden and not verslag_verwacht() and datetime.now().hour not in range(3, 6)
+
+
+def bijwerk_lus():
+    while True:
+        time.sleep(120)
+        try:
+            if mag_overdag_bijwerken():
+                vraag_bijwerken()
+        except Exception as fout:  # deze lus mag nooit stoppen
+            print(f"Bijwerken: {type(fout).__name__}", flush=True)
+
+
 # ---------------------------------------------------------------- 10. Webserver
 
 
@@ -5164,6 +5232,17 @@ class Pagina(BaseHTTPRequestHandler):
             self.stuur(404, {"fout": "Niet gevonden"})
 
     def do_POST(self):
+        with drukte_slot:
+            drukte["lopend"] += 1
+        try:
+            self.verwerk_post()
+        finally:
+            with drukte_slot:
+                drukte["lopend"] -= 1
+                if self.path != "/api/vertrek":  # de locatie komt vanzelf van de app, dat is geen gebruik
+                    drukte["laatst"] = time.monotonic()
+
+    def verwerk_post(self):
         if not self.host_klopt():
             return self.stuur(403, {"fout": "Onbekend adres"})
         open_voor_iedereen = self.path in ("/api/aanmelden", "/api/wachtwoord-kiezen")
@@ -5329,6 +5408,8 @@ class Pagina(BaseHTTPRequestHandler):
             elif self.path == "/api/wachtwoord-wijzigen":
                 fout = controleer_wachtwoord(gegevens["oud"], self.client_address[0]) or zet_wachtwoord(gegevens["nieuw"])
                 return self.stuur(200, {**stand(gegevens), "fout": fout}, code=None if fout else meld_toestel_aan())
+            elif self.path == "/api/bijwerken":
+                return self.stuur(200, {"fout": vraag_bijwerken(), **stand(gegevens)})
             elif self.path == "/api/afmelden":
                 meld_af(self.code(), bool(gegevens["alle_andere"]))
                 if not gegevens["alle_andere"]:
@@ -5431,7 +5512,7 @@ def stand(vraag=None):
         "vertrek": stand_vertrek(),
         "naam": lees_naam(), "vorige_afspraak": (vorige_afspraak(datetime.now()) or {}).get("titel", ""),
         "versie": VERSIE, "lijst": lees_lijst(), "berichten": berichten[-aantal:], "bezig": bezig_in == bekijk, "bezig_in": bezig_in, "spraak": bool(lees_spraak() or spraak_via_cloud()),
-        "spraak_cloud": bool(spraak_via_cloud()), "spraak_keuze": lees_instelling("spraak_cloud", "1") == "1", "klaarhouden": lees_klaarhouden(), "wegwijzer": lees_instelling("wegwijzer", "0") == "1",
+        "spraak_cloud": bool(spraak_via_cloud()), "spraak_keuze": lees_instelling("spraak_cloud", "1") == "1", "klaarhouden": lees_klaarhouden(), "bijwerken": lees_bijwerken(), "wegwijzer": lees_instelling("wegwijzer", "1") == "1",
         "cloud": cloud["aanbieder"].capitalize() if cloud else "",
         "taken": [
             {"id": t["id"], "titel": t["titel"], "klaar": t["klaar"], "soort": t["soort"], "moment": noem_moment(t),
@@ -5993,6 +6074,13 @@ nav .let-op { color: var(--fout); }
   </div>
 </section>
 <section id="meer">
+  <h2>Versie</h2>
+  <p id="u-versie"></p>
+  <div id="u-kan" hidden>
+    <button type="button" class="knop" id="u-knop">Nu bijwerken</button>
+    <p id="u-uitslag" role="status"></p>
+    <p class="zacht">Ik kijk ook vanzelf, 's nachts en overdag als je me een kwartier niet gebruikt.</p>
+  </div>
   <h2>Naam van je assistent</h2>
   <form id="n-form" autocomplete="off">
     <input id="n-naam" aria-label="Naam" maxlength="40" required>
@@ -6270,6 +6358,7 @@ function toon(s) {
   if (s.naam && s.naam !== naam) { if (document.title === (naam || "Assistent")) document.title = s.naam; naam = s.naam; if (document.activeElement !== $("n-naam")) $("n-naam").value = naam; }
   if (s.vertrek) toonVertrek(s.vertrek);
   if (s.internet) { $("i-aan").checked = s.internet.aan; $("i-sleutel").hidden = s.internet.sleutel; $("i-klaar").hidden = !s.internet.sleutel; if (document.activeElement !== $("i-plaats") && !$("i-plaats").dataset.vuil) $("i-plaats").value = s.internet.plaats; }
+  toonBijwerken(s);
   if (s.klaarhouden) { $("sn-groq").checked = s.spraak_keuze; $("sn-rij").hidden = $("sn-wegrij").hidden = !s.cloud; $("sn-weg").checked = s.wegwijzer; $("sn-geen").hidden = !!s.cloud; if (document.activeElement !== $("sn-klaar")) $("sn-klaar").value = s.klaarhouden; }
   $("h-bij").textContent = s.vorige_afspraak && !verborgen ? "bij " + s.vorige_afspraak : "";
   toonMeer(s);
@@ -6287,7 +6376,7 @@ function toonChat(s) {
   const chat = s.bekijk === huidig ? s.berichten.map(b => [b.rol, b.tekst, b.bron, b.melding, b.terug && b.id, b.bronnen]) : [], hier = onderweg?.gesprek === huidig;
   if (hier && !(s.bezig && chat.some(([r, t], i) => r === "ik" && t === onderweg.tekst && i === chat.length - 1))) chat.push(["ik", onderweg.tekst]);
   if (hier || s.bezig) chat.push(hier && onderweg.deel ? ["assistent", onderweg.deel + " …"] : ["wacht", "Even denken…"]);
-  if (offline) chat.push(["fout", "Geen verbinding met de assistent. Draait hij nog in Termux?"]);
+  if (offline) chat.push([geenVerbinding() === GEEN_VERBINDING ? "fout" : "wacht", geenVerbinding()]);
   if (!chat.length && huidig !== HOME) chat.push(["assistent", "Waarover gaat dit gesprek? Je agenda, taken, boodschappen en mijn geheugen ken ik hier ook."]);
   if (!chat.length) chat.push(["assistent", `Hallo, ik ben ${s.naam || "je assistent"}! Vraag me iets over je agenda, laat me je ergens aan herinneren, zeg wat er op je boodschappenlijst moet, of vertel me iets dat ik moet onthouden.`]);
   const chatSleutel = JSON.stringify(chat);
@@ -6726,6 +6815,29 @@ for (const [id, begin] of [["s-voorlezen", "1"], ["s-doorpraten", "0"]]) {
 }
 document.addEventListener("keydown", e => { if (e.key === "Escape" && (spraak.fase || onderweg)) stopAlles(); });
 if ("speechSynthesis" in window) speechSynthesis.getVoices();  // stemmen alvast laden
+// --- Bijwerken ---
+// Terwijl de assistent zichzelf vervangt, is hij even weg. De pagina wacht en herlaadt zich vanzelf bij een nieuwe versie.
+let bijwerken = null;  // {tijd: van de laatste regel in het logboek, begin}
+const GEEN_VERBINDING = "Geen verbinding met de assistent. Draait hij nog in Termux?";
+function geenVerbinding() { return bijwerken || laatste.bijwerken?.loopt ? "Ik werk mezelf bij. Dat duurt een minuut of twee." : GEEN_VERBINDING; }
+function toonBijwerken(s) {
+  const u = s.bijwerken;
+  if (!u) return;
+  if (bijwerken && !offline && u.tijd !== bijwerken.tijd && !u.loopt) bijwerken = null;  // er is een uitslag
+  if (bijwerken && Date.now() - bijwerken.begin > 6e5) bijwerken = null;
+  $("u-versie").textContent = `Dit is versie ${u.uitgave}.`;
+  $("u-kan").hidden = !u.kan;
+  $("u-knop").disabled = !!bijwerken || u.loopt;
+  const tekst = offline && (bijwerken || u.loopt) ? geenVerbinding() : u.loopt ? "De nieuwe versie is geplaatst. Ik kijk nog even of alles werkt." : bijwerken ? "Ik kijk of er een nieuwe versie is…" : u.regel;
+  if (!$("u-uitslag").dataset.fout) $("u-uitslag").textContent = tekst;
+}
+$("u-knop").onclick = async () => {
+  delete $("u-uitslag").dataset.fout;
+  bijwerken = {tijd: laatste.bijwerken.tijd, begin: Date.now()};
+  const s = await haal("/api/bijwerken", {});
+  if (!s || s.fout) { bijwerken = null; $("u-uitslag").dataset.fout = "1"; $("u-uitslag").textContent = s ? s.fout : GEEN_VERBINDING; }
+  toon(laatste);
+};
 // --- Snelheid ---
 const seconden = x => x.toFixed(1).replace(".", ",") + " s";
 let snelheid = null;
@@ -7075,7 +7187,7 @@ function toonHome(s) {
   $("h-datum").textContent = nu.toLocaleDateString("nl-BE", {weekday: "long", day: "numeric", month: "long"});
   const fase = ["start", "luistert"].includes(spraak.fase) ? "luister" : spraak.fase === "leest" ? "spreek" : spraak.fase || onderweg ? "denk" : "rust";
   zetFiguur(fase);
-  $("bijschrift").textContent = $("s-status").textContent || (offline ? "Geen verbinding met de assistent. Draait hij nog in Termux?" : fase === "denk" ? "Even denken…"
+  $("bijschrift").textContent = $("s-status").textContent || (offline ? geenVerbinding() : fase === "denk" ? "Even denken…"
     : uur < 6 ? "Goedenacht" : uur < 12 ? "Goedemorgen" : uur < 18 ? "Goedemiddag" : "Goedenavond");
   if (!s.gesprekken) return;
   const straks = `${nu.getFullYear()}-${twee(nu.getMonth() + 1)}-${twee(nu.getDate())} ${twee(uur)}:${twee(nu.getMinutes())}`;
@@ -7718,6 +7830,7 @@ def start():
     threading.Thread(target=backup_lus, daemon=True).start()
     ollama_proces = start_ollama()
     threading.Thread(target=klaar_lus, daemon=True).start()
+    threading.Thread(target=bijwerk_lus, daemon=True).start()
     adres = wifi_adres()
     print("\nDe assistent draait. Open in je browser:")
     print(f"  op deze telefoon:  http://127.0.0.1:{POORT}")
