@@ -4,6 +4,7 @@ import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.NotificationManager;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothManager;
 import android.content.Intent;
@@ -25,13 +26,13 @@ import java.util.List;
 
 /** Instellingen van dit toestel. Dient ook als eerste scherm en als veilige stand na herhaalde fouten. */
 public class InstellingenActivity extends Activity {
-    private static final int MIC_THUIS = 1, AUTO = 2, ALGEMEEN = 3;
+    private static final int MIC_THUIS = 1, AUTO = 2, ALGEMEEN = 3, LOCATIE = 4, ALTIJD = 5;
     private Keuzes k;
     private Spreker spreker;
     private EditText adres1, adres2, trigger;
-    private TextView updateStand;
+    private TextView updateStand, vertrekStand;
     private Button auto;
-    private Switch thuis;
+    private Switch thuis, vertrek;
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -63,7 +64,7 @@ public class InstellingenActivity extends Activity {
 
         Scherm.kop(l, "Bellen");
         schakel(l, "Vlot bellen via Groq", k.vlot(), aan -> k.zetVlot(aan));
-        Scherm.tekst(l, "Uit: verstaan gebeurt op je OnePlus 10 Pro, met enkele seconden pauze. Aan: je stemopname en je vragen gaan naar Groq (VS), hoogstens 100 opnames per dag. Een verslag inspreken na \"nieuw verslag\" blijft altijd op je telefoon, behalve als je alles in één zin zegt.", 14);
+        Scherm.tekst(l, "Aan: tijdens het bellen gaan je stemopname en je vragen naar Groq (VS), hoogstens 100 opnames per dag. Uit: je vragen gaan zoals gewoonlijk. Of je stem dan nog via Groq omgezet wordt, kies je bij Instellingen van je assistent zelf. Een verslag inspreken na \"nieuw verslag\" blijft altijd op je telefoon, behalve als je alles in één zin zegt.", 14);
 
         Scherm.kop(l, "Triggerwoord");
         Scherm.tekst(l, "Neem twee of meer gewone Nederlandse woorden, zoals \"hallo lara\". Een te kort woord geeft valse starts.", 14);
@@ -86,6 +87,11 @@ public class InstellingenActivity extends Activity {
         toonAuto();
         Scherm.tekst(l, "Zodra je telefoon met je auto verbindt, krijg je een melding. Eén tik en ik luister tot je uitstapt.", 14);
         Scherm.knop(l, "Nu luisteren naar het triggerwoord", () -> { if (magMic()) GesprekDienst.start(this, GesprekDienst.LUISTER); else vraagMic(ALGEMEEN); });
+
+        Scherm.kop(l, "Op tijd vertrekken");
+        vertrek = schakel(l, "Waarschuw me op dit toestel", k.vertrek(), aan -> { if (!aan) { Vertrek.zetAan(this, false); toonVertrek(); } else if (!k.vertrek()) vraagLocatie(); });
+        Scherm.tekst(l, "Voor de telefoon die je bij je hebt. De app meet af en toe je locatie, alleen als er een afspraak met een adres aankomt. Je assistent vraagt daarmee de rijtijd aan een routedienst. Zet het ook aan bij Instellingen van je assistent zelf.", 14);
+        vertrekStand = Scherm.tekst(l, k.vertrekStand(), 14);
 
         Scherm.kop(l, "Updates");
         Scherm.tekst(l, "Versie " + BuildConfig.VERSION_NAME, 16);
@@ -189,6 +195,27 @@ public class InstellingenActivity extends Activity {
         }).show();
     }
 
+    // --- Op tijd vertrekken ---
+
+    private void toonVertrek() { if (vertrekStand != null) vertrekStand.setText(k.vertrekStand()); }
+
+    /** Android vraagt dit in twee stappen: eerst de locatie, daarna apart "Altijd toestaan". */
+    private void vraagLocatie() {
+        if (!Vertrek.magLocatie(this)) {
+            requestPermissions(new String[]{Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.POST_NOTIFICATIONS}, LOCATIE);
+        } else if (!Vertrek.magAltijd(this)) {
+            new AlertDialog.Builder(this).setMessage("Kies in het volgende scherm \"Altijd toestaan\". Anders kan ik je locatie niet meten als de app dicht is.")
+                    .setPositiveButton("Verder", (d, w) -> requestPermissions(new String[]{Manifest.permission.ACCESS_BACKGROUND_LOCATION}, ALTIJD))
+                    .setOnCancelListener(d -> vertrek.setChecked(false)).show();
+        } else {
+            Vertrek.zetAan(this, true);
+            toonVertrek();
+            if (!getSystemService(NotificationManager.class).areNotificationsEnabled()) toon("Zet ook de meldingen van deze app aan, anders zie je de waarschuwing niet.");
+        }
+    }
+
+    @Override protected void onResume() { super.onResume(); toonVertrek(); }
+
     // --- Toestemmingen ---
 
     private boolean magMic() { return checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED; }
@@ -203,7 +230,10 @@ public class InstellingenActivity extends Activity {
 
     @Override public void onRequestPermissionsResult(int nr, String[] w, int[] u) {
         super.onRequestPermissionsResult(nr, w, u);
-        if (nr == AUTO) {
+        if (nr == LOCATIE || nr == ALTIJD) {
+            if (nr == LOCATIE ? Vertrek.magLocatie(this) : Vertrek.magAltijd(this)) vraagLocatie();
+            else { vertrek.setChecked(false); toon(nr == LOCATIE ? "Zonder je exacte locatie kan ik je niet waarschuwen." : "Dit werkt alleen met \"Altijd toestaan\"."); }
+        } else if (nr == AUTO) {
             if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED && magMic()) kiesAuto();
             else toon("Zonder die toestemmingen werkt de auto-modus niet.");
         } else if (magMic()) naMic(nr);

@@ -26,6 +26,15 @@ final class Meldingen {
                 .setStyle(new Notification.BigTextStyle().bigText(tekst)).setContentIntent(tik).setAutoCancel(true));
     }
 
+    /** Op een vergrendeld scherm staat alleen de titel: in de tekst kan een klantnaam zitten. */
+    static void vertrek(Context c, String titel, String tekst) {
+        PendingIntent tik = PendingIntent.getActivity(c, 30, new Intent(c, HoofdActivity.class), PendingIntent.FLAG_IMMUTABLE);
+        Notification kort = new Notification.Builder(c, App.VERTREK).setSmallIcon(R.drawable.melding).setContentTitle(titel).build();
+        toon(c, App.NR_VERTREK, new Notification.Builder(c, App.VERTREK).setContentTitle(titel).setContentText(tekst)
+                .setStyle(new Notification.BigTextStyle().bigText(tekst)).setCategory(Notification.CATEGORY_REMINDER)
+                .setVisibility(Notification.VISIBILITY_PRIVATE).setPublicVersion(kort).setContentIntent(tik).setAutoCancel(true));
+    }
+
     private static void toon(Context c, int nr, Notification.Builder b) {
         c.getSystemService(NotificationManager.class).notify(nr, b.setSmallIcon(R.drawable.melding).build());
     }

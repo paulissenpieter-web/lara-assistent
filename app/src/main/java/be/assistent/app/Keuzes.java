@@ -40,6 +40,24 @@ final class Keuzes {
     String stem() { return p.getString("stem", ""); }
     void zetStem(String s) { p.edit().putString("stem", s).apply(); }
 
+    // Op tijd vertrekken
+    boolean vertrek() { return p.getBoolean("vertrek", false); }
+    void zetVertrek(boolean aan) { p.edit().putBoolean("vertrek", aan).apply(); }
+    long vertrekKijk() { return p.getLong("vertrek_kijk", 0); }
+    void zetVertrekKijk(long t) { p.edit().putLong("vertrek_kijk", t).apply(); }
+    String vertrekGepland() { return p.getString("vertrek_gepland", ""); }
+    void zetVertrekGepland(String s) { p.edit().putString("vertrek_gepland", s).apply(); }
+    String vertrekStand() { return p.getString("vertrek_stand", ""); }
+    void zetVertrekStand(String s) { p.edit().putString("vertrek_stand", s).apply(); }
+    /** Waar als deze waarschuwing nog niet getoond is; onthoudt ze meteen. */
+    boolean nieuweVertrekMelding(String id) {
+        List<String> gezien = new ArrayList<>(List.of(p.getString("vertrek_gezien", "").split(" ")));
+        if (gezien.contains(id)) return false;
+        gezien.add(id);
+        p.edit().putString("vertrek_gezien", String.join(" ", gezien.subList(Math.max(0, gezien.size() - 20), gezien.size()))).apply();
+        return true;
+    }
+
     boolean zelfBijwerken() { return p.getBoolean("bijwerken", true); }
     void zetZelfBijwerken(boolean aan) { p.edit().putBoolean("bijwerken", aan).apply(); }
     String updateStand() { return p.getString("update_stand", ""); }

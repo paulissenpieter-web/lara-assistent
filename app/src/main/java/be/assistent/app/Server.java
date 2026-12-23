@@ -11,6 +11,7 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.function.BooleanSupplier;
 
 /** Praat met de assistent op de OnePlus 10 Pro. Meldt zich aan met de cookie van de pagina. */
 final class Server {
@@ -33,7 +34,7 @@ final class Server {
         List<String> alle = keuzes.adressen();
         for (String a : alle) {
             try {
-                JSONObject s = vraag(a, "GET", "/api/stand", null, null, 4000, false);
+                JSONObject s = vraag(a, "GET", "/api/stand", null, null, 4000, false, null);
                 if (!s.has("versie")) continue;
                 String naam = s.optString("naam", "");
                 if (!naam.isEmpty()) keuzes.zetNaam(naam);
@@ -54,17 +55,35 @@ final class Server {
         new Thread(() -> { try { json("/api/spraak-klaar", new JSONObject(), 60_000); } catch (IOException e) { /* niet erg */ } }).start();
     }
 
-    String versta(byte[] wav, boolean vlot) throws IOException {
-        JSONObject r = metUitwijk("/api/spraak", "audio/wav", wav, 120_000, vlot);
+    /** Een verzoek dat je onderweg kunt afbreken; de server stopt dan met rekenen. */
+    static final class Verzoek {
+        private HttpURLConnection lijn;
+        private boolean weg;
+        synchronized void begin(HttpURLConnection v) throws Fout { if (weg) throw new Fout("Afgebroken."); lijn = v; }
+        void breekAf() {
+            HttpURLConnection v;
+            synchronized (this) { weg = true; v = lijn; }
+            if (v != null) v.disconnect();
+        }
+        synchronized boolean weg() { return weg; }
+    }
+
+    static final class Verstaan {
+        final String tekst; final boolean klaar, cloud;
+        Verstaan(String tekst, boolean klaar, boolean cloud) { this.tekst = tekst; this.klaar = klaar; this.cloud = cloud; }
+    }
+
+    Verstaan versta(byte[] wav, boolean vlot, Verzoek verzoek) throws IOException {
+        JSONObject r = metUitwijk("/api/spraak", "audio/wav", wav, 120_000, vlot, verzoek);
         if (!r.optString("fout").isEmpty()) throw new Fout(r.optString("fout"));
-        return r.optString("tekst").trim();
+        return new Verstaan(r.optString("tekst").trim(), r.optBoolean("klaar"), "cloud".equals(r.optString("via")));
     }
 
     Antwoord zeg(String tekst, String nummer, boolean vlot) throws IOException {
         try {
             JSONObject v = new JSONObject().put("tekst", tekst).put("gesprek", HOME).put("nummer", nummer).put("model", vlot ? "cloud" : "auto");
             // Geen tweede poging: het bericht kan al aangekomen zijn en iets op de lijst gezet hebben.
-            JSONObject r = vraag(basis(), "POST", "/api/bericht", "application/json", v.toString().getBytes(StandardCharsets.UTF_8), 300_000, false);
+            JSONObject r = vraag(basis(), "POST", "/api/bericht", "application/json", v.toString().getBytes(StandardCharsets.UTF_8), 300_000, false, null);
             if (!r.optString("fout").isEmpty()) throw new Fout(r.optString("fout"));
             JSONObject a = r.optJSONObject("antwoord");
             if (a == null) throw new Fout("Ik kreeg geen antwoord.");
@@ -75,6 +94,29 @@ final class Server {
         }
     }
 
+    VertrekAntwoord vertrek(JSONObject meting) throws IOException {
+        return new VertrekAntwoord(json("/api/vertrek", meting, 60_000), System.currentTimeMillis());
+    }
+
+    /** Volgt een antwoord terwijl het gemaakt wordt. Stopt vanzelf als het klaar is, of als de server dit nog niet kent. */
+    void volg(String nummer, Stroom stroom, BooleanSupplier door) {
+        int al = 0;
+        try {
+            while (door.getAsBoolean()) {
+                JSONObject r = vraag(basis(), "GET", "/api/tussen?nummer=" + nummer + "&vanaf=" + al, null, null, 20_000, false, null);
+                if (r.optBoolean("klaar")) return;
+                String t = r.optString("tekst");
+                if (t.length() > al) { al = t.length(); stroom.groeit(t.stripLeading()); }
+            }
+        } catch (IOException e) { /* het volledige antwoord komt toch */ }
+    }
+
+    /** Hoelang het duurde van je laatste woord tot haar eerste. */
+    void meet(String nummer, double seconden) {
+        try { json("/api/meting", new JSONObject().put("nummer", nummer).put("eerste_woord", Math.round(seconden * 100) / 100.0), 10_000); }
+        catch (IOException | org.json.JSONException e) { /* oudere server */ }
+    }
+
     void stop(String nummer) {
         new Thread(() -> {
             try { json("/api/stop", new JSONObject().put("nummer", nummer).put("gesprek", HOME), 10_000); }
@@ -83,24 +125,26 @@ final class Server {
     }
 
     private JSONObject json(String pad, JSONObject v, int wacht) throws IOException {
-        return metUitwijk(pad, "application/json", v.toString().getBytes(StandardCharsets.UTF_8), wacht, false);
+        return metUitwijk(pad, "application/json", v.toString().getBytes(StandardCharsets.UTF_8), wacht, false, null);
     }
 
     /** Bij het verlaten van huis wisselt het netwerk: dan een keer opnieuw zoeken. */
-    private JSONObject metUitwijk(String pad, String soort, byte[] inhoud, int wacht, boolean vlot) throws IOException {
+    private JSONObject metUitwijk(String pad, String soort, byte[] inhoud, int wacht, boolean vlot, Verzoek verzoek) throws IOException {
         try {
-            return vraag(basis(), "POST", pad, soort, inhoud, wacht, vlot);
+            return vraag(basis(), "POST", pad, soort, inhoud, wacht, vlot, verzoek);
         } catch (Fout f) {
             throw f;
         } catch (IOException e) {
+            if (verzoek != null && verzoek.weg()) throw e;
             basis = null;
-            return vraag(basis(), "POST", pad, soort, inhoud, wacht, vlot);
+            return vraag(basis(), "POST", pad, soort, inhoud, wacht, vlot, verzoek);
         }
     }
 
-    private static JSONObject vraag(String basis, String wijze, String pad, String soort, byte[] inhoud, int wacht, boolean vlot) throws IOException {
+    private static JSONObject vraag(String basis, String wijze, String pad, String soort, byte[] inhoud, int wacht, boolean vlot, Verzoek verzoek) throws IOException {
         HttpURLConnection v = (HttpURLConnection) new URL(basis + pad).openConnection();
         try {
+            if (verzoek != null) verzoek.begin(v);
             v.setRequestMethod(wijze);
             v.setInstanceFollowRedirects(false);
             v.setConnectTimeout(4000);

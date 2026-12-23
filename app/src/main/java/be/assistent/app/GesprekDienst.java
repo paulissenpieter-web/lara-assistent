@@ -60,6 +60,18 @@ public class GesprekDienst extends Service {
     static void stopLuisteren() { GesprekDienst d = huidig; if (d != null) d.luister = d.auto = false; }
     static void autoWeg() { GesprekDienst d = huidig; if (d != null && d.auto) { d.auto = false; if (!d.keuzes.thuis()) d.luister = false; } }
 
+    /** Leest een waarschuwing voor tijdens de rit, maar nooit door een gesprek of telefoontje heen. */
+    static void zegInAuto(String tekst) {
+        GesprekDienst d = huidig;
+        if (d == null || !d.auto || !d.luister || isBezig() || tekst.isEmpty() || d.audio.getMode() != AudioManager.MODE_NORMAL) return;
+        d.pool.execute(() -> {
+            AudioFocusRequest f = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                    .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANT).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()).build();
+            if (d.audio.requestAudioFocus(f) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) return;
+            if (isBezig() || d.spreker.zeg(tekst, false, () -> d.audio.abandonAudioFocusRequest(f)) != null) d.audio.abandonAudioFocusRequest(f);
+        });
+    }
+
     @Override public IBinder onBind(Intent i) { return null; }
 
     @Override public void onCreate() {
@@ -141,7 +153,7 @@ public class GesprekDienst extends Service {
             long laatst = System.currentTimeMillis();
             while (bel && !weg) {
                 zet("Ik luister");
-                List<short[]> opname = Opname.neem(mic, stem, begin, 30_000, wachtOpVerslag() ? Opname.STILTE_VERSLAG : 1100, () -> bel && !weg, () -> false, null);
+                List<short[]> opname = Opname.neem(mic, stem, begin, 30_000, wachtOpVerslag() ? Opname.STILTE_VERSLAG : 1100, () -> bel && !weg, () -> false, null, vroeg());
                 begin = null;
                 if (!bel || weg) break;
                 if (opname == null) {
@@ -228,7 +240,7 @@ public class GesprekDienst extends Service {
                     piep(ToneGenerator.TONE_PROP_ACK);
                     mic.leeg();
                     zet("Ik luister");
-                    opname = Opname.neem(mic, stem, null, wachtOpVerslag() ? 15_000 : 6000, wachtOpVerslag() ? Opname.STILTE_VERSLAG : Opname.STILTE, () -> luister && !bel && !weg, () -> false, null);
+                    opname = Opname.neem(mic, stem, null, wachtOpVerslag() ? 15_000 : 6000, wachtOpVerslag() ? Opname.STILTE_VERSLAG : Opname.STILTE, () -> luister && !bel && !weg, () -> false, null, vroeg());
                     if (opname == null) { piep(ToneGenerator.TONE_PROP_NACK); return; }
                 }
                 einde = false;
@@ -250,13 +262,17 @@ public class GesprekDienst extends Service {
     /** Bij bellen (trigger null) kun je er gewoon door praten; dan geeft dit het begin van je nieuwe zin terug. */
     private List<short[]> beurt(Microfoon mic, Stem stem, List<short[]> opname, Trigger trigger) throws InterruptedException {
         boolean vlot = keuzes.vlot();
+        long woord = System.nanoTime() - (long) (stem.stilMs() * 1e6);  // toen klonk het laatste woord
         try {
             zet("Ik schrijf op wat je zei…");
             gezegd = "…";
-            Future<String> verstaan = pool.submit(() -> server.versta(Wav.maak(opname), vlot));
+            VroegVerstaan v = vroeg;
+            vroeg = null;
+            Future<Server.Verstaan> verstaan = v != null && v.lopend != null ? v.lopend : pool.submit(() -> server.versta(Wav.maak(opname), vlot, null));
             wacht(mic, null, verstaan);
             if (gestopt(trigger)) return null;
-            String tekst = Tekst.zonderTrigger(verstaan.get(), keuzes.trigger());
+            String tekst = Tekst.zonderTrigger(verstaan.get().tekst, keuzes.trigger());
+            viaCloud = verstaan.get().cloud;
             if (tekst.isEmpty()) { gezegd = ""; return null; }
             gezegd = tekst;
             if (Tekst.isAfscheid(tekst)) {
@@ -267,18 +283,66 @@ public class GesprekDienst extends Service {
             zet("Ik denk na…");
             String nummer = UUID.randomUUID().toString();
             Future<Server.Antwoord> vraag = pool.submit(() -> server.zeg(tekst, nummer, vlot));
-            List<short[]> nieuw = wacht(mic, trigger == null ? stem : null, vraag);
+            Stroom stroom = new Stroom();
+            pool.execute(() -> server.volg(nummer, stroom, () -> !vraag.isDone()));
+            List<short[]> nieuw = wacht(mic, trigger == null ? stem : null, vraag, stroom);
             if (nieuw != null || gestopt(trigger)) { server.stop(nummer); return nieuw; }
+            if (!vraag.isDone()) {
+                gezegd = tekst;
+                nieuw = leesStroom(mic, stem, stroom, vraag, trigger);
+                if (!vraag.isDone()) server.stop(nummer);  // onderbroken
+                meet(nummer, woord);
+                return nieuw;
+            }
             Server.Antwoord a = vraag.get();
             if (a.gestopt) return null;
             antwoord = a.tekst;
             gezegd = tekst;
-            return leesVoor(mic, stem, a.tekst, trigger);
+            nieuw = leesVoor(mic, stem, a.tekst, trigger);
+            meet(nummer, woord);
+            return nieuw;
         } catch (ExecutionException e) {
             String fout = e.getCause() instanceof Server.Fout ? e.getCause().getMessage() : "De verbinding met de assistent viel weg.";
             antwoord = fout;
             return leesVoor(mic, stem, fout, trigger);
         }
+    }
+
+    private VroegVerstaan vroeg;
+    private boolean viaCloud = true;
+
+    private Opname.Vroeg vroeg() { return vroeg = wachtOpVerslag() ? null : new VroegVerstaan(keuzes.vlot()); }
+
+    /** Stuurt een zin al door bij een korte stilte. Hoogstens één keer per opname, want Groq staat er 100 per dag toe. */
+    private final class VroegVerstaan implements Opname.Vroeg {
+        private final boolean vlot;
+        private boolean gebruikt;
+        private Server.Verzoek verzoek;
+        Future<Server.Verstaan> lopend;
+        VroegVerstaan(boolean vlot) { this.vlot = vlot; }
+
+        @Override public double na() { return viaCloud ? 900 : 700; }
+        @Override public void stuur(List<short[]> tot) {
+            if (gebruikt) return;
+            gebruikt = true;
+            Server.Verzoek v = verzoek = new Server.Verzoek();
+            lopend = pool.submit(() -> server.versta(Wav.maak(tot), vlot, v));
+        }
+        @Override public void verder() {
+            if (lopend == null) return;
+            lopend = null;
+            Server.Verzoek v = verzoek;
+            pool.execute(v::breekAf);  // geen netwerk op de lijn die de microfoon leest
+        }
+        @Override public boolean af() {
+            if (lopend == null || !lopend.isDone()) return false;
+            try { return lopend.get().klaar; } catch (ExecutionException | InterruptedException e) { return false; }
+        }
+    }
+
+    private void meet(String nummer, long woord) {
+        long begon = spreker.begon();
+        if (begon > woord) pool.execute(() -> server.meet(nummer, (begon - woord) / 1e9));
     }
 
     /** De server vroeg net om een verslag in te spreken: dan mag je langer nadenken. */
@@ -287,11 +351,14 @@ public class GesprekDienst extends Service {
     private boolean gestopt(Trigger trigger) { return weg || (trigger == null ? !bel : !luister || bel); }
 
     /** Wacht op de server. Met 'stem' erbij stopt het wachten als er opnieuw gesproken wordt. */
-    private List<short[]> wacht(Microfoon mic, Stem stem, Future<?> op) throws InterruptedException {
+    private List<short[]> wacht(Microfoon mic, Stem stem, Future<?> op) throws InterruptedException { return wacht(mic, stem, op, null); }
+
+    /** Met 'stroom' erbij stopt het wachten ook zodra er een eerste zin is. */
+    private List<short[]> wacht(Microfoon mic, Stem stem, Future<?> op, Stroom stroom) throws InterruptedException {
         ArrayDeque<short[]> vooraf = new ArrayDeque<>();
         double tijd = 0;
         if (stem != null) stem.opnieuw();
-        while (!op.isDone() && !weg && (bel || luister)) {
+        while (!op.isDone() && !weg && (bel || luister) && (stroom == null || !stroom.heeftZin())) {
             short[] s = mic.volgende();
             if (s == null) { Thread.sleep(100); continue; }
             tijd += Microfoon.MS;
@@ -306,14 +373,55 @@ public class GesprekDienst extends Service {
     }
 
     private List<short[]> leesVoor(Microfoon mic, Stem stem, String tekst, Trigger trigger) throws InterruptedException {
-        zet(trigger == null ? "Ik spreek. Praat gerust door mij heen." : "Ik spreek. Zeg \"" + keuzes.trigger() + "\" om te onderbreken.");
+        zetSpreekt(trigger);
         String fout = spreek(tekst, trigger == null);
         if (fout != null) { antwoord = tekst + "\n\n" + fout; piep(ToneGenerator.TONE_PROP_NACK); return null; }
+        try { return luisterMee(mic, stem, trigger, null); }
+        catch (ExecutionException e) { throw new IllegalStateException(e); }  // kan niet zonder stroom
+    }
+
+    private void zetSpreekt(Trigger trigger) {
+        zet(trigger == null ? "Ik spreek. Praat gerust door mij heen." : "Ik spreek. Zeg \"" + keuzes.trigger() + "\" om te onderbreken.");
+    }
+
+    /** Leest voor terwijl het antwoord nog gemaakt wordt. */
+    private List<short[]> leesStroom(Microfoon mic, Stem stem, Stroom stroom, Future<Server.Antwoord> vraag, Trigger trigger) throws InterruptedException, ExecutionException {
+        if (spreker.open(trigger == null) != null) {  // geen stem: wacht op het hele antwoord en meld het zoals altijd
+            wacht(mic, null, vraag);
+            if (gestopt(trigger)) return null;
+            antwoord = vraag.get().tekst;
+            return leesVoor(mic, stem, antwoord, trigger);
+        }
+        zetSpreekt(trigger);
+        boolean[] af = {false};
+        return luisterMee(mic, stem, trigger, () -> {
+            if (af[0]) return;
+            if (!vraag.isDone()) {
+                String z = stroom.nieuw();
+                if (!z.isEmpty()) { antwoord = stroom.deel(); spreker.voeg(Tekst.zinnen(z)); }
+                return;
+            }
+            af[0] = true;
+            Server.Antwoord a = vraag.get();
+            if (a.gestopt) { spreker.stop(); return; }
+            antwoord = a.tekst;
+            String rest = stroom.rest(a.tekst);
+            if (rest == null) { spreker.open(trigger == null); rest = a.tekst; }  // het werd toch een ander antwoord
+            spreker.voeg(Tekst.zinnen(rest));
+            spreker.sluitAf();
+        });
+    }
+
+    private interface Aanvullen { void doe() throws ExecutionException, InterruptedException; }
+
+    /** Luistert mee terwijl er gesproken wordt. Geeft het begin van je zin terug als je onderbreekt. */
+    private List<short[]> luisterMee(Microfoon mic, Stem stem, Trigger trigger, Aanvullen vul) throws InterruptedException, ExecutionException {
         mic.leeg();
         Onderbreker o = new Onderbreker(stem.ruis());
         ArrayDeque<short[]> vooraf = new ArrayDeque<>();
         if (trigger != null) trigger.opnieuw();
         while (spreker.spreekt() && !gestopt(trigger)) {
+            if (vul != null) vul.doe();
             short[] s = mic.volgende();
             if (s == null) { Thread.sleep(50); continue; }
             vooraf.add(s);

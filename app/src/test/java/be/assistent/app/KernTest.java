@@ -83,4 +83,63 @@ public class KernTest {
         for (String fout : new String[]{goed.replace("assistent.apk", "http://x.be/a.apk"), goed.replace(sha, "abc"), goed.replace(":10}", ":0}"), "{}", "<html>"})
             try { Uitgave.lees(fout, bron); fail(fout); } catch (java.io.IOException verwacht) { }
     }
+
+    @Test public void vertrek() throws Exception {
+        long nu = 1_798_000_000_000L;
+        VertrekAntwoord a = new VertrekAntwoord(new org.json.JSONObject("{\"aan\":true,\"locatie_nodig\":true,\"volgende\":5,\"melding\":null,"
+                + "\"gepland\":{\"om\":\"2026-12-28T14:10:00+01:00\",\"id\":\"ab\",\"titel\":\"T\",\"tekst\":\"x\",\"spreek\":\"y\"}}"), nu);
+        assertTrue(a.aan && a.locatieNodig);
+        assertEquals(600_000, a.wacht);
+        assertNull(a.melding);
+        assertEquals(java.time.Instant.parse("2026-12-28T13:10:00Z").toEpochMilli(), a.gepland.om);
+        VertrekAntwoord.Melding m = VertrekAntwoord.Melding.lees(a.gepland.bewaar());
+        assertEquals("ab T x y " + a.gepland.om, String.join(" ", m.id, m.titel, m.tekst, m.spreek, "" + m.om));
+        assertFalse(m.verlopen(m.om + 60_000)); assertTrue(m.verlopen(m.om + 21 * 60_000));
+        assertNull(VertrekAntwoord.Melding.lees(""));
+        for (String fout : new String[]{"{\"gepland\":{\"om\":\"straks\",\"id\":\"a\",\"titel\":\"b\"}}", "{\"melding\":{}}"})
+            try { new VertrekAntwoord(new org.json.JSONObject(fout), nu); fail(fout); } catch (java.io.IOException verwacht) { }
+    }
+
+    @Test public void stroom() {
+        Stroom s = new Stroom();
+        assertFalse(s.heeftZin());
+        s.groeit("Dat kan. Eerst"); assertTrue(s.heeftZin()); assertEquals("Dat kan. ", s.nieuw()); assertEquals("", s.nieuw());
+        s.groeit("Dat kan. Eerst warm je 1.5 liter water op"); assertEquals("", s.nieuw());
+        s.groeit("Dat kan. Eerst warm je 1.5 liter water op! Dan"); assertEquals("Eerst warm je 1.5 liter water op! ", s.nieuw());
+        assertEquals(" Dan de thee.", s.rest("Dat kan. Eerst warm je 1.5 liter water op! Dan de thee."));
+        assertNull(s.rest("Iets anders."));
+        assertEquals("Hallo.", new Stroom().rest("Hallo."));
+    }
+
+    /** Speelt een opname af: true = stem, false = stilte, per 32 ms. */
+    private static List<short[]> speel(boolean[] geluid, Opname.Vroeg v, int[] bij) throws Exception {
+        return Opname.neem(() -> {
+            if (bij[0] >= geluid.length) return null;
+            short[] s = new short[512];
+            Arrays.fill(s, (short) (geluid[bij[0]++] ? 4000 : 30));
+            return s;
+        }, new Stem(), null, 6000, 1800, () -> true, () -> false, null, v);
+    }
+
+    @Test public void vroegVerstaan() throws Exception {
+        List<String> log = new ArrayList<>();
+        boolean[] zinAf = {true};
+        Opname.Vroeg v = new Opname.Vroeg() {
+            public double na() { return 700; }
+            public void stuur(List<short[]> tot) { log.add("stuur"); }
+            public void verder() { log.add("verder"); }
+            public boolean af() { return zinAf[0]; }
+        };
+        boolean[] g = new boolean[400];
+        for (int i = 20; i < 60; i++) g[i] = true;
+        int[] n = {0};
+        assertNotNull(speel(g, v, n)); assertEquals(Arrays.asList("stuur"), log); assertTrue("" + n[0], n[0] < 85);  // meteen klaar
+        zinAf[0] = false; log.clear(); n[0] = 0;
+        speel(g, v, n); assertEquals(Arrays.asList("stuur"), log); assertTrue("" + n[0], n[0] > 112);  // wacht de volle stilte af
+        for (int i = 90; i < 120; i++) g[i] = true;  // praat verder na een seconde
+        log.clear(); n[0] = 0;
+        speel(g, v, n); assertEquals(Arrays.asList("stuur", "verder", "stuur"), log); assertTrue(n[0] > 170);
+        log.clear(); n[0] = 0;
+        speel(g, null, n); assertTrue(n[0] > 170);
+    }
 }

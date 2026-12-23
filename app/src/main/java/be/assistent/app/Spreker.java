@@ -23,12 +23,15 @@ final class Spreker {
     private volatile String laatste = "";
     private volatile boolean spreekt;
     private volatile Runnable naAfloop;
+    private boolean open;      // er kunnen nog zinnen bijkomen
+    private int zinNr;
+    private volatile long begon;  // System.nanoTime bij het eerste woord, 0 als er nog niets klonk
 
     Spreker(Context c) {
         keuzes = new Keuzes(c);
         tts = new TextToSpeech(c.getApplicationContext(), status -> { gelukt = status == TextToSpeech.SUCCESS; klaar.countDown(); });
         tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
-            @Override public void onStart(String id) { }
+            @Override public void onStart(String id) { if (begon == 0) begon = System.nanoTime(); }
             @Override public void onDone(String id) { einde(id); }
             @Override public void onError(String id) { einde(id); }
             @Override public void onError(String id, int code) { einde(id); }
@@ -37,10 +40,15 @@ final class Spreker {
     }
 
     private void einde(String id) {
-        if (!id.equals(laatste)) return;
-        spreekt = false;
-        Runnable r = naAfloop;
-        naAfloop = null;
+        Runnable r;
+        synchronized (this) {
+            if (!id.equals(laatste)) return;
+            laatste = "";
+            if (open) return;
+            spreekt = false;
+            r = naAfloop;
+            naAfloop = null;
+        }
         if (r != null) r.run();
     }
 
@@ -65,31 +73,61 @@ final class Spreker {
 
     /** Begint te spreken. Geeft een foutmelding, of null als het lukt. Niet op de hoofddraad. */
     String zeg(String tekst, boolean alsGesprek, Runnable daarna) {
+        String fout = open(alsGesprek);
+        if (fout != null) return fout;
+        List<String> zinnen = Tekst.zinnen(tekst);
+        synchronized (this) { naAfloop = daarna; }
+        if (!voeg(zinnen)) return "Het voorlezen lukte niet.";
+        sluitAf();
+        return null;
+    }
+
+    /** Begint een antwoord dat nog groeit: daarna 'voeg' per zin, en op het einde 'sluitAf'. Niet op de hoofddraad. */
+    String open(boolean alsGesprek) {
         List<Voice> er = stemmen();
         if (er.isEmpty()) return "Er staat nog geen Nederlandse stem op dit toestel. Installeer er een in de instellingen van Android, bij Tekst-naar-spraak.";
         Voice stem = er.get(0);
         for (Voice s : er) if (s.getName().equals(keuzes.stem())) stem = s;
         stop();
-        List<String> zinnen = Tekst.zinnen(tekst);
-        if (zinnen.isEmpty()) { if (daarna != null) daarna.run(); return null; }
         tts.setVoice(stem);
         tts.setAudioAttributes(new AudioAttributes.Builder()
                 .setUsage(alsGesprek ? AudioAttributes.USAGE_VOICE_COMMUNICATION : AudioAttributes.USAGE_ASSISTANT)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build());
-        String reeks = Long.toString(System.nanoTime());
-        laatste = reeks + "-" + (zinnen.size() - 1);
-        naAfloop = daarna;
-        spreekt = true;
-        for (int i = 0; i < zinnen.size(); i++) {
-            if (tts.speak(zinnen.get(i), TextToSpeech.QUEUE_ADD, new Bundle(), reeks + "-" + i) != TextToSpeech.SUCCESS) {
-                spreekt = false; naAfloop = null; tts.stop();
-                return "Het voorlezen lukte niet.";
-            }
-        }
+        synchronized (this) { open = spreekt = true; begon = 0; }
         return null;
     }
 
+    boolean voeg(List<String> zinnen) {
+        for (String z : zinnen) {
+            synchronized (this) {
+                if (!spreekt) return true;  // intussen onderbroken
+                laatste = "z" + ++zinNr;
+                if (tts.speak(z, TextToSpeech.QUEUE_ADD, new Bundle(), laatste) == TextToSpeech.SUCCESS) continue;
+            }
+            stop();
+            return false;
+        }
+        return true;
+    }
+
+    /** Er komt niets meer bij: na de laatste zin is het spreken klaar. */
+    void sluitAf() {
+        Runnable r;
+        synchronized (this) {
+            open = false;
+            if (!laatste.isEmpty()) return;
+            spreekt = false;
+            r = naAfloop;
+            naAfloop = null;
+        }
+        if (r != null) r.run();
+    }
+    long begon() { return begon; }
+
     boolean spreekt() { return spreekt; }
-    void stop() { naAfloop = null; spreekt = false; laatste = ""; tts.stop(); }
+    void stop() {
+        synchronized (this) { naAfloop = null; open = spreekt = false; laatste = ""; }
+        tts.stop();
+    }
     void sluit() { stop(); tts.shutdown(); }
 }

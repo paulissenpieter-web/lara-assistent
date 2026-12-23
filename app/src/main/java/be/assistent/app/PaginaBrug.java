@@ -58,7 +58,7 @@ final class PaginaBrug {
                 if (mijn != beurt) return;
                 if (op == null) { stuur("gestopt", "Ik hoorde niets.", 0); return; }
                 stuur("herkent", "", 0);
-                String t = server.versta(Wav.maak(op), false);
+                String t = server.versta(Wav.maak(op), false, null).tekst;
                 if (mijn != beurt) return;
                 if (t.isEmpty()) stuur("fout", "Ik heb je niet verstaan. Probeer het nog eens.", 0); else stuur("tekst", t, 0);
             } catch (Server.Fout e) {
