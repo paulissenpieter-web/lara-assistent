@@ -67,7 +67,7 @@ from zoneinfo import ZoneInfo
 
 # ---------------------------------------------------------------- 1. Instellingen
 
-UITGAVE = 16  # het updateprogramma leest deze regel
+UITGAVE = 17  # het updateprogramma leest deze regel
 MAP = Path(__file__).resolve().parent
 DATABASE = Path(os.environ.get("ASSISTENT_DB", MAP / "assistent.db"))
 CLOUD_BESTAND = Path(os.environ.get("ASSISTENT_CLOUD", MAP / "cloud.json"))
@@ -2204,8 +2204,16 @@ class AIFout(Exception):
     """Fout met een tekst die de gebruiker begrijpt."""
 
 
+def noem_nu():
+    return f"Vandaag: {DAGEN[time.localtime().tm_wday]} {time.strftime('%d-%m-%Y, %H:%M')}"
+
+
 def situatie():
     """Wat de AI op dit moment moet weten: de datum en de lijst."""
+    return f"{noem_nu()}\n{noem_lijst()}"
+
+
+def noem_lijst():
     lijst = lees_lijst()
 
     def noem(afgevinkt):
@@ -2216,7 +2224,6 @@ def situatie():
         return ", ".join(namen) or "niets"
 
     return (
-        f"Vandaag: {DAGEN[time.localtime().tm_wday]} {time.strftime('%d-%m-%Y, %H:%M')}\n"
         f"Nog te kopen (staat op de lijst): {noem(False)}\n"
         f"Al afgevinkt (gekocht): {noem(True)}"
     )
@@ -2343,6 +2350,8 @@ def lees_ollama(vraag):
         controleer_stop()
         time.sleep(.05)
     meet(laden=time.monotonic() - begin)
+    if vraag["model"] == MODEL:
+        vraag = {**vraag, "options": {"temperature": 0.1, "num_ctx": 6144, "num_predict": 800, **vraag.get("options", {}), **met_draden()}}
     vraag = {"think": False, "stream": True, "keep_alive": blijf_geladen() if vraag["model"] == MODEL else "10m",
              "options": {"temperature": 0.1, "num_ctx": 6144, "num_predict": 800}, **vraag}
     try:
@@ -2389,7 +2398,7 @@ def _lees_ollama(vraag, wachttijd):
             if deel.get("done"):
                 klaar = True
                 meet(laden=deel.get("load_duration", 0) / 1e9, lezen=deel.get("prompt_eval_duration", 0) / 1e9,
-                     schrijven=deel.get("eval_duration", 0) / 1e9, woorddelen=deel.get("eval_count", 0))
+                     schrijven=deel.get("eval_duration", 0) / 1e9, gelezen=max(0, deel.get("prompt_eval_count", 0) - (deel.get("prompt_eval_cached_count") or 0)), woorddelen=deel.get("eval_count", 0))
         controleer_stop()
         if not klaar:
             raise ConnectionError("antwoord afgebroken")
@@ -2465,11 +2474,24 @@ def vaste_instructies(mag_doorgeven, mag_opzoeken, feiten):
             + "\n\nHet geheugen nu, wat de gebruiker over zichzelf vertelde (\"ik\" is de gebruiker):\n" + feiten)
 
 
-def vraag_ollama(model, tekst, geschiedenis, mag_doorgeven, mag_opzoeken=False, kort=False):
-    """Kan AgendaVraag geven, en met mag_doorgeven TeMoeilijk. Met kort=True zegt het model alleen dat het een gewone vraag is."""
+def lokale_vraag(mag_doorgeven, mag_opzoeken, tekst, geschiedenis):
+    """De berichten voor het model op de telefoon.
+
+    Ollama moet alleen lezen wat na het eerste verschil met de vorige vraag komt. Daarom staat wat zelden
+    verandert vooraan, en de datum, het uur en de vraag zelf helemaal achteraan."""
     if mag_doorgeven:
         # Hier kiest het model vooral wie antwoordt. Daarvoor volstaat het begin van de laatste berichten.
         geschiedenis = [{**b, "tekst": b["tekst"][:240]} for b in geschiedenis[-4:]]
+    feiten = "\n".join(f"{f['id']}. {f['tekst']}" for f in kies_feiten(tekst)) or "nog leeg"
+    # Alleen de lokale AI krijgt de taken te zien, om te weten welke er afgewerkt is.
+    open_taken = "; ".join(t["titel"][:60] for t in lees_taken()[:15]) or "geen"
+    berichten = [{"role": "system", "content": f"{vaste_instructies(mag_doorgeven, mag_opzoeken, feiten)}\n\nDe lijst nu:\n{noem_lijst()}\nOpen taken: {open_taken}"}]
+    berichten += [{"role": "user" if b["rol"] == "ik" else "assistant", "content": b["tekst"]} for b in geschiedenis]
+    return berichten + [{"role": "user", "content": f"{noem_nu()}\n\nNieuwste vraag: {tekst}"}]
+
+
+def vraag_ollama(model, tekst, geschiedenis, mag_doorgeven, mag_opzoeken=False, kort=False):
+    """Kan AgendaVraag geven, en met mag_doorgeven TeMoeilijk. Met kort=True zegt het model alleen dat het een gewone vraag is."""
     # Per bedoeling een eigen vorm. Zo is de AI bij "agenda" en "moeilijk" meteen klaar en
     # hoeven we de verbinding niet af te breken: daar kan Ollama op blijven hangen.
     def alleen(bedoeling, **velden):
@@ -2498,15 +2520,9 @@ def vraag_ollama(model, tekst, geschiedenis, mag_doorgeven, mag_opzoeken=False, 
         *([alleen("opzoeken", zoek={"type": "string"})] if mag_opzoeken else []),
         *([alleen("moeilijk")] if mag_doorgeven else []),
     ]}
-    # Alleen de lokale AI krijgt de taken te zien, om te weten welke er afgewerkt is.
-    feiten = "\n".join(f"{f['id']}. {f['tekst']}" for f in kies_feiten(tekst)) or "nog leeg"
-    open_taken = "; ".join(t["titel"][:60] for t in lees_taken()[:15]) or "geen"
     inhoud = lees_ollama({
         "model": model,
-        "messages": maak_berichten(
-            vaste_instructies(mag_doorgeven, mag_opzoeken, feiten), tekst, geschiedenis,
-            f"Open taken: {open_taken}\n",
-        ),
+        "messages": lokale_vraag(mag_doorgeven, mag_opzoeken, tekst, geschiedenis),
         "format": vorm,
     })
     try:
@@ -2548,6 +2564,7 @@ CLOUD_AANBIEDERS = {
         "url": "https://api.groq.com/openai/v1/chat/completions",
         "spraak": "https://api.groq.com/openai/v1/audio/transcriptions",
         "model": "openai/gpt-oss-120b",
+        "wegwijzer": "openai/gpt-oss-20b",
         "extra": {"reasoning_effort": "low", "max_completion_tokens": MAX_CLOUD_UIT},
         "gratis": True,
     },
@@ -2574,7 +2591,7 @@ def strikte_vorm(vorm):
     return vorm
 
 
-def roep_cloud(cloud, berichten, vorm=None, max_uit=MAX_CLOUD_UIT):
+def roep_cloud(cloud, berichten, vorm=None, max_uit=MAX_CLOUD_UIT, wachttijd=CLOUD_WACHTTIJD):
     """Stuurt de berichten naar de aanbieder. Geeft (tekst, tokens_in, tokens_uit)."""
     aanbieder = CLOUD_AANBIEDERS[cloud["aanbieder"]]
     verzoek = urllib.request.Request(
@@ -2600,7 +2617,7 @@ def roep_cloud(cloud, berichten, vorm=None, max_uit=MAX_CLOUD_UIT):
         },
     )
     try:
-        with urllib.request.urlopen(verzoek, timeout=CLOUD_WACHTTIJD) as antwoord:
+        with urllib.request.urlopen(verzoek, timeout=wachttijd) as antwoord:
             gegevens = json.load(antwoord)
         verbruik = gegevens.get("usage") or {}
         return (
@@ -2713,6 +2730,103 @@ def vraag_cloud(cloud, tekst, geschiedenis):
     return ontleed(uit)
 
 
+# --- De wegwijzer ---
+# Het model op de telefoon heeft lang nodig om te kiezen waarover een vraag gaat. Staat de wegwijzer aan, dan
+# kiest een klein model bij Groq. Dat krijgt alleen de vraag zelf en je vorige vraag te zien. Wat in je agenda,
+# taken, lijst, geheugen en verslagen staat, gaat niet mee. Wat het voorstelt, controleert en doet de telefoon.
+
+SYSTEEM_WEGWIJZER = """Je sorteert zinnen voor een Nederlandstalige assistent (Vlaanderen). Je antwoordt nooit op de vraag zelf. Kies "bedoeling":
+- "lijst": iets op de boodschappenlijst zetten, eraf halen of afvinken. Een actie per product: "soort" is "toevoegen", "verwijderen" of "afvinken" (al gekocht of al in huis), "naam" is het product zonder hoeveelheid, "extra" is de hoeveelheid of "".
+- "taken": een taak of herinnering maken, afwerken, verzetten of schrappen. "soort" is "nieuw", "klaar", "verzetten" of "verwijderen", "naam" is wat er moet gebeuren zonder tijdstip, "extra" is de woorden over dag, uur en herhaling, letterlijk, of "". Ook "onthoud dat ik morgen de bakker moet bellen" is een taak.
+- "taken_vraag": de eigen taken of herinneringen willen zien.
+- "agenda": elke vraag over de eigen afspraken, planning, lessen of vrije tijd. "zoek" is het ene woord waarnaar gezocht wordt, zoals een naam, of "".
+- "agenda_wijzigen": een afspraak in de agenda zetten, verplaatsen of schrappen.
+- "onthouden": iets blijvends over zichzelf vertellen, laten onthouden, verbeteren of vergeten. "soort" is "nieuw", "aanpassen" of "vergeten", "naam" is het feit in een korte ik-zin met de woorden van de gebruiker, "extra" is "".
+- "eigen": een vraag over zichzelf, zijn familie, klanten of lijst, waarvan het antwoord in zijn eigen gegevens kan staan. Ook bij twijfel.
+- "opzoeken": het antwoord verandert vaak, zoals weer, nieuws, openingsuren, prijzen, uitslagen. "zoek" is een korte zoekvraag met de woorden van de gebruiker.
+- "algemeen": al de rest, zoals uitleg, kennis, rekenen, teksten schrijven, recepten, ingrediënten voor een gerecht op de lijst zetten, een groet.
+Velden die niet passen zijn "" of [].
+"de thee heb ik al" -> lijst, afvinken, thee
+"de garage is gebeld" -> taken, klaar, garage bellen
+"ik moet vrijdag de offerte maken" -> taken, nieuw, offerte maken, vrijdag
+"onthoud dat ik op dinsdag om 9 uur training heb" -> onthouden, nieuw, Ik heb op dinsdag om 9 uur training
+"hoe heet mijn zoon?" -> eigen
+"wanneer moet ik naar de tandarts?" -> agenda, zoek tandarts
+"zet alles voor lasagne op mijn lijst" -> algemeen"""
+WEGWIJZER_SOORTEN = {"lijst": SOORTEN, "taken": TAAK_SOORTEN, "onthouden": FEIT_SOORTEN}
+WEGWIJZER_VORM = {
+    "type": "object",
+    "properties": {
+        "bedoeling": {"type": "string", "enum": ["lijst", "taken", "taken_vraag", "agenda", "agenda_wijzigen", "onthouden", "eigen", "opzoeken", "algemeen"]},
+        "acties": {"type": "array", "items": {
+            "type": "object", "properties": {"soort": {"type": "string", "enum": sorted({*SOORTEN, *TAAK_SOORTEN, *FEIT_SOORTEN})}, "naam": {"type": "string"}, "extra": {"type": "string"}},
+            "required": ["soort", "naam", "extra"]}},
+        "zoek": {"type": "string"},
+    },
+    "required": ["bedoeling", "acties", "zoek"],
+}
+WEGWIJZER_WACHTTIJD = 5
+wegwijzer_pauze = 0.0
+
+
+def wegwijzer():
+    """De cloudinstellingen als Groq de weg mag wijzen, anders None."""
+    cloud = lees_cloud() if lees_instelling("wegwijzer", "0") == "1" and time.monotonic() >= wegwijzer_pauze else None
+    model = cloud and CLOUD_AANBIEDERS[cloud["aanbieder"]].get("wegwijzer")
+    return {**cloud, "model": model} if model else None
+
+
+def vraag_wegwijzer(tekst, geschiedenis, opzoeken):
+    """Laat Groq kiezen waarover het gaat. Geeft (acties, "") voor de lijst, "algemeen", of None als de telefoon het zelf moet doen.
+
+    Kan AgendaVraag geven."""
+    global wegwijzer_pauze
+    cloud = wegwijzer()
+    if not cloud or waarom_niet_cloud(cloud, tekst):
+        return None
+    vorige = next((b["tekst"][:200] for b in reversed(geschiedenis) if b["rol"] == "ik"), "")
+    if is_prive(cloud, vorige) or any(b["bron"] == "verslag" for b in geschiedenis[-1:]):
+        vorige = ""
+    berichten = [{"role": "system", "content": SYSTEEM_WEGWIJZER},
+                 {"role": "user", "content": (f"Vorige zin: {vorige}\n" if vorige else "") + f"Te sorteren zin: {tekst}"}]
+    begin, uit, gelukt, euro = time.monotonic(), None, 0, kosten(cloud, 2000, 500)
+    try:
+        inhoud, tokens_in, tokens_uit = wacht_op(lambda: roep_cloud(cloud, berichten, WEGWIJZER_VORM, 700, WEGWIJZER_WACHTTIJD))
+        euro, gelukt = kosten(cloud, tokens_in, tokens_uit), 1
+        uit = json.loads(inhoud)
+        bedoeling, zoek = uit["bedoeling"], str(uit["zoek"])
+        acties = [a for a in uit["acties"] if a["soort"] in WEGWIJZER_SOORTEN.get(bedoeling, ())][:MAX_ACTIES]
+        namen = [(a["soort"], str(a["naam"]), str(a["extra"])) for a in acties]
+    except (CloudFout, ValueError, KeyError, TypeError) as fout:
+        if not gelukt:  # limiet of geen internet: even zelf doen, anders wacht je telkens op dezelfde fout
+            wegwijzer_pauze = time.monotonic() + 60
+        meet(wegwijzer_fout=str(fout)[:60] if isinstance(fout, CloudFout) else "onleesbaar")
+        return None
+    finally:
+        meet(wegwijzer=time.monotonic() - begin)
+        with db_slot, db:
+            db.execute("INSERT INTO cloudgebruik (verstuurd, gelukt, euro) VALUES (?, ?, ?)",
+                       (json.dumps({"gesorteerd": tekst, "vorige": vorige}, ensure_ascii=False), gelukt, euro))
+    if bedoeling in WEGWIJZER_SOORTEN and not namen or bedoeling == "eigen" or bedoeling == "opzoeken" and not opzoeken:
+        return None
+    if bedoeling == "algemeen":
+        return "algemeen"
+    # Groq kent je lijst en je taken niet. Past het daar niet op, dan beslist het model op de telefoon.
+    if bedoeling == "taken" and any(s != "nieuw" and n and not zoek_taak(n)[0] for s, n, _ in namen):
+        return None
+    if bedoeling == "lijst" and any(s != "toevoegen" and not any(is_genoemd(i["product"], n) for i in lees_lijst()) for s, n, _ in namen):
+        return None
+    if bedoeling == "lijst":
+        return [{"soort": s, "product": n, "hoeveelheid": x} for s, n, x in namen], ""
+    if bedoeling == "taken":
+        raise AgendaVraag("taken", "", [{"soort": s, "taak": n, "wanneer": x} for s, n, x in namen])
+    if bedoeling == "onthouden":
+        if any(s != "nieuw" for s, _, _ in namen):
+            return None  # daarvoor moet het model je geheugen zien, en dat blijft op de telefoon
+        raise AgendaVraag("onthouden", "", [{"soort": s, "nummer": 0, "feit": n} for s, n, _ in namen])
+    raise AgendaVraag(bedoeling, zoek)
+
+
 EIGEN_AGENDA = r"\bmijn (agenda|planning|afspraken|lesrooster|taken|herinneringen)\b"
 
 
@@ -2746,10 +2860,14 @@ def vraag_ai(tekst, geschiedenis, keuze="auto"):
     if cloud is None:
         melding = "Er is geen cloudmodel ingesteld, dus lokaal beantwoord." if keuze == "cloud" else ""
         return (*vraag_lokaal(tekst, geschiedenis, mag_opzoeken=opzoeken), "lokaal", melding)
-    lokaal = None
+    lokaal, weg = None, vraag_wegwijzer(tekst, geschiedenis, opzoeken)
+    if isinstance(weg, tuple):
+        return (*weg, "lokaal", "")
     if keuze == "cloud":
         beurt["stroom"] = ""  # het antwoord van de telefoon is hier maar een tussenstap
     try:
+        if weg == "algemeen":
+            raise TeMoeilijk
         # Kan er niets uit het geheugen in het antwoord zitten, dan hoeft de telefoon het ook niet te schrijven.
         lokaal = vraag_lokaal(tekst, geschiedenis, True, opzoeken, keuze == "cloud" and (geheugen_mag_mee() or not lees_feiten()))
         if keuze == "auto" or lokaal[0] and all(isinstance(a, dict) and is_genoemd(str(a.get("product") or ""), tekst) for a in lokaal[0]):
@@ -2807,7 +2925,7 @@ def verwerk_bericht(tekst, keuze="auto", gesprek=HOME, nummer="", spraak=None):
     """Beantwoordt een bericht in dit gesprek. Geeft het antwoord zoals het bewaard is."""
     global uitwijk, bezig_in
     lopend.gesprek = gesprek
-    meting.stap, begin = dict(spraak or {}), time.monotonic()
+    meting.stap, begin, toestel = dict(spraak or {}), time.monotonic(), lees_toestel()
     with ai_slot:
         uitwijk, bezig_in = "", gesprek
         with stop_slot:
@@ -2821,6 +2939,11 @@ def verwerk_bericht(tekst, keuze="auto", gesprek=HOME, nummer="", spraak=None):
                     db.execute("UPDATE berichten SET melding = ? WHERE id = ?", (uitwijk, antwoord["id"]))
             if antwoord and antwoord["bron"] != "gestopt":
                 meet(bron=antwoord["bron"], server=time.monotonic() - begin)
+                if "schrijven" in meting.stap:  # het model op de telefoon deed mee
+                    nu = lees_toestel()
+                    if "teruggehaald" in nu:  # stukken van het model die Android uit het werkgeheugen gezet had
+                        nu["teruggehaald"] = max(0, nu["teruggehaald"] - toestel.get("teruggehaald", 0))
+                    meting.stap.update(nu)
                 bewaar_meting(nummer, meting.stap)
             return antwoord
         finally:
@@ -2903,6 +3026,16 @@ def _met_stop(werk, *wat):
     return rol, antwoord, bron, melding, "", bronnen
 
 
+def maak_geschiedenis(vorige):
+    """Het gesprek tot nu toe, zoals de AI het krijgt."""
+    # Lange agenda-antwoorden inkorten, anders past het gesprek niet meer in het model.
+    return [
+        {**b, "tekst": b["tekst"][:200]} if b["bron"] in ("agenda", "geheugen", "verslag")
+        else {**b, "tekst": "(Van een website:) " + b["tekst"][:400]} if b["bron"] == "internet" else b
+        for b in vorige[-6:] if b["rol"] in ("ik", "assistent") and b["bron"] != "gestopt"
+    ]
+
+
 def _beantwoord(tekst, keuze, vorige, terug, begrepen):
     """Vraagt het de AI, voert uit en bewaart het antwoord. 'terug' zegt wat er bij een verbetering al teruggedraaid is."""
     geschiedenis = [b for b in vorige[-6:] if b["rol"] in ("ik", "assistent") and b["bron"] != "gestopt"]
@@ -2921,11 +3054,7 @@ def _beantwoord(tekst, keuze, vorige, terug, begrepen):
             bewaar("assistent", "Wat wil je dat ik opzoek? Zeg bijvoorbeeld: zoek op hoe laat de bib in Gent sluit.")
         return
 
-    # Lange agenda-antwoorden inkorten, anders past het gesprek niet meer in het model.
-    geschiedenis = [
-        {**b, "tekst": b["tekst"][:200]} if b["bron"] in ("agenda", "geheugen", "verslag")
-        else {**b, "tekst": "(Van een website:) " + b["tekst"][:400]} if b["bron"] == "internet" else b for b in geschiedenis
-    ]
+    geschiedenis = maak_geschiedenis(vorige)
     try:
         if vlug := vlugge_opdracht(tekst):
             soort, wat = vlug
@@ -3142,8 +3271,104 @@ def toon_snelheid():
         rekenkern = re.search(r"system_info:.*", (SPRAAK_MAP / "spraak.log").read_text(errors="replace"))
     except OSError:
         rekenkern = None
-    return {"spraak_probleem": spraak_reden if time.monotonic() < spraak_pauze else "", "metingen": lees_metingen(), "vrij": vrij_geheugen(), "uitgave": UITGAVE, "model": noem_model(gekozen_model()),
+    return {"spraak_probleem": spraak_reden if time.monotonic() < spraak_pauze else "", "metingen": lees_metingen(), "vrij": vrij_geheugen(), "uitgave": UITGAVE, "proef": dict(proef), "draden": lees_instelling("draden", "0"), "draden_uitslag": json.loads(lees_instelling("draden_uitslag", "[]")), "model": noem_model(gekozen_model()),
             "spraakmodel": lees_spraak()[1].name if lees_spraak() else "", "rekenkern": rekenkern[0][:400] if rekenkern else ""}
+
+
+# --- De snelste instelling zoeken ---
+# Een telefoon heeft snelle en trage rekenkernen. Rekenen ze allemaal samen, dan wachten de snelle vaak op de
+# trage. Hoeveel er het best meedoen, verschilt per toestel, dus dat meten we.
+
+proef = {"bezig": False, "tekst": ""}
+
+
+def met_draden():
+    aantal = int(lees_instelling("draden", "0"))
+    return {"num_thread": aantal} if aantal else {}
+
+
+def _proefrit(aantal, beurt_nr):
+    """Geeft (seconden per 100 gelezen woorddelen, woorddelen per seconde geschreven)."""
+    woorden = "huis boom fiets water brood school tafel lamp straat tuin".split()
+    tekst = " ".join(woorden[(i * 7 + i // 10 + beurt_nr) % 10] for i in range(260))  # telkens anders, zodat er niets onthouden is
+    vraag = {"model": MODEL, "think": False, "stream": False, "keep_alive": blijf_geladen(),
+             "messages": [{"role": "user", "content": f"{beurt_nr} {tekst}\n\nSchrijf een verhaal van honderd woorden met deze woorden."}],
+             "options": {"temperature": 0.1, "num_ctx": 6144, "num_predict": 32, **({"num_thread": aantal} if aantal else {})}}
+    verzoek = urllib.request.Request(OLLAMA_URL + "/api/chat", data=json.dumps(vraag).encode(), headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(verzoek, timeout=AI_WACHTTIJD) as antwoord:
+        uit = json.load(antwoord)
+    return (uit["prompt_eval_duration"] / 1e7 / max(1, uit["prompt_eval_count"]), uit["eval_count"] / max(1, uit["eval_duration"]) * 1e9)
+
+
+def zoek_snelste():
+    """Probeert enkele aantallen rekenkernen en bewaart het snelste. Duurt enkele minuten."""
+    with stop_slot:
+        if proef["bezig"]:
+            return
+        proef.update(bezig=True, tekst="Ik begin zodra mijn laatste antwoord klaar is.")
+    try:
+        with ai_slot:
+            stop_opwarmen()
+            kernen, uitslag = os.cpu_count() or 4, []
+            keuzes = [0] + [n for n in (2, 3, 4, 5, 6) if n < kernen or n == kernen < 4]
+            for nr, aantal in enumerate(keuzes):
+                proef["tekst"] = f"Proef {nr + 1} van {len(keuzes)}…"
+                # Twee keer: de eerste keer wordt het model nog geladen.
+                lezen, schrijven = max((_proefrit(aantal, nr * 10 + i) for i in range(2)), key=lambda x: x[1])
+                uitslag.append({"kernen": aantal, "lezen": round(lezen, 2), "schrijven": round(schrijven, 1)})
+            duur = lambda u: 1.5 * u["lezen"] + 30 / max(.1, u["schrijven"])  # een gewone vraag: 150 lezen, 30 schrijven
+            beste = min(uitslag, key=duur)
+            if duur(beste) > .9 * duur(uitslag[0]):
+                beste = uitslag[0]  # nauwelijks verschil: laat het zoals het is
+            zet_instelling("draden", str(beste["kernen"]))
+            zet_instelling("draden_uitslag", json.dumps(uitslag))
+            proef["tekst"] = (f"Klaar. Mijn gewone instelling is hier al de beste ({uitslag[0]['schrijven']} woorddelen per seconde)." if beste is uitslag[0] else
+                              f"Klaar. Met {beste['kernen']} rekenkernen schrijf ik {beste['schrijven']} woorddelen per seconde in plaats van {uitslag[0]['schrijven']}. Dat gebruik ik voortaan.")
+    except (OSError, http.client.HTTPException, ValueError, KeyError) as fout:
+        print(f"Snelste instelling zoeken lukte niet ({type(fout).__name__}).", flush=True)
+        proef["tekst"] = "Dat lukte niet. Er is niets gewijzigd."
+    finally:
+        proef["bezig"] = False
+    geef_model_vrij(MODEL)
+    warm_ai_op()
+
+
+def proces_ai():
+    """Het proces waarin het model rekent, of None."""
+    for map_ in Path("/proc").glob("[0-9]*"):
+        try:
+            opdracht = (map_ / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if b"llama-server" in opdracht or b"ollama\0runner" in opdracht:
+            return map_
+    return None
+
+
+def lees_toestel():
+    """Tekenen dat het toestel het moeilijk heeft. Niet elk toestel geeft alles prijs."""
+    uit, map_ = {"vrij": vrij_geheugen()}, proces_ai()
+    try:
+        if map_:
+            staat = (map_ / "status").read_text()
+            for naam, veld in (("model_mb", "VmRSS"), ("wissel_mb", "VmSwap")):
+                if g := re.search(rf"{veld}:\s+(\d+)", staat):
+                    uit[naam] = int(g[1]) // 1024
+            if g := re.search(r"Cpus_allowed_list:\s+(\S+)", staat):
+                uit["kernen"] = g[1]
+            uit["teruggehaald"] = int((map_ / "stat").read_text().rpartition(")")[2].split()[9])
+    except (OSError, ValueError, IndexError):
+        pass
+    graden = []
+    for zone in Path("/sys/class/thermal").glob("thermal_zone*/temp"):
+        try:
+            if "cpu" in (zone.parent / "type").read_text():
+                graden.append(int(zone.read_text()) / 1000)
+        except (OSError, ValueError):
+            pass
+    if graden and 10 < max(graden) < 130:
+        uit["graden"] = round(max(graden))
+    return uit
 
 
 # --- Klaarhouden ---
@@ -3173,15 +3398,17 @@ def stop_opwarmen():
         verbreek(warm_verbinding)
 
 
-def warm_ai_op():
-    """Laadt het model en laat het de vaste instructies lezen, tenzij het al klaar is of bezig is."""
+def warm_ai_op(gesprek=0):
+    """Laadt het model en laat het de vaste instructies lezen, tenzij het al klaar is of bezig is.
+
+    Met een gesprek leest het ook alvast wat daar gezegd werd. Dat gebeurt terwijl jij nog spreekt."""
     global warm_verbinding
-    if gekozen_model() not in (MODEL, *DENKMODELLEN) or time.monotonic() < warm_tot or ai_slot.locked() or not warm_slot.acquire(blocking=False):
+    if gekozen_model() not in (MODEL, *DENKMODELLEN) or time.monotonic() < warm_tot and (not gesprek or wegwijzer()) or ai_slot.locked() or not warm_slot.acquire(blocking=False):
         return
     try:
         vraag = {"model": MODEL, "think": False, "stream": False, "keep_alive": blijf_geladen(),
-                 "options": {"temperature": 0.1, "num_ctx": 6144, "num_predict": 1},
-                 "messages": [{"role": "system", "content": vaste_instructies(lees_cloud() is not None, internet_aan(), "")}, {"role": "user", "content": "hallo"}]}
+                 "options": {"temperature": 0.1, "num_ctx": 6144, "num_predict": 1, **met_draden()},
+                 "messages": lokale_vraag(lees_cloud() is not None, internet_aan(), "", maak_geschiedenis(lees_berichten(8, gesprek or HOME)))}
         adres = urllib.parse.urlsplit(OLLAMA_URL)
         verbinding = http.client.HTTPConnection(adres.hostname, adres.port or 80, timeout=AI_WACHTTIJD)
         try:
@@ -3208,11 +3435,11 @@ def zet_warm():
     warm_tot = time.monotonic() + (3600 if blijf == -1 else int(blijf[:-1]) * 60 - 120)
 
 
-def zet_klaar(toestel=""):
+def zet_klaar(toestel="", gesprek=0):
     """Alles klaarzetten voor een gesprek. Mag vaak opgeroepen worden."""
     if not spraak_via_cloud() or blijft_hier(toestel):
         maak_spraak_klaar()
-    warm_ai_op()
+    warm_ai_op(gesprek)
 
 
 def klaar_lus():
@@ -5066,7 +5293,7 @@ class Pagina(BaseHTTPRequestHandler):
                 return self.stuur(200, {**stand(gegevens), "fout": stuur_melding("Dit is een test van je assistent")})
             elif self.path == "/api/spraak-klaar":
                 merk_toestel(code_afdruk(self.code())[:16], gegevens)
-                threading.Thread(target=zet_klaar, args=(code_afdruk(self.code())[:16],), daemon=True).start()
+                threading.Thread(target=zet_klaar, args=(code_afdruk(self.code())[:16], int(gegevens.get("gesprek", 0))), daemon=True).start()
                 return self.stuur(200, {})
             elif self.path == "/api/meting":
                 vul_meting_aan(str(gegevens["nummer"])[:40], gegevens)
@@ -5074,6 +5301,11 @@ class Pagina(BaseHTTPRequestHandler):
             elif self.path == "/api/snelheid":
                 if gegevens.get("klaarhouden") in KLAARHOUDEN:
                     zet_instelling("klaarhouden", gegevens["klaarhouden"])
+                if gegevens.get("zoek_snelste"):
+                    threading.Thread(target=zoek_snelste, daemon=True).start()
+                    return self.stuur(200, {})
+                if "wegwijzer" in gegevens:
+                    zet_instelling("wegwijzer", "1" if gegevens["wegwijzer"] else "0")
                 if "spraak_cloud" in gegevens:
                     zet_instelling("spraak_cloud", "1" if gegevens["spraak_cloud"] else "0")
                 threading.Thread(target=zet_klaar, daemon=True).start()
@@ -5199,7 +5431,7 @@ def stand(vraag=None):
         "vertrek": stand_vertrek(),
         "naam": lees_naam(), "vorige_afspraak": (vorige_afspraak(datetime.now()) or {}).get("titel", ""),
         "versie": VERSIE, "lijst": lees_lijst(), "berichten": berichten[-aantal:], "bezig": bezig_in == bekijk, "bezig_in": bezig_in, "spraak": bool(lees_spraak() or spraak_via_cloud()),
-        "spraak_cloud": bool(spraak_via_cloud()), "spraak_keuze": lees_instelling("spraak_cloud", "1") == "1", "klaarhouden": lees_klaarhouden(),
+        "spraak_cloud": bool(spraak_via_cloud()), "spraak_keuze": lees_instelling("spraak_cloud", "1") == "1", "klaarhouden": lees_klaarhouden(), "wegwijzer": lees_instelling("wegwijzer", "0") == "1",
         "cloud": cloud["aanbieder"].capitalize() if cloud else "",
         "taken": [
             {"id": t["id"], "titel": t["titel"], "klaar": t["klaar"], "soort": t["soort"], "moment": noem_moment(t),
@@ -5782,12 +6014,16 @@ nav .let-op { color: var(--fout); }
   <button type="button" class="knop" id="app-instellingen" hidden>Instellingen van de app</button>
   <h2>Snelheid</h2>
   <label class="vink" id="sn-rij"><input type="checkbox" id="sn-groq"><span>Groq zet mijn stem om naar tekst. Dat gaat veel sneller. Je opname gaat dan naar servers in de VS, gratis tot ongeveer 100 opnames per dag. Daarna doet de telefoon het weer zelf. Een ingesproken verslag blijft op de telefoon, en alles blijft daar als je onder de chat Lokaal kiest.</span></label>
+  <label class="vink" id="sn-wegrij"><input type="checkbox" id="sn-weg"><span>Groq bekijkt eerst waarover mijn vraag gaat. Dat scheelt veel wachttijd. De tekst van je vraag en van je vorige vraag gaat dan naar servers in de VS. Wat in je agenda, taken, lijst, geheugen en verslagen staat, gaat hiervoor niet mee, en een vraag met een wachtwoord erin ook niet.</span></label>
   <p class="zacht" id="sn-geen" hidden>Spraak via Groq kan pas als je sleutel van Groq ingesteld is. Nu verstaat de telefoon je zelf.</p>
   <label for="sn-klaar">Zo lang blijf ik klaarstaan na je laatste vraag. Langer kost meer werkgeheugen en batterij.</label>
   <select id="sn-klaar"><option value="30">30 minuten</option><option value="120">2 uur</option><option value="altijd">Altijd</option></select>
   <p class="mis" id="sn-probleem"></p>
   <p id="sn-stand"></p>
   <div id="sn-lijst"></div>
+  <p>Mijn denkwerk op de telefoon kan sneller of trager gaan naargelang het aantal rekenkernen. Ik kan uitzoeken wat hier het snelst is. Dat duurt enkele minuten, en intussen kan ik niet antwoorden.</p>
+  <button type="button" class="knop" id="sn-zoek">Zoek de snelste instelling</button>
+  <p id="sn-proef" role="status"></p>
   <button type="button" class="knop" id="sn-kopie" hidden>Kopieer deze metingen</button>
   <p id="sn-uitslag" role="status"></p>
   <h2>Opzoeken op internet</h2>
@@ -6034,7 +6270,7 @@ function toon(s) {
   if (s.naam && s.naam !== naam) { if (document.title === (naam || "Assistent")) document.title = s.naam; naam = s.naam; if (document.activeElement !== $("n-naam")) $("n-naam").value = naam; }
   if (s.vertrek) toonVertrek(s.vertrek);
   if (s.internet) { $("i-aan").checked = s.internet.aan; $("i-sleutel").hidden = s.internet.sleutel; $("i-klaar").hidden = !s.internet.sleutel; if (document.activeElement !== $("i-plaats") && !$("i-plaats").dataset.vuil) $("i-plaats").value = s.internet.plaats; }
-  if (s.klaarhouden) { $("sn-groq").checked = s.spraak_keuze; $("sn-rij").hidden = !s.cloud; $("sn-geen").hidden = !!s.cloud; if (document.activeElement !== $("sn-klaar")) $("sn-klaar").value = s.klaarhouden; }
+  if (s.klaarhouden) { $("sn-groq").checked = s.spraak_keuze; $("sn-rij").hidden = $("sn-wegrij").hidden = !s.cloud; $("sn-weg").checked = s.wegwijzer; $("sn-geen").hidden = !!s.cloud; if (document.activeElement !== $("sn-klaar")) $("sn-klaar").value = s.klaarhouden; }
   $("h-bij").textContent = s.vorige_afspraak && !verborgen ? "bij " + s.vorige_afspraak : "";
   toonMeer(s);
   toonAgenda(s);
@@ -6291,7 +6527,7 @@ function tikMicrofoon(luister) {
 // Laat de telefoon alles klaarzetten, en zeg of de opname daar moet blijven.
 function zetKlaar(verslag) {
   return fetch("/api/spraak-klaar", {method: "POST", headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({lokaal: $("model").value === "lokaal", ...(verslag === undefined ? {} : {verslag})})}).then(r => r.ok, () => false);
+    body: JSON.stringify({lokaal: $("model").value === "lokaal", ...(verslag === undefined ? {} : {verslag, gesprek: doel()})})}).then(r => r.ok, () => false);
 }
 function schrijfOp(opname, signal) {
   return fetch("/api/spraak", {method: "POST", headers: {"Content-Type": "audio/wav"}, body: opname, signal}).then(r => r.json());
@@ -6499,6 +6735,7 @@ function meetRegel(m) {
   if (m.spraak_laden > .5) stappen.push("spraak laden " + seconden(m.spraak_laden));
   if (door) stappen.push(`verstaan ${seconden(m.verstaan)} (${door}${m.waarom ? ": " + m.waarom : ""})`);
   if (m.weg === "meteen") stappen.push("meteen uitgevoerd");
+  if (m.wegwijzer) stappen.push("sorteren " + seconden(m.wegwijzer) + " (Groq)");
   if (m.laden > .5) stappen.push("model laden " + seconden(m.laden));
   if (m.lezen !== undefined) stappen.push(`nadenken ${seconden(m.lezen + m.schrijven)}`);
   if (m.zoeken) stappen.push("opzoeken " + seconden(m.zoeken));
@@ -6511,6 +6748,9 @@ async function toonSnelheid() {
   $("sn-stand").textContent = !snelheid.metingen.length ? "Nog geen metingen. Stel een paar vragen, dan zie je hier hoelang elke stap duurt."
     : wacht.length ? `Van je laatste woord tot mijn antwoord: meestal ${seconden(wacht[Math.floor(wacht.length / 2)])}, over ${wacht.length === 1 ? "1 gesproken vraag" : wacht.length + " gesproken vragen"}.` : "";
   $("sn-probleem").textContent = snelheid.spraak_probleem ? `Spraak via Groq lukt nu niet: ${snelheid.spraak_probleem}. Je telefoon schrijft het zelf op en dat duurt langer.` : "";
+  if (snelheid.proef.tekst) $("sn-proef").textContent = snelheid.proef.tekst;
+  $("sn-zoek").disabled = snelheid.proef.bezig;
+  if (snelheid.proef.bezig) setTimeout(() => { if (document.body.dataset.tab === "meer") toonSnelheid(); }, 3000);
   $("sn-lijst").replaceChildren(...snelheid.metingen.slice(0, 6).map(m => {
     const rij = maak("div", "g"), info = maak("div"), totaal = m.eerste_woord ?? m.antwoord ?? m.server;
     info.append(maak("span", "", `${m.tijd.slice(11, 16)}  ${seconden(totaal)}`), maak("small", "", meetRegel(m)));
@@ -6519,7 +6759,7 @@ async function toonSnelheid() {
   $("sn-kopie").hidden = !snelheid.metingen.length;
 }
 $("sn-kopie").onclick = async () => {
-  const tekst = `Versie ${snelheid.uitgave}, ${snelheid.model}, ${snelheid.spraakmodel || "geen spraakmodel"}, ${snelheid.vrij} MB vrij\n${snelheid.rekenkern}\n`
+  const tekst = `Versie ${snelheid.uitgave}, ${snelheid.model}, ${snelheid.spraakmodel || "geen spraakmodel"}, ${snelheid.vrij} MB vrij, kernen ${snelheid.draden} ${JSON.stringify(snelheid.draden_uitslag)}\n${snelheid.rekenkern}\n`
     + snelheid.metingen.map(m => JSON.stringify(m)).join("\n");
   try { await navigator.clipboard.writeText(tekst); }
   catch {  // op http mag dat niet: dan langs een tekstvak
@@ -6527,6 +6767,12 @@ $("sn-kopie").onclick = async () => {
   }
   meld("sn-uitslag", "Gekopieerd. Er staan alleen tijden in, geen tekst van jou.");
 };
+$("sn-zoek").onclick = async () => {
+  $("sn-zoek").disabled = true; meld("sn-proef", "Ik begin…");
+  try { await fetch("/api/snelheid", {method: "POST", headers: {"Content-Type": "application/json"}, body: '{"zoek_snelste":true}'}); } catch {}
+  setTimeout(toonSnelheid, 700);
+};
+$("sn-weg").onchange = () => doe("/api/snelheid", {wegwijzer: $("sn-weg").checked});
 $("sn-groq").onchange = () => doe("/api/snelheid", {spraak_cloud: $("sn-groq").checked});
 $("sn-klaar").onchange = () => doe("/api/snelheid", {klaarhouden: $("sn-klaar").value});
 document.addEventListener("visibilitychange", () => { if (!document.hidden) zetKlaar(); });
