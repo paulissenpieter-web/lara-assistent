@@ -50,9 +50,9 @@ final class Server {
         return b;
     }
 
-    /** Klaarzetten van de spraakherkenning, terwijl er nog gesproken wordt. */
+    /** Klaarzetten van de spraakherkenning, en het gesprek al laten lezen, terwijl er nog gesproken wordt. */
     void maakSpraakKlaar() {
-        new Thread(() -> { try { json("/api/spraak-klaar", new JSONObject(), 60_000); } catch (IOException e) { /* niet erg */ } }).start();
+        new Thread(() -> { try { json("/api/spraak-klaar", new JSONObject().put("gesprek", HOME), 60_000); } catch (IOException | org.json.JSONException e) { /* niet erg */ } }).start();
     }
 
     /** Een verzoek dat je onderweg kunt afbreken; de server stopt dan met rekenen. */

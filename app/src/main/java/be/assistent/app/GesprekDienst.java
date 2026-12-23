@@ -311,7 +311,11 @@ public class GesprekDienst extends Service {
     private VroegVerstaan vroeg;
     private boolean viaCloud = true;
 
-    private Opname.Vroeg vroeg() { return vroeg = wachtOpVerslag() ? null : new VroegVerstaan(keuzes.vlot()); }
+    /** Bij elke beurt: de server zet zich klaar terwijl jij nog spreekt. */
+    private Opname.Vroeg vroeg() {
+        server.maakSpraakKlaar();
+        return vroeg = wachtOpVerslag() ? null : new VroegVerstaan(keuzes.vlot());
+    }
 
     /** Stuurt een zin al door bij een korte stilte. Hoogstens één keer per opname, want Groq staat er 100 per dag toe. */
     private final class VroegVerstaan implements Opname.Vroeg {
