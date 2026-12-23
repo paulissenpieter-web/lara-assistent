@@ -6,7 +6,7 @@ Android-app voor de assistent, plus de starter voor de server in Termux.
 - `server/starter.py`: start, bewaakt en werkt `assistent.py` bij. Test: `python3 server/test/test_starter.py assistent.py update.pem`
 - `gereedschap/maak_uitgave.py`: maakt de bestanden voor een GitHub-uitgave.
 
-Nieuwe versie: verhoog `code` en `naam` in `versie.properties`, zet de nieuwe `assistent.py` (met hogere `UITGAVE`) in `server/`. Bouw en onderteken de app buiten GitHub en zet alle bestanden uit de map `uitgave` in een nieuwe release. Elke release bevat app en server, want de toestellen lezen `releases/latest/download/`.
+Nieuwe versie: verhoog `code` en `naam` in `versie.properties`, zet de nieuwe `assistent.py` (met hogere `UITGAVE`) in `server/`. Bouw en onderteken de app buiten GitHub en zet de bestanden uit de map `uitgave` als één commit op de tak `uitgave`. Daar lezen de toestellen ze.
 Terug naar een oudere app: bouw de oude code met een hoger nummer, want Android weigert lagere nummers.
 De sleutels staan nooit in dit project.
 
