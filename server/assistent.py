@@ -33,6 +33,7 @@ Opbouw:
 """
 
 import calendar
+import difflib
 import getpass
 import hashlib
 import hmac
@@ -40,9 +41,11 @@ import http.client
 import io
 import ipaddress
 import json
+import math
 import os
 import re
 import secrets
+import select
 import shutil
 import socket
 import sqlite3
@@ -64,7 +67,7 @@ from zoneinfo import ZoneInfo
 
 # ---------------------------------------------------------------- 1. Instellingen
 
-UITGAVE = 13  # het updateprogramma leest deze regel
+UITGAVE = 16  # het updateprogramma leest deze regel
 MAP = Path(__file__).resolve().parent
 DATABASE = Path(os.environ.get("ASSISTENT_DB", MAP / "assistent.db"))
 CLOUD_BESTAND = Path(os.environ.get("ASSISTENT_CLOUD", MAP / "cloud.json"))
@@ -179,6 +182,10 @@ def open_database():
             voorstellen TEXT NOT NULL DEFAULT '[]',
             gemaakt TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS vertrek_gemeld (
+            sleutel TEXT PRIMARY KEY,
+            tijd TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS wachtrij (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             titel TEXT NOT NULL,
@@ -195,6 +202,8 @@ def open_database():
         );
         """
     )
+    verbinding.execute("CREATE TABLE IF NOT EXISTS metingen (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                       "tijd TEXT NOT NULL DEFAULT (datetime('now')), nummer TEXT NOT NULL, stappen TEXT NOT NULL)")
     # Bestaande gegevens van een oudere versie blijven behouden.
     kolommen = [rij["name"] for rij in verbinding.execute("PRAGMA table_info(berichten)")]
     for kolom in ("bron", "melding", "spoor", "bronnen"):
@@ -431,8 +440,23 @@ def aantal_uit_bericht(product, bericht):
     return g[1] if g[1].isdigit() else str(GETALLEN[g[1]])
 
 
+def is_taak_bedoeld(actie):
+    """Zocht de AI een taak op de boodschappenlijst? Dan staat de naam daar niet, en wel bij de open taken."""
+    if not isinstance(actie, dict) or actie.get("soort") != "verwijderen":
+        return None
+    naam = maak_schoon(actie.get("product"), 80)
+    if not naam:
+        return None
+    with db_slot:
+        rij, twijfel = zoek_product(naam)
+    raak = [t for t in lees_taken() if klinkt_als(t["titel"].casefold(), naam.casefold())]
+    return raak[0]["titel"] if not rij and not twijfel and len(raak) == 1 else None
+
+
 def voer_ai_actie_uit(actie, bericht):
     """Extra rem op de AI: verwijderen mag alleen als de gebruiker het product noemde."""
+    if (taak := is_taak_bedoeld(actie)) and not re.search(r"(?i)boodschappen|lijst(je)?\b", bericht):
+        return voer_taak_uit({"soort": "verwijderen", "taak": taak, "wanneer": ""}, bericht, True)
     if isinstance(actie, dict) and actie.get("soort") == "verwijderen":
         product = maak_schoon(actie.get("product"), 80)
         if product and not is_genoemd(product, bericht):
@@ -1526,11 +1550,28 @@ def lees_taken(ook_klaar=False):
     return [dict(r) for r in rijen]
 
 
+def klinkt_als(a, b):
+    """Zijn dit dezelfde woorden, eventueel verkeerd verstaan? "lein" klinkt als "lijn"."""
+    if len(a.split()) != len(b.split()):
+        return False
+    if " " in a:
+        return all(klinkt_als(x, y) for x, y in zip(a.split(), b.split()))
+    return a == b or min(len(a), len(b)) >= 4 and difflib.SequenceMatcher(None, a, b).ratio() >= .74
+
+
+def deel_genoemd(titel, bericht):
+    """Welk deel van de woorden uit deze titel zegt de gebruiker? Van 0 tot 1."""
+    kern = lambda t: [w for w in re.findall(r"\w{2,}", t.casefold()) if w not in KLEINE_WOORDEN | {"voor", "met", "bij", "naar", "taak", "taken"}]
+    woorden, gezegd = kern(titel) or [titel.casefold()], kern(bericht)
+    return sum(any(klinkt_als(w, g) or min(len(w), len(g)) >= 4 and os.path.commonprefix([w, g]) == min(w, g, key=len) for g in gezegd) for w in woorden) / len(woorden)
+
+
 def zoek_taak(naam):
     """Geeft (taak of None, lijst met twijfelgevallen) onder de open taken."""
     taken = lees_taken()
-    exact = [t for t in taken if t["titel"].casefold() == naam.casefold()]
-    if exact:
+    exact = ([t for t in taken if t["titel"].casefold() == naam.casefold()]
+             or [t for t in taken if klinkt_als(t["titel"].casefold(), naam.casefold())])
+    if len(exact) == 1 or exact and exact[0]["titel"].casefold() == naam.casefold():
         return exact[0], []
     woorden = zoekwoorden(naam)
     raak = [t for t in taken if woorden and all(w in t["titel"].casefold() for w in woorden)]
@@ -1566,7 +1607,11 @@ def _voer_taak_uit(actie, bericht, enige, nu):
         elif not uur and uur2:
             dag, uur, _ = lees_wanneer(f"{wanneer} om {uur2}", nu)
         herhaling = herhaling or herhaling2
-    if titel and not is_genoemd(titel, bericht):
+    genoemd = deel_genoemd(titel, bericht) if titel else 0
+    if soort == "verwijderen" and titel and 0 < genoemd < .5 and not (enige and len(zoek_taak(titel)[1]) < 2):
+        # Een gedeeld woord zoals "afspraak" is te weinig om iets weg te doen.
+        return False, f"Niet verwijderd: {titel}. Noem de hele taak als ze weg mag."
+    if titel and not genoemd and not is_genoemd(titel, bericht):
         return False, f"Ik begreep niet goed welke taak je bedoelt ({titel}). Er is niets gewijzigd."
 
     if soort == "nieuw":
@@ -2099,7 +2144,7 @@ bezig_in = 0  # het gesprek waarvoor de AI nu werkt
 
 stop_slot = threading.Lock()
 gestopt = deque(maxlen=50)  # nummers van gestopte berichten
-beurt = {"nummer": "", "gesprek": 0, "vast": True, "verbinding": None}  # wat de AI nu doet
+beurt = {"nummer": "", "gesprek": 0, "vast": True, "verbinding": None, "stroom": "", "tekst": ""}  # wat de AI nu doet; "tekst" is het antwoord tot nu toe
 na_stop = False  # is er net een antwoord afgebroken?
 ollama_proces = None
 
@@ -2239,6 +2284,9 @@ def opdracht_model():
 
 def geef_model_vrij(naam):
     """Haalt een model uit het werkgeheugen."""
+    global warm_tot
+    if naam == MODEL:
+        warm_tot = 0.0
     verzoek = urllib.request.Request(OLLAMA_URL + "/api/generate", headers={"Content-Type": "application/json"},
                                      data=json.dumps({"model": naam, "keep_alive": 0}).encode())
     try:
@@ -2269,28 +2317,33 @@ def herstel_na_uitval():
                        f"werkgeheugen. Ik gebruik nu weer {noem_model(MODEL)}. Stel je laatste vraag gerust opnieuw.", "storing")
 
 
-def vraag_lokaal(tekst, geschiedenis, mag_doorgeven=False, mag_opzoeken=False):
+def vraag_lokaal(tekst, geschiedenis, mag_doorgeven=False, mag_opzoeken=False, kort=False):
     """Vraagt het aan het gekozen model op de telefoon, met MODEL als vangnet."""
     global uitwijk
     model = gekozen_model()
     if model == MODEL or model in DENKMODELLEN:
-        return vraag_ollama(MODEL, tekst, geschiedenis, mag_doorgeven, mag_opzoeken)
+        return vraag_ollama(MODEL, tekst, geschiedenis, mag_doorgeven, mag_opzoeken, kort)
     zet_instelling("model_bezig", model)
     try:
-        return vraag_ollama(model, tekst, geschiedenis, mag_doorgeven, mag_opzoeken)
+        return vraag_ollama(model, tekst, geschiedenis, mag_doorgeven, mag_opzoeken, kort)
     except AIFout as fout:
         print(f"{noem_model(model)}: {fout}", flush=True)
         geef_model_vrij(model)
     finally:
         zet_instelling("model_bezig", "")
     uitwijk = f"{noem_model(model)} lukte niet, dus beantwoord met {noem_model(MODEL)}."
-    return vraag_ollama(MODEL, tekst, geschiedenis, mag_doorgeven, mag_opzoeken)
+    return vraag_ollama(MODEL, tekst, geschiedenis, mag_doorgeven, mag_opzoeken, kort)
 
 
 def lees_ollama(vraag):
     """Stuurt een vraag naar Ollama en geeft de tekst. Kan Gestopt geven."""
     global na_stop
-    vraag = {"think": False, "stream": True, "keep_alive": "30m" if vraag["model"] == MODEL else "10m",
+    begin = time.monotonic()
+    while warm_slot.locked():  # het model wordt net geladen: dat werk heeft deze vraag ook nodig
+        controleer_stop()
+        time.sleep(.05)
+    meet(laden=time.monotonic() - begin)
+    vraag = {"think": False, "stream": True, "keep_alive": blijf_geladen() if vraag["model"] == MODEL else "10m",
              "options": {"temperature": 0.1, "num_ctx": 6144, "num_predict": 800}, **vraag}
     try:
         try:
@@ -2331,11 +2384,18 @@ def _lees_ollama(vraag, wachttijd):
             if "error" in deel:
                 raise AIFout("De AI gaf een fout. Probeer het opnieuw.")
             inhoud += deel["message"]["content"]
-            klaar = klaar or bool(deel.get("done"))
+            if beurt["stroom"]:
+                beurt["tekst"] = deel_antwoord(inhoud, beurt["stroom"])
+            if deel.get("done"):
+                klaar = True
+                meet(laden=deel.get("load_duration", 0) / 1e9, lezen=deel.get("prompt_eval_duration", 0) / 1e9,
+                     schrijven=deel.get("eval_duration", 0) / 1e9, woorddelen=deel.get("eval_count", 0))
         controleer_stop()
         if not klaar:
             raise ConnectionError("antwoord afgebroken")
         na_stop = False
+        if vraag["model"] == MODEL:
+            zet_warm()
         return inhoud
     except Gestopt:
         na_stop = True
@@ -2349,6 +2409,28 @@ def _lees_ollama(vraag, wachttijd):
     finally:
         beurt["verbinding"] = None
         verbinding.close()
+
+
+def deel_antwoord(inhoud, soort):
+    """Wat er al getoond en voorgelezen mag worden terwijl het model nog schrijft.
+
+    Alleen bij een gewone vraag. Daar voert het programma niets uit, dus kan een half antwoord geen kwaad."""
+    if soort == "denker":
+        klaar = inhoud.rpartition("\n")[0]
+        return "" if "<think" in klaar and "</think>" not in klaar else maak_gewoon(klaar)
+    g = re.match(r'\s*\{\s*"bedoeling"\s*:\s*"vraag"\s*,\s*(?:"acties"\s*:\s*\[\s*\]\s*,\s*)?"antwoord"\s*:\s*"((?:[^"\\]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*)', inhoud)
+    if not g:
+        return ""
+    tekst = json.loads(f'"{g[1]}"', strict=False)
+    return re.sub("[\ud800-\udfff]", "", tekst).lstrip()
+
+
+def maak_gewoon(inhoud):
+    """Het denkmodel schrijft sommen soms als LaTeX: maak daar gewone tekst van."""
+    inhoud = re.sub(r"(?s)^.*</think>", "", inhoud)
+    inhoud = re.sub(r"\\(?:text|boxed)\{((?:[^{}]|\{[^{}]*\})*)\}", r"\1", re.sub(r"\\boxed\{(.*)\}", r"\1", inhoud))
+    inhoud = re.sub(r"\\[\[\]()]|\*\*", "", inhoud.replace("{,}", ",").replace("\\times", "×"))
+    return re.sub(r"\n[ \t]*(\n[ \t]*)+", "\n\n", inhoud).strip()
 
 
 SYSTEEM_DENKER = """Je bent de persoonlijke assistent van de gebruiker. Antwoord altijd in het Nederlands, duidelijk en niet te lang.
@@ -2365,23 +2447,29 @@ def vraag_denker(model, tekst, geschiedenis):
     berichten.append({"role": "user", "content": f"{tekst}\n\n(Antwoord in het Nederlands.)"})
     geef_model_vrij(MODEL)  # nooit twee modellen samen in het werkgeheugen
     zet_instelling("model_bezig", model)
+    beurt["stroom"] = beurt["stroom"] and "denker"
     try:
         inhoud = lees_ollama({"model": model, "messages": berichten, "think": True, "keep_alive": 0,
                               "options": {"temperature": 0.5, "num_ctx": 6144, "num_predict": 3000}})
     finally:
         zet_instelling("model_bezig", "")
-    inhoud = re.sub(r"(?s)^.*</think>", "", inhoud)
-    # Het model schrijft sommen soms als LaTeX: maak daar gewone tekst van.
-    inhoud = re.sub(r"\\(?:text|boxed)\{((?:[^{}]|\{[^{}]*\})*)\}", r"\1", re.sub(r"\\boxed\{(.*)\}", r"\1", inhoud))
-    inhoud = re.sub(r"\\[\[\]()]|\*\*", "", inhoud.replace("{,}", ",").replace("\\times", "×"))
-    inhoud = re.sub(r"\n[ \t]*(\n[ \t]*)+", "\n\n", inhoud).strip()
+    inhoud = maak_gewoon(inhoud)
     if not inhoud:
         raise AIFout("Het denkmodel gaf geen antwoord.")
     return inhoud
 
 
-def vraag_ollama(model, tekst, geschiedenis, mag_doorgeven, mag_opzoeken=False):
-    """Kan AgendaVraag geven, en met mag_doorgeven TeMoeilijk."""
+def vaste_instructies(mag_doorgeven, mag_opzoeken, feiten):
+    """Het begin van elke vraag. Ollama onthoudt dit stuk, dus wat verandert staat zo ver mogelijk achteraan."""
+    return (systeem() + SYSTEEM_AGENDA + SYSTEEM_GEHEUGEN + (SYSTEEM_KEUZE if mag_doorgeven else "") + (SYSTEEM_INTERNET if mag_opzoeken else "")
+            + "\n\nHet geheugen nu, wat de gebruiker over zichzelf vertelde (\"ik\" is de gebruiker):\n" + feiten)
+
+
+def vraag_ollama(model, tekst, geschiedenis, mag_doorgeven, mag_opzoeken=False, kort=False):
+    """Kan AgendaVraag geven, en met mag_doorgeven TeMoeilijk. Met kort=True zegt het model alleen dat het een gewone vraag is."""
+    if mag_doorgeven:
+        # Hier kiest het model vooral wie antwoordt. Daarvoor volstaat het begin van de laatste berichten.
+        geschiedenis = [{**b, "tekst": b["tekst"][:240]} for b in geschiedenis[-4:]]
     # Per bedoeling een eigen vorm. Zo is de AI bij "agenda" en "moeilijk" meteen klaar en
     # hoeven we de verbinding niet af te breken: daar kan Ollama op blijven hangen.
     def alleen(bedoeling, **velden):
@@ -2389,7 +2477,10 @@ def vraag_ollama(model, tekst, geschiedenis, mag_doorgeven, mag_opzoeken=False):
         return {"type": "object", "properties": velden, "required": list(velden)}
 
     vorm = {"anyOf": [
-        ANTWOORDVORM, alleen("agenda", zoek={"type": "string"}), alleen("agenda_wijzigen"),
+        # Alleen de velden die we gebruiken: elk woord minder scheelt wachttijd.
+        alleen("vraag", **({} if kort else {"antwoord": {"type": "string"}})),
+        alleen("wijzigen", acties=ANTWOORDVORM["properties"]["acties"]),
+        alleen("agenda", zoek={"type": "string"}), alleen("agenda_wijzigen"),
         alleen("taken", acties={"type": "array", "minItems": 1, "items": {
             "type": "object",
             "properties": {"soort": {"type": "string", "enum": list(TAAK_SOORTEN)},
@@ -2413,9 +2504,7 @@ def vraag_ollama(model, tekst, geschiedenis, mag_doorgeven, mag_opzoeken=False):
     inhoud = lees_ollama({
         "model": model,
         "messages": maak_berichten(
-            systeem() + SYSTEEM_AGENDA + SYSTEEM_GEHEUGEN + (SYSTEEM_KEUZE if mag_doorgeven else "") + (SYSTEEM_INTERNET if mag_opzoeken else "")
-            + "\n\nHet geheugen nu, wat de gebruiker over zichzelf vertelde (\"ik\" is de gebruiker):\n" + feiten,
-            tekst, geschiedenis,
+            vaste_instructies(mag_doorgeven, mag_opzoeken, feiten), tekst, geschiedenis,
             f"Open taken: {open_taken}\n",
         ),
         "format": vorm,
@@ -2658,10 +2747,14 @@ def vraag_ai(tekst, geschiedenis, keuze="auto"):
         melding = "Er is geen cloudmodel ingesteld, dus lokaal beantwoord." if keuze == "cloud" else ""
         return (*vraag_lokaal(tekst, geschiedenis, mag_opzoeken=opzoeken), "lokaal", melding)
     lokaal = None
+    if keuze == "cloud":
+        beurt["stroom"] = ""  # het antwoord van de telefoon is hier maar een tussenstap
     try:
-        lokaal = vraag_lokaal(tekst, geschiedenis, True, opzoeken)
-        if keuze == "auto":
+        # Kan er niets uit het geheugen in het antwoord zitten, dan hoeft de telefoon het ook niet te schrijven.
+        lokaal = vraag_lokaal(tekst, geschiedenis, True, opzoeken, keuze == "cloud" and (geheugen_mag_mee() or not lees_feiten()))
+        if keuze == "auto" or lokaal[0] and all(isinstance(a, dict) and is_genoemd(str(a.get("product") or ""), tekst) for a in lokaal[0]):
             return (*lokaal, "lokaal", "")
+        lokaal = lokaal if lokaal[1] else None
     except TeMoeilijk:
         if re.search(EIGEN_AGENDA, tekst.casefold()):
             raise AgendaVraag("agenda", "") from None  # agendavragen blijven altijd lokaal
@@ -2673,7 +2766,11 @@ def vraag_ai(tekst, geschiedenis, keuze="auto"):
     if not melding:
         try:
             apart = "zonder je geheugen" if lees_feiten() and not geheugen_mag_mee() else ""
-            return (*wacht_op(lambda: vraag_cloud(cloud, tekst, geschiedenis)), "cloud", apart)
+            begin = time.monotonic()
+            try:
+                return (*wacht_op(lambda: vraag_cloud(cloud, tekst, geschiedenis)), "cloud", apart)
+            finally:
+                meet(cloud=time.monotonic() - begin)
         except Gestopt:
             raise
         except Exception as fout:  # geen internet, foute sleutel, storing...
@@ -2706,14 +2803,15 @@ def toon_uitslagen(uitslagen):
     return "\n".join(dict.fromkeys(("✓ " if u["ok"] else "⚠ ") + u["tekst"] for u in uitslagen))
 
 
-def verwerk_bericht(tekst, keuze="auto", gesprek=HOME, nummer=""):
+def verwerk_bericht(tekst, keuze="auto", gesprek=HOME, nummer="", spraak=None):
     """Beantwoordt een bericht in dit gesprek. Geeft het antwoord zoals het bewaard is."""
     global uitwijk, bezig_in
     lopend.gesprek = gesprek
+    meting.stap, begin = dict(spraak or {}), time.monotonic()
     with ai_slot:
         uitwijk, bezig_in = "", gesprek
         with stop_slot:
-            beurt.update(nummer=nummer or secrets.token_hex(6), gesprek=gesprek, vast=False, verbinding=None)
+            beurt.update(nummer=nummer or secrets.token_hex(6), gesprek=gesprek, vast=False, verbinding=None, stroom="", tekst="")
         try:
             _verwerk_bericht(tekst, keuze)
             antwoord = next((b for b in reversed(lees_berichten(5)) if b["rol"] in ("assistent", "fout")), None)
@@ -2721,11 +2819,15 @@ def verwerk_bericht(tekst, keuze="auto", gesprek=HOME, nummer=""):
                 antwoord["melding"] = uitwijk
                 with db_slot, db:
                     db.execute("UPDATE berichten SET melding = ? WHERE id = ?", (uitwijk, antwoord["id"]))
+            if antwoord and antwoord["bron"] != "gestopt":
+                meet(bron=antwoord["bron"], server=time.monotonic() - begin)
+                bewaar_meting(nummer, meting.stap)
             return antwoord
         finally:
+            meting.stap = None
             bezig_in = 0
             with stop_slot:
-                beurt.update(nummer="", gesprek=0, vast=True)
+                beurt.update(nummer="", gesprek=0, vast=True, stroom="", tekst="")
 
 
 ONGEDAAN_VRAAG = re.compile(r"(?i)\W*((nee|neen|stop|oei|sorry|fout)\b\W*)*((maak|draai|zet) )?((dat|dit|het|alles|de laatste( actie| wijziging)?) )?"
@@ -2770,6 +2872,9 @@ def _verwerk_bericht(tekst, keuze):
         return
     if NAAM_VRAAG.fullmatch(tekst):
         bewaar_bericht("assistent", f"Ik ben {lees_naam()}, je persoonlijke assistent.", "lokaal")
+        return
+    if VERTREK_VRAAG.fullmatch(tekst):
+        bewaar_bericht("assistent", antwoord_vertrek(), "agenda")
         return
     if verslag_in_gesprek(tekst):
         return
@@ -2822,7 +2927,16 @@ def _beantwoord(tekst, keuze, vorige, terug, begrepen):
         else {**b, "tekst": "(Van een website:) " + b["tekst"][:400]} if b["bron"] == "internet" else b for b in geschiedenis
     ]
     try:
-        acties, antwoord, bron, melding = vraag_ai(tekst, geschiedenis, keuze)
+        if vlug := vlugge_opdracht(tekst):
+            soort, wat = vlug
+            meet(weg="meteen")
+            if soort not in ("lijst", "antwoord"):
+                raise AgendaVraag(soort, "", wat)
+            acties, antwoord, bron, melding = wat if soort == "lijst" else [], wat if soort == "antwoord" else "", "lokaal", ""
+        else:
+            # Bij een verbetering komt er nog tekst voor het antwoord: dan niet vooraf voorlezen.
+            beurt["stroom"] = "" if terug or begrepen else "vraag"
+            acties, antwoord, bron, melding = vraag_ai(tekst, geschiedenis, keuze)
         controleer_stop(vast=True)
     except AgendaVraag as vraag:
         if vraag.soort == "opzoeken":
@@ -2857,6 +2971,256 @@ def _beantwoord(tekst, keuze, vorige, terug, begrepen):
         bewaar("assistent", toon_uitslagen(uitslagen), bron, melding, spoor)
     else:
         bewaar("assistent", antwoord or "Daar heb ik geen antwoord op.", bron, melding)
+
+
+# --- Meteen uitvoeren ---
+# Een paar zinnen zijn zo duidelijk dat er geen AI nodig is: "zet melk op de lijst", "wat staat er
+# morgen in mijn agenda?". Bij de minste twijfel geeft vlugge_opdracht() None en leest de AI de zin.
+# Het uitvoeren zelf, met alle controles en ongedaan maken, is hetzelfde als bij de AI.
+
+VLUG_AANLOOP = re.compile(r"(?i)^(?:(?:hallo|hey|hoi|dag|ok[eé]?|en|lara|alsjeblieft)\b\W*)*(?:(?:kun|kan|wil|zou) (?:je|jij) (?:(?:me|mij|voor mij|eens|even|alsjeblieft) )*)?")
+VLUG_STAART = re.compile(r"(?i)(?:\W+(?:alsjeblieft|alstublieft|aub|dank je|bedankt|graag))*\W*$")
+VLUG_LIJST = r"(?:de|mijn|het|ons|onze) (?:boodschappen ?)?lijst(?:je)?"
+VLUG_ZET = (re.compile(rf"(?:zet|schrijf|plaats|noteer) (.+?) (?:er ?bij )?op {VLUG_LIJST}(?: (?:zetten|schrijven))?"),
+            re.compile(rf"(?:voeg )?(.+?) toe(?:voegen)? aan {VLUG_LIJST}(?: toevoegen)?"),
+            re.compile(rf"(.+?) op {VLUG_LIJST} (?:zetten|schrijven)"))
+VLUG_WEG = (re.compile(rf"(?:haal|schrap|verwijder|doe) (.+?) (?:van|uit) {VLUG_LIJST}(?: af)?"),
+            re.compile(rf"(.+?) (?:van|uit) {VLUG_LIJST} (?:halen|schrappen|verwijderen)"))
+VLUG_MATEN = {"liter": "liter", "l": "liter", "kilo": "kg", "kg": "kg", "gram": "gram", "g": "gram", "pak": "pak", "pakken": "pakken",
+              "pakje": "pakje", "pakjes": "pakjes", "doos": "doos", "dozen": "dozen", "fles": "fles", "flessen": "flessen", "blik": "blik",
+              "blikken": "blikken", "blikjes": "blikjes", "bak": "bak", "bakken": "bakken", "zak": "zak", "zakken": "zakken", "zakjes": "zakjes",
+              "pot": "pot", "potten": "potten", "potje": "potje", "potjes": "potjes", "stuks": "stuks", "rollen": "rollen"}
+# Staat een van deze woorden bij een product, dan leest de AI de zin.
+VLUG_TWIJFEL = set("alles alle allemaal iets dingen spullen ingrediënten ingredienten nodig voor om dat die dit deze ze hem haar ook niet geen of met "
+                   "zonder als want in op aan van bij uit tot over weer terug opnieuw zelfde meer minder half halve anderhalve anderhalf paar beetje "
+                   "genoeg nog maar taak taken herinnering afspraak agenda boodschappen lijst lijstje vandaag morgen overmorgen rest laatste eerste is "
+                   "heb heeft moet wil ik je we er al wat hoeveel".split()) | set(DAGEN)
+VLUG_GERECHT = re.compile(r"lasagne|spaghetti|pasta |chili|stoofvlees|stoverij|carbonade|pannenkoek|wafel|taart|cake|tiramisu|moussaka|paella|risotto|quiche|"
+                          r"curry|schotel|soep|salade|pizza|hutspot|stoemp|waterzooi|vol-au-vent|couscous|ontbijt|feest|bbq|barbecue|gerecht|recept|maaltijd|menu")
+VLUG_DAG = rf"(?:(?:op )?(?:vandaag|morgen|overmorgen|vanavond|vanmiddag|vannamiddag|deze week|volgende week|dit weekend|het weekend|{'|'.join(DAGEN)}))"
+VLUG_AGENDA = re.compile(rf"(?:wat (?:staat er|staat|heb ik) {VLUG_DAG} (?:in|op) (?:mijn|de) (?:agenda|planning)|wat (?:staat er|heb ik) (?:in|op) (?:mijn|de) (?:agenda|planning)(?: voor)? {VLUG_DAG}"
+                         rf"|(?:toon|geef|open) (?:me )?(?:mijn|de) (?:agenda|planning)(?: van| voor)? {VLUG_DAG})")
+VLUG_TAKEN = re.compile(r"welke (?:open )?taken (?:heb ik|staan er|staan)(?: er)?(?: nog)?(?: open)?|wat zijn mijn (?:open )?taken|(?:toon|geef|lees) (?:me )?mijn (?:open )?(?:taken|herinneringen)(?: voor)?")
+VLUG_WELKE = re.compile(rf"wat staat er(?: nog| allemaal| nu)* op {VLUG_LIJST}|(?:toon|geef|lees) (?:me )?{VLUG_LIJST}(?: voor)?")
+VLUG_HERINNER = re.compile(rf"herinner (?:me|mij) (?:er )?((?:{VLUG_DAG}(?: (?:om|rond) .+?)?|over .+?)) aan (.+)")
+
+
+VLUG_TAAK_WEG = re.compile(r"(?:verwijder|schrap|wis) (?:(?:de |mijn )?(?:taak|taken|tak|herinnering) (.+)|(.+?) (?:uit|van) (?:de|mijn) (?:taken|takenlijst|herinneringen))")
+VLUG_ZON = re.compile(r"(?:hoe laat|wanneer) (?:gaat|komt|is) (?:de zon ?|het zons?)?(?:(vandaag|morgen|overmorgen) )?(op|onder|zonsondergang|zonsopgang|ondergang|opgang)(?: (vandaag|morgen|overmorgen))?")
+
+
+def zon(dag, op):
+    """Het uur van zonsopgang of zonsondergang in het midden van België, zelf berekend. In heel het land scheelt het hooguit enkele minuten."""
+    breedte, lengte = math.radians(50.85), 4.35
+    n = dag.timetuple().tm_yday + (6 if op else 18) / 24
+    g = 2 * math.pi / 365.25 * (n - 1)
+    helling = (.006918 - .399912 * math.cos(g) + .070257 * math.sin(g) - .006758 * math.cos(2 * g) + .000907 * math.sin(2 * g)
+               - .002697 * math.cos(3 * g) + .00148 * math.sin(3 * g))
+    verschil = 229.18 * (.000075 + .001868 * math.cos(g) - .032077 * math.sin(g) - .014615 * math.cos(2 * g) - .040849 * math.sin(2 * g))
+    hoek = math.degrees(math.acos(math.cos(math.radians(90.833)) / (math.cos(breedte) * math.cos(helling)) - math.tan(breedte) * math.tan(helling)))
+    minuten = 720 - 4 * (lengte + (hoek if op else -hoek)) - verschil  # in UTC
+    return lokaal(datetime(dag.year, dag.month, dag.day) + timedelta(minutes=round(minuten)))
+
+
+def _vlug_producten(tekst, met_aantal):
+    """"twee liter melk en brood" wordt [("melk", "2 liter"), ("brood", "")]. None bij twijfel."""
+    uit = []
+    for deel in re.split(r"\s*,\s*(?:en )?| en ", tekst):
+        woorden, aantal, maat = deel.split(), "", ""
+        if met_aantal and len(woorden) > 1 and (woorden[0].isdigit() or woorden[0] in GETALLEN):
+            aantal = str(getal(woorden.pop(0)))
+            if len(woorden) > 1 and woorden[0] in VLUG_MATEN:
+                maat = VLUG_MATEN[woorden.pop(0)]
+        while len(woorden) > 1 and woorden[0] in ("de", "het", "een", "'n"):
+            woorden.pop(0)
+        product = " ".join(woorden)
+        if (not 1 <= len(woorden) <= 3 or not re.fullmatch(r"[^\W\d_][^\W\d_'’ -]*(?:[-' ’][^\W\d_]+)*", product)
+                or VLUG_TWIJFEL & set(woorden) or VLUG_GERECHT.search(product + " ") or any(w in GETALLEN or w in VLUG_MATEN for w in woorden)):
+            return None
+        # "een brood" is gewoon brood, "een liter melk" is wel 1 liter.
+        uit.append((product, f"{aantal} {maat}".strip() if maat or aantal not in ("", "1") else ""))
+    return uit
+
+
+def vlugge_opdracht(tekst):
+    """Geeft (soort, wat) voor een zin die geen AI nodig heeft, anders None.
+
+    soort is "lijst" (wat = acties), "antwoord" (wat = tekst) of een soort van AgendaVraag (wat = acties)."""
+    t = re.sub(r"\s+", " ", tekst).strip().casefold()
+    t = VLUG_STAART.sub("", VLUG_AANLOOP.sub("", t))
+    if not t or len(t) > 160 or re.search(r"[.!?;:](?=\s)", t):
+        return None  # leeg, of meer dan een zin
+    for soort, patronen in (("verwijderen", VLUG_WEG), ("toevoegen", VLUG_ZET)):
+        for patroon in patronen:
+            if g := patroon.fullmatch(t):
+                producten = _vlug_producten(g[1], soort == "toevoegen")
+                if producten is None:
+                    return None
+                return "lijst", [{"soort": soort, "product": p, "hoeveelheid": h} for p, h in producten]
+    if g := VLUG_TAAK_WEG.fullmatch(t):
+        taken, acties = [x["titel"] for x in lees_taken()], []
+        hele = g[1] or g[2]
+        for deel in [hele] if any(klinkt_als(x.casefold(), hele) for x in taken) else re.split(r"\s*,\s*(?:en )?| en ", hele):
+            deel = re.sub(r"^(?:(?:de|het|mijn) )?(?:taak )?", "", deel)
+            raak = [x for x in taken if x.casefold() == deel] or [x for x in taken if klinkt_als(x.casefold(), deel)]
+            if len(raak) != 1 or raak[0] in [a["taak"] for a in acties]:
+                return None  # niet zeker welke: de AI leest de zin
+            acties.append({"soort": "verwijderen", "taak": raak[0], "wanneer": ""})
+        return "taken", acties
+    if g := VLUG_ZON.fullmatch(t):
+        woord, op = g[1] or g[3] or "", g[2].endswith("op") or g[2].endswith("opgang")
+        dag = date.today() + timedelta(days={"morgen": 1, "overmorgen": 2}.get(woord, 0))
+        return "antwoord", f"De zon {'komt' if op else 'gaat'} {woord or 'vandaag'} rond {zon(dag, op):%H:%M} {'op' if op else 'onder'}. Dat is berekend voor het midden van België."
+    if VLUG_AGENDA.fullmatch(t):
+        return "agenda", []
+    if VLUG_TAKEN.fullmatch(t):
+        return "taken_vraag", []
+    if VLUG_WELKE.fullmatch(t):
+        namen = [met_hoeveelheid(i["product"], i["hoeveelheid"]) for i in lees_lijst() if not i["afgevinkt"]]
+        return "antwoord", "Je lijst is leeg." if not namen else "Op je lijst: " + ", ".join(namen) + "."
+    if g := VLUG_HERINNER.fullmatch(t):
+        wanneer, taak = g[1], g[2]
+        dag, uur, _ = lees_wanneer(wanneer, datetime.now())
+        if dag and uur and len(taak.split()) <= 6 and not re.search(r"\b(en|om|dat|als|vandaag|morgen|overmorgen|uur|elke|iedere)\b|\d", taak):
+            return "taken", [{"soort": "nieuw", "taak": re.sub(r"^(de|het|een) ", "", taak), "wanneer": wanneer}]
+        return None
+    nu = datetime.now()
+    if re.fullmatch(r"hoe laat is het(?: nu)?", t):
+        return "antwoord", f"Het is {nu:%H:%M}."
+    if re.fullmatch(r"(?:welke dag|welke datum|de hoeveelste|de hoeveelste dag) (?:is het|zijn we)(?: vandaag)?", t):
+        return "antwoord", f"Het is {DAGEN[nu.weekday()]} {nu.day} {MAANDEN[nu.month - 1]}."
+    return None
+
+
+# --- Snelheid ---
+# Per beurt bewaren we hoelang elke stap duurde, zonder tekst. Te zien bij Instellingen.
+
+METINGEN = 200  # zoveel beurten bewaren we
+GELDIGE_METING = {"luisteren", "opschrijven", "antwoord", "eerste_woord"}  # wat de pagina mag aanvullen, in seconden
+meting = threading.local()  # .stap = de meting van de beurt in deze thread
+
+
+def meet(**stappen):
+    """Telt seconden (of bewaart een tekst) bij de beurt die nu loopt."""
+    stap = getattr(meting, "stap", None)
+    if stap is not None:
+        for naam, waarde in stappen.items():
+            stap[naam] = round(stap.get(naam, 0) + waarde, 2) if isinstance(waarde, (int, float)) else waarde
+
+
+def bewaar_meting(nummer, stap):
+    with db_slot, db:
+        db.execute("INSERT INTO metingen (nummer, stappen) VALUES (?, ?)", (nummer, json.dumps(stap)))
+        db.execute("DELETE FROM metingen WHERE id <= (SELECT MAX(id) FROM metingen) - ?", (METINGEN,))
+
+
+def vul_meting_aan(nummer, waarden):
+    """De pagina weet als enige hoelang jij echt moest wachten."""
+    extra = {n: round(float(w), 2) for n, w in waarden.items() if n in GELDIGE_METING and 0 <= float(w) < 1000}
+    with db_slot, db:
+        rij = db.execute("SELECT id, stappen FROM metingen WHERE nummer = ? ORDER BY id DESC LIMIT 1", (nummer,)).fetchone() if nummer else None
+        if rij:
+            db.execute("UPDATE metingen SET stappen = ? WHERE id = ?", (json.dumps({**json.loads(rij["stappen"]), **extra}), rij["id"]))
+
+
+def lees_metingen(aantal=30):
+    with db_slot:
+        rijen = db.execute("SELECT datetime(tijd, 'localtime') AS tijd, stappen FROM metingen ORDER BY id DESC LIMIT ?", (aantal,)).fetchall()
+    return [{"tijd": r["tijd"], **json.loads(r["stappen"])} for r in rijen]
+
+
+def vrij_geheugen():
+    """Vrij werkgeheugen in MB, of 0 als het toestel dat niet zegt."""
+    try:
+        return int(re.search(r"MemAvailable:\s+(\d+)", Path("/proc/meminfo").read_text())[1]) // 1024
+    except (OSError, TypeError, ValueError):
+        return 0
+
+
+def toon_snelheid():
+    try:
+        rekenkern = re.search(r"system_info:.*", (SPRAAK_MAP / "spraak.log").read_text(errors="replace"))
+    except OSError:
+        rekenkern = None
+    return {"spraak_probleem": spraak_reden if time.monotonic() < spraak_pauze else "", "metingen": lees_metingen(), "vrij": vrij_geheugen(), "uitgave": UITGAVE, "model": noem_model(gekozen_model()),
+            "spraakmodel": lees_spraak()[1].name if lees_spraak() else "", "rekenkern": rekenkern[0][:400] if rekenkern else ""}
+
+
+# --- Klaarhouden ---
+# Het model laden en de vaste instructies lezen duurt lang. Dat doen we vooraf, als je de pagina opent
+# of de microfoon gebruikt, en we houden het daarna een tijd klaar.
+
+KLAARHOUDEN = {"30": "30 minuten", "120": "2 uur", "altijd": "Altijd"}
+KRAP = 1500  # MB; is er minder vrij, dan geven we het werkgeheugen sneller terug
+warm_slot = threading.Lock()  # bezet terwijl het model vooraf geladen wordt; een echte vraag wacht daarop
+warm_verbinding = None
+warm_tot = 0.0  # tot wanneer het model zeker nog geladen is
+
+
+def lees_klaarhouden():
+    keuze = lees_instelling("klaarhouden", "30")
+    return keuze if keuze in KLAARHOUDEN else "30"
+
+
+def blijf_geladen():
+    """De keep_alive voor Ollama: hoelang het model klaar blijft staan."""
+    keuze = lees_klaarhouden()
+    return "30m" if 0 < vrij_geheugen() < KRAP else -1 if keuze == "altijd" else keuze + "m"
+
+
+def stop_opwarmen():
+    if warm_verbinding:
+        verbreek(warm_verbinding)
+
+
+def warm_ai_op():
+    """Laadt het model en laat het de vaste instructies lezen, tenzij het al klaar is of bezig is."""
+    global warm_verbinding
+    if gekozen_model() not in (MODEL, *DENKMODELLEN) or time.monotonic() < warm_tot or ai_slot.locked() or not warm_slot.acquire(blocking=False):
+        return
+    try:
+        vraag = {"model": MODEL, "think": False, "stream": False, "keep_alive": blijf_geladen(),
+                 "options": {"temperature": 0.1, "num_ctx": 6144, "num_predict": 1},
+                 "messages": [{"role": "system", "content": vaste_instructies(lees_cloud() is not None, internet_aan(), "")}, {"role": "user", "content": "hallo"}]}
+        adres = urllib.parse.urlsplit(OLLAMA_URL)
+        verbinding = http.client.HTTPConnection(adres.hostname, adres.port or 80, timeout=AI_WACHTTIJD)
+        try:
+            verbinding.connect()
+            warm_verbinding = verbinding
+            verbinding.request("POST", "/api/chat", json.dumps(vraag).encode(), {"Content-Type": "application/json"})
+            antwoord = verbinding.getresponse()
+            antwoord.read()
+            if antwoord.status == 200:
+                zet_warm()
+        finally:
+            warm_verbinding = None
+            verbinding.close()
+    except (OSError, http.client.HTTPException):
+        pass  # onderbroken omdat jij spreekt, of Ollama draait nog niet: de volgende vraag laadt het model zelf
+    finally:
+        warm_slot.release()
+
+
+def zet_warm():
+    """Het model is net gebruikt. Vlak voor het vervalt, mag het opnieuw klaargezet worden."""
+    global warm_tot
+    blijf = blijf_geladen()
+    warm_tot = time.monotonic() + (3600 if blijf == -1 else int(blijf[:-1]) * 60 - 120)
+
+
+def zet_klaar(toestel=""):
+    """Alles klaarzetten voor een gesprek. Mag vaak opgeroepen worden."""
+    if not spraak_via_cloud() or blijft_hier(toestel):
+        maak_spraak_klaar()
+    warm_ai_op()
+
+
+def klaar_lus():
+    """Staat klaarhouden op Altijd, dan zetten we alles ook zonder jou opnieuw klaar."""
+    while True:
+        if lees_klaarhouden() == "altijd":
+            zet_klaar()
+        time.sleep(300)
 
 
 # --- Opzoeken op internet ---
@@ -2904,7 +3268,7 @@ ZOEK_OP = re.compile(
 ZOEK_ACHTER = re.compile(rf"(?is)\W*{BELEEFD}(?:zoek\s+)?(.*?)\W+(?:(?:op|via) (?:het )?(?:internet|web|google)(?: (?:op|opzoeken|zoeken))?|opzoeken)\W*")
 ZOEK_OM = re.compile(rf"(?is)\W*{BELEEFD}zoek\s+(.+?)\s+(?:(?:eens|even|voor mij)\s+)*op\W*")  # "zoek de openingsuren van de bib op"
 VERWIJST = re.compile(r"(?i)\W*(dat|dit|het|deze|die)?\W*(eens|even|maar|voor mij|op|na|alsjeblieft|aub|\W)*")
-PLAATS_NODIG = r"\b(weer|weerbericht|regen\w*|regent|sneeuw\w*|temperatuur|graden|zonnig|onweer|in de buurt|dichtstbijzijnde|dichtst|dichtbij|hier)\b"
+PLAATS_NODIG = r"\b(zonsondergang|zonsopgang|zon (?:morgen |vandaag )?(?:op|onder)|weer|weerbericht|regen\w*|regent|sneeuw\w*|temperatuur|graden|zonnig|onweer|in de buurt|dichtstbijzijnde|dichtst|dichtbij|hier)\b"
 EIGEN_ZAKEN = r"\bmijn (agenda|planning|afspra\w+|lesrooster|taken|herinneringen|verslag\w*|geheugen|lijst\w*|boodschappen\w*)\b"
 
 
@@ -3035,7 +3399,9 @@ def vat_samen(vraag, stukjes, keuze):
     if cloud and not waarom_niet_cloud(cloud, vraag):
         euro, gelukt = kosten(cloud, 8000, MAX_CLOUD_UIT), 0
         try:
+            begin = time.monotonic()
             uit, tokens_in, tokens_uit = wacht_op(lambda: roep_cloud(cloud, berichten, WEB_VORM, 1500))
+            meet(cloud=time.monotonic() - begin)
             euro, gelukt = kosten(cloud, tokens_in, tokens_uit), 1
             return (*ontleed_web(uit, len(stukjes)), cloud["aanbieder"].capitalize())
         except (CloudFout, ValueError, KeyError, TypeError, AttributeError) as fout:
@@ -3063,7 +3429,9 @@ def zoek_antwoord(tekst, zoek, keuze):
                              "Je vaste gemeente kun je invullen bij Instellingen."), "", "", []
     melding = f'gezocht naar "{vraag}"'
     try:
+        begin = time.monotonic()
         stukjes = wacht_op(lambda: zoek_op_web(vraag))
+        meet(zoeken=time.monotonic() - begin)
         if not stukjes:
             return "assistent", "Daar vond ik niets over op internet.", "internet", melding, []
         antwoord, nummers, wie = vat_samen(tekst, stukjes, keuze)
@@ -3095,6 +3463,370 @@ def stel_zoeksleutel_in():
     db = open_database()
     zet_instelling("internet", "1")
     print("Gelukt! De sleutel staat alleen op deze telefoon. Opzoeken staat nu aan, herstarten hoeft niet.")
+
+
+# --- Op tijd vertrekken ---
+# De app op je telefoon stuurt af en toe je locatie. Dit deel zoekt de eerstvolgende afspraak met een adres,
+# vraagt TomTom hoe lang je rijdt met het verkeer van dat moment, en waarschuwt voor je moet vertrekken.
+# Naar TomTom gaan alleen je locatie, op ongeveer 100 meter afgerond, en het adres. Nooit de titel van de
+# afspraak. Je locatie wordt niet bewaard: alleen de laatste twee staan in het werkgeheugen.
+# Staat uit tot je het aanzet. Gratis sleutel instellen:  assistent sleutel tomtom
+
+ROUTE_BESTAND = Path(os.environ.get("ASSISTENT_ROUTE", MAP / "route.json"))
+ROUTE_URL = os.environ.get("ASSISTENT_ROUTEURL", "https://api.tomtom.com")
+ROUTE_WACHTTIJD = 10
+MAX_ROUTEVRAGEN = 300  # per dag, zodat een fout nooit de gratis 20.000 per maand opgebruikt
+VERTREK_VOORUIT = timedelta(hours=12)
+LOCATIE_GELDIG = timedelta(minutes=90)  # daarna weten we niet meer waar je bent
+METING_GELDIG = timedelta(minutes=5)  # ouder dan dit nemen we een meting van de app niet aan
+MAX_ONNAUWKEURIG = 2000  # meter
+APP_PAUZE = 600  # seconden; in slaapstand laat Android de app niet vaker kijken
+MELDING_GELDIG = timedelta(minutes=20)  # zo lang kan de app een waarschuwing nog ophalen
+ER_AL = 0.3  # km
+ONLINE = re.compile(r"(?i)https?://|\b(online|teams|zoom|google meet|skype|webex|telefonisch|videocall|thuis)\b")
+BINNEN = re.compile(r"(?i)\W*(lokaal|klas(lokaal)?|zaal|leraarskamer|refter|turnzaal|bureau|vergaderzaal|aula|blok|verdieping)\b[^,]{0,25}")
+VERTREK_VRAAG = re.compile(r"(?i)\W*(?:(?:hallo|hey|lara|en|ok[eé]?)\W+)*(?:wanneer|hoe laat|om hoe laat) (?:moet|zou|kan|mag) ik (?:(?:best|dan|nu|ten laatste|uiterlijk|hier|thuis) )*(?:vertrekken|weg|doorrijden|weggaan)\W*"
+                           r"|\W*(?:(?:hallo|hey|lara|en|ok[eé]?)\W+)*hoe lang (?:is het|moet ik|doe ik er\w*)(?: nog)? (?:rijden|over)(?: (?:naar|tot) (?:mijn|de) (?:volgende )?afspraak)?\W*")
+
+vertrek_slot = threading.Lock()
+locaties = []  # de laatste twee: (tijdstip, breedte, lengte)
+adres_geheugen = {}  # plaats -> (breedte, lengte, precies) of None als het adres niet gevonden is
+ritten = {}  # per afspraak het laatste resultaat van de routedienst
+route_teller = [None, 0]
+route_fout = ""
+app_gezien = None  # wanneer de app voor het laatst keek
+vertrek_melding = None  # (tijdstip, melding) voor de app
+vertrek_gepland = None  # de waarschuwing die eraan komt, zodat de app ze ook zonder verbinding kan tonen
+
+
+class RouteFout(Exception):
+    """Fout bij de routedienst, met een tekst voor de gebruiker."""
+
+
+def lees_routesleutel():
+    try:
+        return str(json.loads(ROUTE_BESTAND.read_text(encoding="utf-8"))["sleutel"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return ""
+
+
+def vertrek_aan():
+    return lees_instelling("vertrek") == "1" and bool(lees_routesleutel())
+
+
+def lees_minuten(naam, standaard):
+    try:
+        return max(0, min(int(lees_instelling(naam, str(standaard))), 120))
+    except ValueError:
+        return standaard
+
+
+def vraag_route(pad, sleutel="", **velden):
+    """Een vraag aan TomTom. De sleutel staat in het adres, dus het adres komt nooit in een foutmelding."""
+    vandaag = date.today()
+    if route_teller[0] != vandaag:
+        route_teller[:] = [vandaag, 0]
+    if route_teller[1] >= MAX_ROUTEVRAGEN:
+        raise RouteFout("Ik heb vandaag al te vaak een rijtijd gevraagd. Morgen kan het weer.")
+    route_teller[1] += 1
+    adres = f"{ROUTE_URL}{pad}?{urllib.parse.urlencode({**velden, 'key': sleutel or lees_routesleutel()})}"
+    try:
+        with urllib.request.urlopen(urllib.request.Request(adres, headers={"User-Agent": "assistent/1.0"}), timeout=ROUTE_WACHTTIJD) as antwoord:
+            return json.loads(antwoord.read(2_000_000))
+    except urllib.error.HTTPError as fout:
+        if fout.code in (401, 403):
+            tekst = "De sleutel van TomTom werkt niet. Stel hem opnieuw in met: assistent sleutel tomtom"
+        elif fout.code == 429:
+            tekst = "TomTom laat nu geen nieuwe vragen toe. Ik probeer het later opnieuw."
+        else:
+            tekst = f"TomTom gaf een fout ({fout.code})."
+        raise RouteFout(tekst) from None
+    except (OSError, http.client.HTTPException):
+        raise RouteFout("Ik kan de routedienst niet bereiken.") from None
+    except ValueError:
+        raise RouteFout("De routedienst gaf een onleesbaar antwoord.") from None
+
+
+def lijkt_adres(plaats):
+    """Laat online afspraken en lokalen vallen, zodat die niet naar de routedienst gaan."""
+    plaats = plaats.strip()
+    return bool(len(plaats) > 2 and not ONLINE.search(plaats) and not BINNEN.fullmatch(plaats)
+                and re.search(r"[^\W\d_]{2}", plaats))
+
+
+def zoek_adres(plaats):
+    """(breedte, lengte, precies) van een adres, of None. Blijft in het werkgeheugen tot de assistent herstart."""
+    if plaats in adres_geheugen:
+        return adres_geheugen[plaats]
+    delen = [d.strip() for d in re.split(r"[,\n;]", plaats) if d.strip()]
+    vanaf = next((i for i, d in enumerate(delen) if re.search(r"[^\W\d_]{3}.*\d", d)), 0)
+    gevonden = None
+    # Staat er een naam voor het adres ("Janssens, Dorpsstraat 5, Gent"), dan eerst zonder die naam.
+    for poging in dict.fromkeys([", ".join(delen[vanaf:]), ", ".join(delen)]):
+        r = vraag_route(f"/search/2/geocode/{urllib.parse.quote(poging, safe='')}.json", countrySet="BE,NL,LU,FR,DE", limit=1, language="nl-NL")
+        try:
+            beste = (r.get("results") or [None])[0]
+            if beste and float((beste.get("matchConfidence") or {}).get("score", 0)) >= 0.6:
+                gevonden = (float(beste["position"]["lat"]), float(beste["position"]["lon"]), beste.get("type") != "Geography")
+                break
+        except (KeyError, TypeError, ValueError, AttributeError):
+            raise RouteFout("De routedienst gaf een onleesbaar antwoord.") from None
+    adres_geheugen[plaats] = gevonden
+    return gevonden
+
+
+def afstand(a, b):
+    """Kilometer in vogelvlucht."""
+    x = math.radians(b[1] - a[1]) * math.cos(math.radians((a[0] + b[0]) / 2))
+    return 6371 * math.hypot(x, math.radians(b[0] - a[0]))
+
+
+def vraag_rijtijd(van, naar, aankomst=None):
+    """Minuten rijden, met het verkeer van nu of met het verkeer dat rond 'aankomst' verwacht wordt."""
+    extra = {"arriveAt": aankomst.astimezone().isoformat(timespec="seconds")} if aankomst else {}
+    r = vraag_route(f"/routing/1/calculateRoute/{van[0]:.3f},{van[1]:.3f}:{naar[0]:.5f},{naar[1]:.5f}/json",
+                    traffic="true", travelMode="car", routeType="fastest", **extra)
+    try:
+        s = r["routes"][0]["summary"]
+        return math.ceil(int(s["travelTimeInSeconds"]) / 60), round(int(s.get("trafficDelayInSeconds", 0)) / 60)
+    except (KeyError, IndexError, TypeError, ValueError):
+        raise RouteFout("De routedienst vond geen route.") from None
+
+
+def komende_ritten(nu):
+    """De eerstvolgende afspraak met een adres, en wat daarmee overlapt. Wat erna komt, telt pas als deze begonnen is:
+    dan vertrek je immers van daar."""
+    grens = nu.isoformat(" ", "minutes")
+    alle = [a for a in zoek_afspraken(nu.date(), (nu + VERTREK_VOORUIT).date())
+            if not a["heledag"] and a["begin"] > grens and datetime.fromisoformat(a["begin"]) - nu <= VERTREK_VOORUIT and lijkt_adres(a["plaats"])]
+    return [a for a in alle if a["begin"] <= alle[0]["begin"] or a["begin"] < alle[0]["einde"]][:3]
+
+
+def zet_locatie(nu, breedte, lengte):
+    if not (math.isfinite(breedte) and math.isfinite(lengte) and -90 <= breedte <= 90 and -180 <= lengte <= 180):
+        raise ValueError
+    with vertrek_slot:
+        locaties[:] = [*locaties[-1:], (nu, breedte, lengte)]
+
+
+def onderweg_naar(doel):
+    """Ben je al aan het rijden, in de richting van de afspraak? Dan is waarschuwen zinloos."""
+    if len(locaties) < 2 or locaties[1][0] - locaties[0][0] > timedelta(minutes=30):
+        return False
+    vorige, laatste = locaties[0][1:], locaties[1][1:]
+    return afstand(vorige, laatste) > 1 and afstand(vorige, doel) - afstand(laatste, doel) > 0.7
+
+
+def bereken_rit(a, nu):
+    """Rekent uit wanneer je moet vertrekken. Geeft None als dat niet kan, of als je er al bent.
+    'ver' betekent: nog zo lang tijd dat we de routedienst niet hoeven te vragen."""
+    doel = zoek_adres(a["plaats"])
+    if not doel or not locaties:
+        return None
+    hier = locaties[-1][1:]
+    km = afstand(hier, doel)
+    if km < ER_AL:
+        return None
+    aankomst = datetime.fromisoformat(a["begin"]) - timedelta(minutes=lees_minuten("vertrek_marge", 5))
+    ruim = aankomst - timedelta(minutes=km * 1.4 / 40 * 60 + 10)  # zelfs met trage wegen kun je dan nog vertrekken
+    vorig = ritten.get(afspraak_sleutel(a))
+    if vorig and nu - vorig["gevraagd"] < timedelta(minutes=2) and afstand(vorig["hier"], hier) < 0.5:
+        return vorig
+    verwacht = vorig["minuten"] if vorig else km * 1.3
+    straks = aankomst - timedelta(minutes=verwacht) - nu > timedelta(minutes=45)
+    rit = {"gevraagd": nu, "hier": hier, "ruim": ruim, "precies": doel[2], "schatting": False, "file": 0, "aankomst": aankomst}
+    try:
+        rit["minuten"], rit["file"] = vraag_rijtijd(hier, doel, aankomst if straks else None)
+    except RouteFout as fout:
+        # Zonder routedienst liever een ruwe schatting dan geen waarschuwing.
+        rit.update(minuten=math.ceil(km * 1.3 / 50 * 60 + 5), schatting=True, fout=str(fout))
+    rit["vertrek"] = aankomst - timedelta(minutes=rit["minuten"])
+    ritten[afspraak_sleutel(a)] = rit
+    return rit
+
+
+def noem_rit(rit):
+    if rit["schatting"]:
+        return f"Het is ruwweg {rit['minuten']} minuten rijden. Dat is een schatting zonder files, want de routedienst antwoordt niet."
+    zin = f"Het is ongeveer {rit['minuten']} minuten rijden"
+    if rit["file"] >= 3:
+        zin += f", waarvan {rit['file']} door drukte"
+    return zin + "." + ("" if rit["precies"] else " Ik ken alleen de gemeente, dus reken wat extra.")
+
+
+def maak_waarschuwing(a, rit, nu):
+    """(titel, uitleg) van de waarschuwing op het tijdstip 'nu'."""
+    over = round((rit["vertrek"] - nu).total_seconds() / 60)
+    if over >= 1:
+        kop = f"Je moet over {over} {'minuut' if over == 1 else 'minuten'} vertrekken"
+    elif over > -3:
+        kop = "Je moet nu vertrekken"
+    else:
+        te_laat = round((nu + timedelta(minutes=rit["minuten"]) - datetime.fromisoformat(a["begin"])).total_seconds() / 60)
+        kop = "Je moet nu vertrekken" + (f", je komt ongeveer {te_laat} {'minuut' if te_laat == 1 else 'minuten'} te laat" if te_laat > 0 else "")
+    return kop, f"{a['titel']} begint om {a['begin'][11:]}. {noem_rit(rit)}"
+
+
+def maak_melding(a, rit, nu):
+    """Wat de app toont en voorleest. Het nummer hangt aan de afspraak en haar beginuur, dus herrekenen geeft geen tweede melding.
+    Voorgelezen wordt geen naam of adres: er kan iemand meerijden."""
+    kop, uitleg = maak_waarschuwing(a, rit, nu)
+    return {"id": hashlib.sha256(f"{afspraak_sleutel(a)}|vooraf".encode()).hexdigest()[:16], "titel": kop, "tekst": uitleg,
+            "spreek": f"{kop} naar je afspraak van {a['begin'][11:]}. " + ("" if rit["schatting"] else f"Het is ongeveer {rit['minuten']} minuten rijden.")}
+
+
+def al_gemeld(a):
+    with db_slot:
+        return bool(db.execute("SELECT 1 FROM vertrek_gemeld WHERE sleutel = ?", (afspraak_sleutel(a),)).fetchone())
+
+
+def kijk_vertrek(nu=None):
+    """Kijkt of je bijna moet vertrekken. Geeft het aantal seconden tot de volgende keer."""
+    global vertrek_melding, vertrek_gepland, route_fout
+    nu = nu or datetime.now()
+    voor = timedelta(minutes=lees_minuten("vertrek_voor", 15))
+    with vertrek_slot:
+        vertrek_gepland = None
+        kandidaten = komende_ritten(nu)
+        if not kandidaten:
+            ritten.clear()
+            return 3600
+        wacht = timedelta(minutes=30)
+        if not locaties or nu - locaties[-1][0] > LOCATIE_GELDIG:
+            return 600
+        for a in kandidaten:
+            sleutel = afspraak_sleutel(a)
+            if al_gemeld(a):
+                continue
+            try:
+                doel = zoek_adres(a["plaats"])
+            except RouteFout as fout:
+                route_fout = str(fout)
+                wacht = min(wacht, timedelta(minutes=5))
+                continue
+            if not doel:
+                continue
+            km = afstand(locaties[-1][1:], doel)
+            rust = datetime.fromisoformat(a["begin"]) - timedelta(minutes=km * 1.4 / 40 * 60 + 10 + lees_minuten("vertrek_marge", 5)) - voor - nu
+            if rust > timedelta(minutes=5):  # nog ruim tijd, ook op trage wegen: geen rijtijd nodig
+                wacht = min(wacht, rust)
+                continue
+            if onderweg_naar(doel[:2]):
+                wacht = min(wacht, timedelta(minutes=5))
+                continue
+            rit = bereken_rit(a, nu)
+            if not rit:
+                continue
+            route_fout = rit.get("fout", "")
+            rest = rit["vertrek"] - voor - nu
+            if rest > timedelta(minutes=1):
+                wacht = min(wacht, rest, max(timedelta(minutes=3), rest / 2))
+                om = rit["vertrek"] - voor
+                if not vertrek_gepland or om < vertrek_gepland[0]:
+                    vertrek_gepland = (om, maak_melding(a, rit, om))
+                continue
+            kop, uitleg = maak_waarschuwing(a, rit, nu)
+            with db_slot, db:
+                db.execute("INSERT OR IGNORE INTO vertrek_gemeld (sleutel, tijd) VALUES (?, ?)", (sleutel, nu.isoformat(" ", "minutes")))
+                db.execute("DELETE FROM vertrek_gemeld WHERE tijd < ?", ((nu - timedelta(days=7)).isoformat(" ", "minutes"),))
+                db.execute("INSERT INTO berichten (rol, tekst, bron) VALUES ('herinnering', ?, 'agenda')", (f"🚗 {kop}. {uitleg}",))
+                # Kijkt de app niet mee, dan via ntfy, als dat aanstaat.
+                if lees_meldingen() and (not app_gezien or nu - app_gezien > timedelta(minutes=10)):
+                    db.execute("INSERT INTO wachtrij (titel) VALUES (?)", (f"{kop}: {a['titel']}",))
+            vertrek_melding = (nu, maak_melding(a, rit, nu))
+        return max(60, int(wacht.total_seconds()))
+
+
+def app_kijkt(gegevens):
+    """De app vraagt eerst zonder locatie of ze moet meten. Met een locatie hoort ze of je moet vertrekken,
+    welke waarschuwing eraan komt en over hoeveel seconden ze opnieuw moet kijken."""
+    global app_gezien
+    uit = {"aan": False, "locatie_nodig": False, "volgende": 6 * 3600, "melding": None, "gepland": None}
+    if not vertrek_aan():
+        return uit
+    nu = datetime.now()
+    app_gezien = nu
+    if gegevens.get("lat") is not None:
+        tijd = datetime.fromisoformat(str(gegevens["tijd"]).replace("Z", "+00:00"))
+        tijd = tijd.astimezone().replace(tzinfo=None) if tijd.tzinfo else tijd
+        if abs(nu - tijd) <= METING_GELDIG and 0 <= float(gegevens["nauwkeurig"]) <= MAX_ONNAUWKEURIG:
+            zet_locatie(min(nu, tijd), float(gegevens["lat"]), float(gegevens["lon"]))
+    uit.update(aan=True, volgende=max(APP_PAUZE, kijk_vertrek(nu)))
+    with vertrek_slot:
+        uit["locatie_nodig"] = (not locaties or nu - locaties[-1][0] > METING_GELDIG) and any(
+            not al_gemeld(a) and adres_geheugen.get(a["plaats"], True) for a in komende_ritten(nu))
+        if vertrek_melding and nu - vertrek_melding[0] <= MELDING_GELDIG:
+            uit["melding"] = vertrek_melding[1]
+        if vertrek_gepland:
+            uit["gepland"] = {"om": vertrek_gepland[0].astimezone().isoformat(timespec="seconds"), **vertrek_gepland[1]}
+    return uit
+
+
+def antwoord_vertrek():
+    """Voor de vraag "wanneer moet ik vertrekken?"."""
+    if not vertrek_aan():
+        return "Rijtijden staan nog uit. Zet ze aan bij Instellingen, bij Op tijd vertrekken."
+    nu = datetime.now()
+    with vertrek_slot:
+        kandidaten = komende_ritten(nu)
+        if not kandidaten:
+            return "Ik zie de komende twaalf uur geen afspraak met een adres in je agenda."
+        a = kandidaten[0]
+        if not locaties or nu - locaties[-1][0] > LOCATIE_GELDIG:
+            return f"Je volgende afspraak met een adres is {a['titel']} om {a['begin'][11:]}, maar ik weet nu niet waar je bent. Staat de locatie aan in de app?"
+        try:
+            doel = zoek_adres(a["plaats"])
+            if not doel:
+                return f"Ik vind het adres van {a['titel']} niet: {a['plaats']}. Zet straat, nummer en gemeente bij de afspraak in je agenda."
+            rit = bereken_rit(a, nu)
+        except RouteFout as fout:
+            return str(fout)
+        if not rit:
+            return f"Je bent al bij {a['titel']}, om {a['begin'][11:]}."
+        if rit["vertrek"] <= nu:
+            kop, uitleg = maak_waarschuwing(a, rit, nu)
+            return f"{kop}. {uitleg}"
+        marge = lees_minuten("vertrek_marge", 5)
+        return f"Vertrek ten laatste om {rit['vertrek']:%H:%M} naar {a['titel']}, om {a['begin'][11:]}. {noem_rit(rit)}" + (f" Ik reken {marge} minuten extra." if marge else "")
+
+
+def vertrek_lus():
+    """Vangnet als de app even niet kijkt: de laatste locatie blijft dan nog een tijd bruikbaar."""
+    volgende = 0
+    while True:
+        try:
+            if time.monotonic() >= volgende and vertrek_aan():
+                volgende = time.monotonic() + min(kijk_vertrek(), 300)
+        except Exception as fout:  # deze lus mag nooit stoppen
+            print(f"Vertrek: {type(fout).__name__}", flush=True)
+            volgende = time.monotonic() + 300
+        time.sleep(20)
+
+
+def stand_vertrek():
+    return {"aan": lees_instelling("vertrek") == "1", "sleutel": bool(lees_routesleutel()), "fout": route_fout,
+            "voor": lees_minuten("vertrek_voor", 15), "marge": lees_minuten("vertrek_marge", 5),
+            "locatie": locaties[-1][0].strftime("%H:%M") if locaties else ""}
+
+
+def stel_routesleutel_in():
+    """Opdracht 'assistent sleutel tomtom': vraagt de sleutel, test hem en bewaart hem hier."""
+    print("Plak je sleutel van TomTom en druk op Enter.")
+    print("Je ziet niets verschijnen, dat is normaal.")
+    sleutel = getpass.getpass("Sleutel: ").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{16,200}", sleutel):
+        sys.exit("Dat is geen geldige sleutel. Er is niets gewijzigd.")
+    print("Even testen met de Grote Markt in Brussel...")
+    try:
+        r = vraag_route("/search/2/geocode/Grote%20Markt%201%2C%201000%20Brussel.json", sleutel, countrySet="BE", limit=1)
+        punt = r["results"][0]["position"]
+        vraag_route(f"/routing/1/calculateRoute/50.836,4.336:{punt['lat']},{punt['lon']}/json", sleutel, traffic="true")
+    except RouteFout as fout:
+        sys.exit(f"Niet gelukt: {fout} Er is niets gewijzigd.")
+    except (KeyError, IndexError, TypeError):
+        sys.exit("Niet gelukt: TomTom gaf een onverwacht antwoord. Er is niets gewijzigd.")
+    schrijf_geheim(ROUTE_BESTAND, {"sleutel": sleutel})
+    print("Gelukt! De sleutel staat alleen op deze telefoon. Zet Op tijd vertrekken nu aan bij Instellingen.")
 
 
 # --- Verslagen ---
@@ -3520,13 +4252,61 @@ SPRAAK_HINT = ("Zet melk, choco en wc-papier op de boodschappenlijst. Haal de bo
 # Bij stilte of ruis verzint het model soms ondertitels.
 VERZONNEN = re.compile(r"(?i)ondertitel|amara\.org|tv gelderland|bedankt voor het kijken|^\W*$")
 spraak_slot = threading.Lock()
-SPRAAK_RUST = 5 * 60  # seconden zonder spraak, daarna geven we het werkgeheugen weer vrij
+SPRAAK_RUST = 5 * 60  # seconden zonder spraak, daarna geven we het werkgeheugen weer vrij; langer als er genoeg is
 spraak_beheer = threading.Lock()
 spraak_proces, spraak_gebruikt = None, 0.0
 
 
 class SpraakFout(Exception):
     pass
+
+
+class Afgebroken(Exception):
+    """De pagina wacht niet meer op deze opname, want je sprak verder."""
+
+
+# --- Spraak via de cloud ---
+# Staat dit aan, dan zet Groq je opname om naar tekst: dat gaat veel sneller dan op de telefoon.
+# Een verslag blijft altijd hier, net als alles op een toestel waar je Lokaal koos.
+
+spraak_reden = ""  # waarom de cloud de laatste keer niet lukte
+spraak_pauze = 0.0  # tot wanneer we de cloud overslaan, na een fout of als het gratis deel op is
+alleen_hier = {}  # per toestel: tot wanneer opnames hier blijven, want er wordt een verslag ingesproken
+laatste_spraak = {}  # per toestel: (wanneer, tekst, meting) van de laatste opname
+
+
+def spraak_via_cloud(gevraagd=False):
+    """De cloudinstellingen als spraak nu via de cloud mag en kan, anders None. Bij "vlot bellen" vraagt de app er zelf om."""
+    cloud = lees_cloud() if (gevraagd or lees_instelling("spraak_cloud", "1") == "1") and time.monotonic() >= spraak_pauze else None
+    return cloud if cloud and CLOUD_AANBIEDERS[cloud["aanbieder"]].get("spraak") else None
+
+
+def lokale_toestellen():
+    return json.loads(lees_instelling("spraak_lokaal", "[]"))
+
+
+def merk_toestel(toestel, gegevens):
+    """De pagina zegt voor elke opname of ze op de telefoon moet blijven."""
+    if "verslag" in gegevens:
+        alleen_hier[toestel] = time.monotonic() + 180 if gegevens["verslag"] else 0
+    if "lokaal" in gegevens and bool(gegevens["lokaal"]) != (toestel in lokale_toestellen()):
+        over = [t for t in lokale_toestellen() if t != toestel]
+        zet_instelling("spraak_lokaal", json.dumps((over + [toestel] if gegevens["lokaal"] else over)[-MAX_TOESTELLEN:]))
+
+
+def waarom_telefoon(toestel):
+    """Waarom Groq deze opname niet deed. Voor de metingen bij Instellingen."""
+    if verslag_verwacht() or time.monotonic() < alleen_hier.get(toestel, 0):
+        return "verslag"
+    if toestel in lokale_toestellen():
+        return "Lokaal gekozen"
+    if not lees_cloud():
+        return "geen sleutel van Groq"
+    return spraak_reden if time.monotonic() < spraak_pauze else "schakelaar staat uit"
+
+
+def blijft_hier(toestel):
+    return verslag_verwacht() or time.monotonic() < alleen_hier.get(toestel, 0) or toestel in lokale_toestellen()
 
 
 def lees_spraak():
@@ -3592,7 +4372,9 @@ def spraak_lus():
     while True:
         time.sleep(20)
         with spraak_slot, spraak_beheer:  # nooit stoppen midden in een opname
-            if time.monotonic() - spraak_gebruikt > SPRAAK_RUST:
+            ruim = vrij_geheugen() > KRAP and not spraak_via_cloud()
+            rust = SPRAAK_RUST if not ruim else float("inf") if lees_klaarhouden() == "altijd" else int(lees_klaarhouden()) * 60
+            if time.monotonic() - spraak_gebruikt > rust:
                 stop_spraak_proces()
 
 
@@ -3620,36 +4402,62 @@ def formulier(velden, opname):
 
 
 def herken_cloud(cloud, opname):
-    """Vlot bellen: laat de aanbieder luisteren. Alleen als de app daar per opname om vraagt.
+    """Laat de aanbieder luisteren. Geeft None als het niet lukt: dan luistert de telefoon zelf.
 
-    Namen uit je agenda of geheugen sturen we niet mee. Geeft None als het niet lukt."""
+    Namen uit je agenda of geheugen sturen we niet mee."""
+    global spraak_pauze, spraak_reden
     adres = CLOUD_AANBIEDERS[cloud["aanbieder"]].get("spraak")
     if not adres:
         return None
     inhoud, soort = formulier({"model": "whisper-large-v3-turbo", "language": "nl", "response_format": "json", "temperature": "0"}, opname)
     try:
         with urllib.request.urlopen(urllib.request.Request(adres, data=inhoud, headers={
-                "Content-Type": soort, "Authorization": f"Bearer {cloud['sleutel']}", "User-Agent": "assistent/1.0"}), timeout=12) as antwoord:
+                "Content-Type": soort, "Authorization": f"Bearer {cloud['sleutel']}", "User-Agent": "assistent/1.0"}),
+                timeout=6 + len(opname) / 320000) as antwoord:
             return maak_leesbaar(json.load(antwoord)["text"])
     except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError) as fout:
-        print(f"Vlotte spraak lukte niet ({type(fout).__name__}), lokaal herkend.", flush=True)
+        # Even overslaan, anders wacht je bij elke zin opnieuw op dezelfde fout.
+        wacht, status = 120, getattr(fout, "code", 0)
+        if status == 429:
+            try:
+                wacht = min(3600, max(10, float(fout.headers.get("Retry-After") or 60)))
+            except ValueError:
+                wacht = 60
+        elif status in (401, 403):
+            wacht = 3600
+        spraak_pauze = time.monotonic() + wacht
+        spraak_reden = ("gratis deel van Groq is even op" if status == 429 else "Groq weigert de sleutel" if status in (401, 403)
+                        else f"Groq gaf fout {status}" if status else "Groq antwoordde niet op tijd" if "imed out" in str(fout) else "Groq niet bereikbaar")
+        print(f"Spraak via de cloud lukte niet ({status or type(fout).__name__}). De telefoon doet het zelf, {wacht:.0f} seconden lang.", flush=True)
         return None
 
 
-def herken(opname):
-    """Zet een opname om naar tekst, op de telefoon zelf."""
+def herken(opname, weg=lambda: False):
+    """Zet een opname om naar tekst, op de telefoon zelf. Geeft Afgebroken zodra weg() waar is."""
     duur = meet_opname(opname)
     velden = {"language": "nl", "response_format": "json", "temperature": "0", "no_timestamps": "true",
               "prompt": SPRAAK_HINT + (eigen_woorden() if db else ""), "suppress_nst": "true",
               # Korte opnames hoeven niet met 30 seconden stilte aangevuld te worden: veel sneller.
               "audio_ctx": str(audio_venster(duur))}
     inhoud, soort = formulier(velden, opname)
-    verzoek = urllib.request.Request(f"http://127.0.0.1:{SPRAAK_POORT}/inference", data=inhoud, headers={"Content-Type": soort})
+    while not spraak_slot.acquire(timeout=.1):
+        if weg():
+            raise Afgebroken
+    verbinding = http.client.HTTPConnection("127.0.0.1", SPRAAK_POORT, timeout=SPRAAK_WACHTTIJD)
     try:
-        with spraak_slot, urllib.request.urlopen(verzoek, timeout=SPRAAK_WACHTTIJD) as antwoord:
-            tekst = json.loads(antwoord.read())["text"]
+        verbinding.request("POST", "/inference", inhoud, {"Content-Type": soort})
+        einde = time.monotonic() + SPRAAK_WACHTTIJD
+        while not select.select([verbinding.sock], [], [], .1)[0]:
+            if weg():
+                raise Afgebroken  # de verbinding sluiten doet whisper-server ophouden
+            if time.monotonic() > einde:
+                raise OSError("te laat")
+        tekst = json.loads(verbinding.getresponse().read())["text"]
     except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
         raise SpraakFout("De spraakherkenning antwoordt niet. Herstart de assistent in Termux.") from None
+    finally:
+        verbinding.close()
+        spraak_slot.release()
     return maak_leesbaar(tekst)
 
 
@@ -3683,7 +4491,7 @@ def eigen_woorden():
 
 def audio_venster(duur):
     """Hoeveel van de 30 seconden het model bekijkt (1500 = alles). 0 betekent alles."""
-    return 0 if duur > 20 else max(640, int(duur * 50) + 192)
+    return 0 if duur > 20 else max(512, int(duur * 50) + 128)
 
 
 def download(link, doel, controle="", naam=""):
@@ -4115,6 +4923,11 @@ class Pagina(BaseHTTPRequestHandler):
             except (ValueError, KeyError):
                 return self.stuur(400, {"fout": "Ongeldige periode"})
             self.stuur(200, agenda_tussen(van, tot))
+        elif self.path.split("?")[0] == "/api/tussen":
+            vraag = urllib.parse.parse_qs(self.path.partition("?")[2])
+            self.stuur(200, self.wacht_op_tekst(vraag.get("nummer", [""])[0], vraag.get("vanaf", ["0"])[0]))
+        elif self.path == "/api/snelheid":
+            self.stuur(200, toon_snelheid())
         elif self.path == "/api/verslagen":
             self.stuur(200, toon_verslagen())
         elif self.path.split("?")[0] == "/api/stand":
@@ -4158,8 +4971,9 @@ class Pagina(BaseHTTPRequestHandler):
                     gegevens["bekijk"] = gesprek
                 elif not bestaat_gesprek(gesprek):
                     return self.stuur(200, {**stand(gegevens), "fout": "Dit gesprek is verwijderd."})
-                antwoord = verwerk_bericht(tekst, keuze if keuze in MODELKEUZES else "auto", gesprek,
-                                           str(gegevens.get("nummer", ""))[:40])
+                wanneer, gezegd, stap = laatste_spraak.pop(code_afdruk(self.code())[:16], (0, "", None))
+                antwoord = verwerk_bericht(tekst, keuze if keuze in MODELKEUZES else "auto", gesprek, str(gegevens.get("nummer", ""))[:40],
+                                           stap if gezegd == tekst and time.monotonic() - wanneer < 60 else None)
                 return self.stuur(200, {**stand(gegevens), "fout": "", "gesprek": gesprek, "antwoord": antwoord})
             elif self.path == "/api/verslag":
                 tekst, nummer = str(gegevens.get("tekst", "")).strip()[:MAX_VERSLAG], int(gegevens.get("id") or 0)
@@ -4188,6 +5002,14 @@ class Pagina(BaseHTTPRequestHandler):
             elif self.path == "/api/internet":
                 zet_instelling("internet", "1" if gegevens["aan"] else "0")
                 zet_instelling("zoekplaats", maak_schoon(gegevens["plaats"], 60))
+            elif self.path == "/api/vertrek":
+                return self.stuur(200, app_kijkt(gegevens))
+            elif self.path == "/api/vertrek-instellen":
+                zet_instelling("vertrek", "1" if gegevens["aan"] else "0")
+                zet_instelling("vertrek_voor", str(int(gegevens["voor"])))
+                zet_instelling("vertrek_marge", str(int(gegevens["marge"])))
+                if not gegevens["aan"]:
+                    locaties.clear()
             elif self.path == "/api/naam":
                 return self.stuur(200, {"fout": zet_naam(gegevens["naam"]), **stand(gegevens)})
             elif self.path == "/api/stop":
@@ -4243,7 +5065,18 @@ class Pagina(BaseHTTPRequestHandler):
             elif self.path == "/api/melding-test":
                 return self.stuur(200, {**stand(gegevens), "fout": stuur_melding("Dit is een test van je assistent")})
             elif self.path == "/api/spraak-klaar":
-                threading.Thread(target=maak_spraak_klaar, daemon=True).start()
+                merk_toestel(code_afdruk(self.code())[:16], gegevens)
+                threading.Thread(target=zet_klaar, args=(code_afdruk(self.code())[:16],), daemon=True).start()
+                return self.stuur(200, {})
+            elif self.path == "/api/meting":
+                vul_meting_aan(str(gegevens["nummer"])[:40], gegevens)
+                return self.stuur(200, {})
+            elif self.path == "/api/snelheid":
+                if gegevens.get("klaarhouden") in KLAARHOUDEN:
+                    zet_instelling("klaarhouden", gegevens["klaarhouden"])
+                if "spraak_cloud" in gegevens:
+                    zet_instelling("spraak_cloud", "1" if gegevens["spraak_cloud"] else "0")
+                threading.Thread(target=zet_klaar, daemon=True).start()
             elif self.path == "/api/agenda-bijwerken":
                 werk_alles_bij()
             elif self.path == "/api/lokaal-model":
@@ -4287,6 +5120,27 @@ class Pagina(BaseHTTPRequestHandler):
             fout = controleer_wachtwoord(wachtwoord, self.client_address[0])
         self.stuur(200, {"fout": fout}, code=None if fout else meld_toestel_aan())
 
+    def wacht_op_tekst(self, nummer, vanaf):
+        """Wacht tot er meer dan 'vanaf' tekens van dit antwoord zijn, hoogstens 10 seconden."""
+        vanaf, einde, gezien = int(vanaf) if vanaf.isdigit() else 0, time.monotonic() + 10, False
+        while time.monotonic() < einde:
+            with stop_slot:
+                mijn, tekst = bool(nummer) and beurt["nummer"] == nummer, beurt["tekst"]
+            if gezien and not mijn:
+                return {"tekst": "", "klaar": True}  # het volledige antwoord staat bij /api/bericht
+            if mijn and len(tekst) > vanaf:
+                return {"tekst": tekst, "klaar": False}
+            gezien = gezien or mijn
+            time.sleep(.05)
+        return {"tekst": "", "klaar": False}
+
+    def is_weg(self):
+        """Verbrak de pagina de verbinding?"""
+        try:
+            return bool(select.select([self.connection], [], [], 0)[0]) and not self.connection.recv(1, socket.MSG_PEEK)
+        except OSError:
+            return True
+
     def neem_opname_aan(self):
         # Een vreemde website mag dit type niet zomaar sturen, net zoals bij JSON.
         if self.headers.get_content_type() != "audio/wav":
@@ -4298,24 +5152,36 @@ class Pagina(BaseHTTPRequestHandler):
         if not 44 < lengte <= (MAX_OPNAME + 5) * 32000 + 44:
             return self.stuur(413, {"fout": "Opname te lang of leeg"})
         opname = self.rfile.read(lengte)
-        # Alleen bij "vlot bellen" in de app. Een verslag blijft altijd op de telefoon.
-        cloud = lees_cloud() if self.headers.get("X-Vlot") == "1" and not verslag_verwacht() else None
-        if cloud:
-            try:
-                meet_opname(opname)
-                tekst = herken_cloud(cloud, opname)
-            except SpraakFout as fout:
-                return self.stuur(200, {"tekst": "", "fout": str(fout)})
-            if tekst is not None:
-                return self.stuur(200, {"tekst": tekst, "fout": "", "via": "cloud"})
-        if not lees_spraak():
-            return self.stuur(200, {"tekst": "", "fout": "De spraakherkenning is nog niet geïnstalleerd."})
-        if not maak_spraak_klaar():
-            return self.stuur(200, {"tekst": "", "fout": "De spraakherkenning start niet. Zie spraak/spraak.log."})
+        toestel = code_afdruk(self.code())[:16]
+        cloud = None if blijft_hier(toestel) else spraak_via_cloud(self.headers.get("X-Vlot") == "1")
+        stap, begin, tekst = {}, time.monotonic(), None
         try:
-            self.stuur(200, {"tekst": herken(opname), "fout": ""})
+            stap["opname"] = round(meet_opname(opname), 1)
+            if cloud:
+                tekst = herken_cloud(cloud, opname)
+                stap["verstaan_door"] = "Groq"
+                if tekst is None:
+                    stap["groq_mislukt"] = round(time.monotonic() - begin, 2)
+            if tekst is None:
+                if not lees_spraak():
+                    return self.stuur(200, {"tekst": "", "fout": "De spraakherkenning is nog niet geïnstalleerd."})
+                laden = time.monotonic()
+                if not maak_spraak_klaar():
+                    return self.stuur(200, {"tekst": "", "fout": "De spraakherkenning start niet. Zie spraak/spraak.log."})
+                stap.update(verstaan_door="telefoon", spraak_laden=round(time.monotonic() - laden, 2), waarom=waarom_telefoon(toestel))
+                stop_opwarmen()  # anders vechten het verstaan en het laden van de AI om dezelfde rekenkracht
+                tekst = herken(opname, self.is_weg)
+                threading.Thread(target=warm_ai_op, daemon=True).start()
         except SpraakFout as fout:
-            self.stuur(200, {"tekst": "", "fout": str(fout)})
+            return self.stuur(200, {"tekst": "", "fout": str(fout)})
+        except Afgebroken:
+            self.close_connection = True
+            return None
+        stap["verstaan"] = round(time.monotonic() - begin - stap.get("spraak_laden", 0) - stap.get("groq_mislukt", 0), 2)
+        laatste_spraak[toestel] = (time.monotonic(), tekst, stap)
+        # "klaar": deze zin is duidelijk af, dus de pagina hoeft niet langer op stilte te wachten.
+        klaar = bool(tekst) and (tekst.endswith("?") or vlugge_opdracht(tekst) is not None)
+        self.stuur(200, {"tekst": tekst, "fout": "", "klaar": klaar, **({"via": "cloud"} if stap["verstaan_door"] == "Groq" else {})})
 
 
 def stand(vraag=None):
@@ -4330,8 +5196,10 @@ def stand(vraag=None):
     return {
         "bekijk": bekijk, "gesprekken": lees_gesprekken(), "ouder": len(berichten) > aantal, "herinneringen": lees_herinneringen(),
         "internet": {"aan": internet_aan(), "sleutel": bool(lees_zoeksleutel()), "plaats": lees_zoekplaats()},
+        "vertrek": stand_vertrek(),
         "naam": lees_naam(), "vorige_afspraak": (vorige_afspraak(datetime.now()) or {}).get("titel", ""),
-        "versie": VERSIE, "lijst": lees_lijst(), "berichten": berichten[-aantal:], "bezig": bezig_in == bekijk, "bezig_in": bezig_in, "spraak": bool(lees_spraak()),
+        "versie": VERSIE, "lijst": lees_lijst(), "berichten": berichten[-aantal:], "bezig": bezig_in == bekijk, "bezig_in": bezig_in, "spraak": bool(lees_spraak() or spraak_via_cloud()),
+        "spraak_cloud": bool(spraak_via_cloud()), "spraak_keuze": lees_instelling("spraak_cloud", "1") == "1", "klaarhouden": lees_klaarhouden(),
         "cloud": cloud["aanbieder"].capitalize() if cloud else "",
         "taken": [
             {"id": t["id"], "titel": t["titel"], "klaar": t["klaar"], "soort": t["soort"], "moment": noem_moment(t),
@@ -4721,7 +5589,7 @@ body[data-tab=verslagen]:not([data-tab=home], [data-tab=chat]) { grid-template: 
 body[data-tab=verslagen] :is(#chat, #gesprekken, #agenda), body:not([data-tab=verslagen]) #verslagen { display: none; }
 #verslagen { grid-area: zij; overflow-y: auto; padding: 0 24px 32px; } #verslagen > * { width: 100%; max-width: 720px; margin: 0 auto; flex: none; }
 #v-form { display: grid; gap: 8px; padding: 18px 0 8px; } #v-form h1 { padding: 0 0 4px; font-size: 1.25rem; } #v-form label { font-size: .9rem; color: var(--zacht); }
-#verslagen select, #verslagen textarea, #verslagen input, #stem { min-width: 0; font: inherit; color: inherit; padding: 11px 12px; border: 1px solid var(--rand); border-radius: min(12px, var(--rond)); background: var(--kaart); }
+#verslagen select, #verslagen textarea, #verslagen input, #stem, #sn-klaar { min-width: 0; font: inherit; color: inherit; padding: 11px 12px; border: 1px solid var(--rand); border-radius: min(12px, var(--rond)); background: var(--kaart); }
 #v-tekst { resize: vertical; min-height: 7.5em; }
 #v-knoppen { display: flex; gap: 8px; } #v-knoppen button { margin: 0; min-height: 50px; } #v-bewaar { flex: 1; }
 #v-mic { flex: 1.3; display: flex; justify-content: center; align-items: center; gap: 8px; background: var(--kaart); color: var(--accent); border: 1px solid var(--accent); }
@@ -4738,7 +5606,7 @@ body[data-tab=verslagen] :is(#chat, #gesprekken, #agenda), body:not([data-tab=ve
 .v-open .icoon { width: 34px; height: 36px; font-size: 1.2rem; }
 #h-verslag { display: flex; align-items: center; gap: 8px; width: calc(100% - 40px); margin: 0 20px 6px; padding: 9px 12px; border: 1px solid var(--rand); border-radius: var(--rond); background: var(--kaart); text-align: left; }
 #h-verslag svg { flex: none; width: 20px; height: 20px; color: var(--accent); } #h-verslag b { flex: none; font-weight: 600; } #h-verslag span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--zacht); font-size: .88rem; }
-#stem { width: 100%; }
+#stem, #sn-klaar { width: 100%; }
 @media (max-width: 760px) {
   body[data-tab=verslagen]:not([data-tab=home], [data-tab=chat]) { grid-template: "inhoud" minmax(0, 1fr) "nav" auto / minmax(0, 1fr); }
   #verslagen { grid-area: inhoud; padding: 0 14px 24px; } nav [data-naar=verslagen] { display: none; }
@@ -4912,6 +5780,16 @@ nav .let-op { color: var(--fout); }
   </fieldset>
   <p class="zacht">Rustig wordt donker als je toestel op donker staat.</p>
   <button type="button" class="knop" id="app-instellingen" hidden>Instellingen van de app</button>
+  <h2>Snelheid</h2>
+  <label class="vink" id="sn-rij"><input type="checkbox" id="sn-groq"><span>Groq zet mijn stem om naar tekst. Dat gaat veel sneller. Je opname gaat dan naar servers in de VS, gratis tot ongeveer 100 opnames per dag. Daarna doet de telefoon het weer zelf. Een ingesproken verslag blijft op de telefoon, en alles blijft daar als je onder de chat Lokaal kiest.</span></label>
+  <p class="zacht" id="sn-geen" hidden>Spraak via Groq kan pas als je sleutel van Groq ingesteld is. Nu verstaat de telefoon je zelf.</p>
+  <label for="sn-klaar">Zo lang blijf ik klaarstaan na je laatste vraag. Langer kost meer werkgeheugen en batterij.</label>
+  <select id="sn-klaar"><option value="30">30 minuten</option><option value="120">2 uur</option><option value="altijd">Altijd</option></select>
+  <p class="mis" id="sn-probleem"></p>
+  <p id="sn-stand"></p>
+  <div id="sn-lijst"></div>
+  <button type="button" class="knop" id="sn-kopie" hidden>Kopieer deze metingen</button>
+  <p id="sn-uitslag" role="status"></p>
   <h2>Opzoeken op internet</h2>
   <label class="vink"><input type="checkbox" id="i-aan"><span>Ik mag dingen opzoeken, zoals het weer, openingsuren en nieuws. Alleen je zoekvraag gaat dan naar de zoekdienst Tavily. Je agenda, taken, geheugen en verslagen gaan nooit mee.</span></label>
   <form id="i-form" autocomplete="off">
@@ -4929,6 +5807,18 @@ nav .let-op { color: var(--fout); }
     </ol>
   </div>
   <p class="zacht" id="i-klaar" hidden>Je eigen sleutel van Tavily is ingesteld.</p>
+  <h2>Op tijd vertrekken</h2>
+  <label class="vink"><input type="checkbox" id="r-aan"><span>Waarschuw me als ik moet vertrekken naar een afspraak met een adres. Je locatie, op ongeveer 100 meter na, en het adres gaan dan naar de routedienst TomTom. De naam van de afspraak gaat niet mee, en ik bewaar je locatie niet.</span></label>
+  <p><label>Hoeveel minuten vooraf <select id="r-voor"><option>5</option><option>10</option><option selected>15</option><option>20</option><option>30</option><option>45</option></select></label></p>
+  <p><label>Extra minuten om te parkeren <select id="r-marge"><option>0</option><option selected>5</option><option>10</option><option>15</option></select></label></p>
+  <p class="zacht" id="r-stand" role="status"></p>
+  <div id="r-sleutel">
+    <p>Je hebt een gratis sleutel nodig. Een betaalkaart is niet nodig:</p>
+    <ol>
+      <li>Maak een account op <a href="https://developer.tomtom.com" target="_blank" rel="noopener noreferrer">developer.tomtom.com</a> en kopieer je sleutel (API key).</li>
+      <li>Open in Termux een nieuwe sessie, typ <code>assistent sleutel tomtom</code> en plak de sleutel daar. Zet hem nooit in de chat.</li>
+    </ol>
+  </div>
   <h2>Geheugen</h2>
   <p id="g-leeg">Ik weet nog niets over je. Zeg in de chat bijvoorbeeld: "Onthoud dat ik op maandag om 8.30 uur les geef."</p>
   <div id="g-lijst"></div>
@@ -5142,7 +6032,9 @@ function toon(s) {
   toonModellen(s);
   toonGeheugen(s);
   if (s.naam && s.naam !== naam) { if (document.title === (naam || "Assistent")) document.title = s.naam; naam = s.naam; if (document.activeElement !== $("n-naam")) $("n-naam").value = naam; }
+  if (s.vertrek) toonVertrek(s.vertrek);
   if (s.internet) { $("i-aan").checked = s.internet.aan; $("i-sleutel").hidden = s.internet.sleutel; $("i-klaar").hidden = !s.internet.sleutel; if (document.activeElement !== $("i-plaats") && !$("i-plaats").dataset.vuil) $("i-plaats").value = s.internet.plaats; }
+  if (s.klaarhouden) { $("sn-groq").checked = s.spraak_keuze; $("sn-rij").hidden = !s.cloud; $("sn-geen").hidden = !!s.cloud; if (document.activeElement !== $("sn-klaar")) $("sn-klaar").value = s.klaarhouden; }
   $("h-bij").textContent = s.vorige_afspraak && !verborgen ? "bij " + s.vorige_afspraak : "";
   toonMeer(s);
   toonAgenda(s);
@@ -5158,7 +6050,7 @@ function toon(s) {
 function toonChat(s) {
   const chat = s.bekijk === huidig ? s.berichten.map(b => [b.rol, b.tekst, b.bron, b.melding, b.terug && b.id, b.bronnen]) : [], hier = onderweg?.gesprek === huidig;
   if (hier && !(s.bezig && chat.some(([r, t], i) => r === "ik" && t === onderweg.tekst && i === chat.length - 1))) chat.push(["ik", onderweg.tekst]);
-  if (hier || s.bezig) chat.push(["wacht", "Even denken…"]);
+  if (hier || s.bezig) chat.push(hier && onderweg.deel ? ["assistent", onderweg.deel + " …"] : ["wacht", "Even denken…"]);
   if (offline) chat.push(["fout", "Geen verbinding met de assistent. Draait hij nog in Termux?"]);
   if (!chat.length && huidig !== HOME) chat.push(["assistent", "Waarover gaat dit gesprek? Je agenda, taken, boodschappen en mijn geheugen ken ik hier ook."]);
   if (!chat.length) chat.push(["assistent", `Hallo, ik ben ${s.naam || "je assistent"}! Vraag me iets over je agenda, laat me je ergens aan herinneren, zeg wat er op je boodschappenlijst moet, of vertel me iets dat ik moet onthouden.`]);
@@ -5261,21 +6153,43 @@ function toonStop() {
   const bezig = !!onderweg || laatste.bezig_in === doel() || ["herkent", "denkt", "leest"].includes(spraak.fase), stop = bezig && !$("invoer").value.trim();
   $("stop").hidden = !stop; $("stuur").hidden = stop;
 }
-function verstuur(tekst, gesprek = doel()) {
+function verstuur(tekst, gesprek = doel(), opDeel = null) {
   if (!tekst || onderweg) return Promise.resolve(false);
-  return lopendeVraag = verstuurNu(tekst, gesprek);
+  return lopendeVraag = verstuurNu(tekst, gesprek, opDeel);
 }
-async function verstuurNu(tekst, gesprek) {
-  const nummer = Math.random().toString(36).slice(2) + Date.now();
-  onderweg = {tekst, gesprek, nummer}; $("invoer").value = "";
+// Terwijl de telefoon een gewoon antwoord schrijft, tonen we al wat er is.
+async function volgTekst(mijn, opDeel) {
+  await new Promise(k => setTimeout(k, 500));  // korte opdrachten zijn dan al klaar
+  while (onderweg === mijn) {
+    let s;
+    try {
+      const r = await fetch(`/api/tussen?nummer=${mijn.nummer}&vanaf=${(mijn.deel || "").length}`);
+      if (!r.ok) return;
+      s = await r.json();
+    } catch { return; }
+    if (s.klaar || onderweg !== mijn) return;
+    if (!s.tekst) continue;
+    mijn.deel = s.tekst;
+    if (mijn.gesprek === HOME) {
+      if (!mijn.kaart) { mijn.kaart = kaartje("assistent", s.tekst, "", true); mijn.kaart.querySelector(".rij")?.remove(); }
+      mijn.kaart.querySelector(".tekst").textContent = s.tekst + " …";
+    }
+    toonChat(laatste); opDeel?.(s.tekst);
+    await new Promise(k => setTimeout(k, 150));
+  }
+}
+async function verstuurNu(tekst, gesprek, opDeel) {
+  const nummer = Math.random().toString(36).slice(2) + Date.now(), vraag = onderweg = {tekst, gesprek, nummer}; $("invoer").value = "";
   let mijn = null;
   if (gesprek === HOME) {
     [...$("zweef").children].forEach(laatGaan);
     mijn = kaartje("ik", tekst);
   }
   toon(laatste);
+  volgTekst(vraag, opDeel);
   const s = await haal("/api/bericht", {tekst, gesprek, nummer, model: $("model").value}), gelukt = s && !s.fout && s.antwoord;
-  onderweg = null;
+  onderweg = null; vraag.kaart?.remove();
+  if (gelukt) s.antwoord.nummer = nummer;
   if (!gelukt && doel() === gesprek && !$("invoer").value) $("invoer").value = tekst;
   if (mijn) {
     if (gelukt) {
@@ -5295,7 +6209,7 @@ async function verstuurNu(tekst, gesprek) {
 const spraak = {fase: "", beurt: 0, stop: null};
 // In de Android-app doet de app zelf de opname en het voorlezen. Ze meldt met vanApp() wat er gebeurt.
 const app = window.AssistentApp;
-let appKlaar = null, appGelezen = null;  // wachten op de tekst, of op het einde van het voorlezen
+let opStart = null, appKlaar = null, appGelezen = null;  // wachten op de tekst, of op het einde van het voorlezen
 window.vanApp = ({soort, tekst = "", waarde = 0}) => {
   const rond = uitslag => { const k = appKlaar; appKlaar = null; k?.(uitslag); };
   const gelezen = probleem => { const k = appGelezen; appGelezen = null; figuur.spreekt = figuur.echt = false; k?.(probleem); };
@@ -5303,7 +6217,7 @@ window.vanApp = ({soort, tekst = "", waarde = 0}) => {
   else if (soort === "niveau") { if (spraak.fase === "leest") figuur.echt = true; geluidErbij(Math.min(1, waarde)); for (const k of ["mic", "v-mic"]) $(k).style.setProperty("--luid", waarde); }
   else if (soort === "herkent") { if (appKlaar) zetFase("herkent", "Ik schrijf op wat je zei…"); }
   else if (soort === "tekst") { if (!appKlaar) luister(true); rond({tekst}); }
-  else if (soort === "leest") figuur.spreekt = true;
+  else if (soort === "leest") { figuur.spreekt = true; opStart?.(); opStart = null; }
   else if (soort === "gelezen") gelezen("");
   else if (soort === "gestopt") { rond(null); gelezen(""); }
   else if (soort === "fout") { if (appKlaar) rond({fout: tekst}); else if (appGelezen) gelezen(tekst); else zetFase("", tekst); }
@@ -5313,6 +6227,7 @@ if (app) {
   $("bel").onclick = () => { stopAlles(); app.bel(); };
   $("app-instellingen").onclick = () => app.instellingen();
 }
+const EERSTE_POGING = 700;  // na zoveel stilte beginnen we alvast op te schrijven; spreek je verder, dan telt dat niet
 let stilte = 1800;  // na zoveel stilte ben je klaar met spreken; bij een verslag mag je langer nadenken
 const MAX_OPNAME = 58000, GEEN_STEM = 8000;  // milliseconden
 function zetFase(fase, tekst = "") {
@@ -5373,10 +6288,16 @@ function tikMicrofoon(luister) {
   luister();
   return true;
 }
+// Laat de telefoon alles klaarzetten, en zeg of de opname daar moet blijven.
+function zetKlaar(verslag) {
+  return fetch("/api/spraak-klaar", {method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({lokaal: $("model").value === "lokaal", ...(verslag === undefined ? {} : {verslag})})}).then(r => r.ok, () => false);
+}
+function schrijfOp(opname, signal) {
+  return fetch("/api/spraak", {method: "POST", headers: {"Content-Type": "audio/wav"}, body: opname, signal}).then(r => r.json());
+}
 // De opname in de browser. Geeft {tekst, fout}, of null als er niets te horen was.
 async function hoor(nog) {
-  // Terwijl je spreekt, start de spraakherkenning op de achtergrond.
-  fetch("/api/spraak-klaar", {method: "POST", headers: {"Content-Type": "application/json"}, body: "{}"}).catch(() => {});
   let opname;
   try { opname = await neemOp(nog); }
   catch (fout) {
@@ -5385,15 +6306,19 @@ async function hoor(nog) {
   }
   if (!nog() || !opname) return null;
   zetFase("herkent", "Ik schrijf op wat je zei…");
+  spraak.zweeg = opname.zweeg;
   try {
-    const r = await fetch("/api/spraak", {method: "POST", headers: {"Content-Type": "audio/wav"}, body: opname});
-    return await r.json();
+    const uit = opname.poging && await opname.poging;
+    if (uit) return uit;
+    return await schrijfOp(opname.maak());
   } catch { return {fout: "Geen verbinding met de assistent."}; }
 }
 async function luister(appBegon = false) {
   const beurt = ++spraak.beurt, nog = () => beurt === spraak.beurt, gesprek = doel();
   zetFase("start", "Microfoon wordt gestart…");
-  const uitslag = await (app ? new Promise(k => { appKlaar = k; if (!appBegon) app.luister(); }) : hoor(nog));
+  spraak.zweeg = 0;
+  const gemeld = zetKlaar(false);
+  const uitslag = await (app ? new Promise(k => { appKlaar = k; if (!appBegon) app.luister(); }) : gemeld.then(() => nog() ? hoor(nog) : null));
   if (!nog()) return;
   if (!uitslag) return zetFase("", app ? "" : "Ik hoorde niets.");
   if (uitslag.fout || !uitslag.tekst) return zetFase("", uitslag.fout || "Ik heb je niet verstaan. Probeer het nog eens.");
@@ -5401,14 +6326,18 @@ async function luister(appBegon = false) {
   if (!nog()) return;
   if (NIEUW_VERSLAG.test(uitslag.tekst)) return nieuwVerslag({spreek: true});
   zetFase("denkt");
-  const antwoord = await verstuur(uitslag.tekst, gesprek), gelukt = !!antwoord;
-  if (!nog()) return;
-  if (antwoord && antwoord.bron !== "gestopt" && $("s-voorlezen").checked) {
-    zetFase("leest", "Iets fout? Tik op Stop, of op de microfoon om iets anders te zeggen.");
-    const probleem = await leesVoor(antwoord.tekst, nog);
+  const zweeg = spraak.zweeg, sinds = () => (performance.now() - zweeg) / 1000, tijden = zweeg ? {opschrijven: sinds()} : {};
+  const lezer = $("s-voorlezen").checked ? maakLezer(nog, () => { if (zweeg) tijden.eerste_woord = sinds(); }) : null;
+  const antwoord = await verstuur(uitslag.tekst, gesprek, app ? null : lezer?.deel), gelukt = !!antwoord;
+  if (zweeg) tijden.antwoord = sinds();
+  const meld = () => gelukt && zweeg && fetch("/api/meting", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({nummer: antwoord.nummer, ...tijden})}).catch(() => {});
+  if (!nog()) return meld();
+  if (antwoord && antwoord.bron !== "gestopt" && lezer) {
+    const probleem = await lezer.rond(antwoord.tekst);
+    meld();
     if (!nog()) return;
     if (probleem) return zetFase("", probleem);
-  }
+  } else meld();
   zetFase("");
   if (gelukt && $("s-doorpraten").checked && !document.hidden) luister();
 }
@@ -5427,7 +6356,15 @@ async function neemOp(nog) {
       const einde = goed => {
         if (voorbij) return;
         voorbij = true; knoop.onaudioprocess = null; sluit();
-        klaar(goed && stem >= 200 ? maakWav(stukken) : null);
+        if (!goed || stem < 200) { poging?.weg.abort(); return klaar(null); }
+        klaar({poging: poging?.tekst, maak: () => maakWav(stukken), zweeg: performance.now() - stil});
+      };
+      // Alvast laten opschrijven zodra je even zwijgt. Zo wachten we niet eerst op de stilte en dan nog eens op de tekst.
+      let poging = null, verspild = 0;
+      const probeer = () => {
+        const deze = poging = {weg: new AbortController()};
+        deze.tekst = schrijfOp(maakWav(stukken), deze.weg.signal).catch(() => null);
+        deze.tekst.then(uit => { if (uit?.klaar && poging === deze && stilte < 3000) einde(true); });
       };
       spraak.stop = einde;
       bron.getTracks()[0].onended = () => einde(true);
@@ -5437,7 +6374,12 @@ async function neemOp(nog) {
         const luid = Math.sqrt(d.reduce((s, x) => s + x * x, 0) / d.length);
         // De ruis in de kamer volgen: snel naar beneden, traag naar boven.
         ruis = luid < ruis ? ruis * .8 + luid * .2 : Math.min(ruis * 1.01, .03);
-        if (luid > Math.max(.006, ruis * 2.5)) { stem += per; stil = 0; } else stil += per;
+        if (luid > Math.max(.006, ruis * 2.5)) {
+          stem += per; stil = 0;
+          if (poging) { poging.weg.abort(); poging = null; verspild++; }
+        } else stil += per;
+        // Via Groq telt elke poging mee voor het gratis deel: daar wachten we iets langer en proberen we het maar een keer.
+        if (!poging && stem >= 200 && stil >= (laatste.spraak_cloud ? EERSTE_POGING + 200 : EERSTE_POGING) && verspild < (laatste.spraak_cloud ? 1 : 6)) probeer();
         for (const k of ["mic", "v-mic"]) $(k).style.setProperty("--luid", Math.min(1, luid * 12).toFixed(2));
         geluidErbij(Math.min(1, luid * 9));
         if (stem < 200 ? tijd > GEEN_STEM : stil > stilte || tijd > MAX_OPNAME) einde(true);
@@ -5483,39 +6425,112 @@ function toonStemmen() {
   $("stem").replaceChildren(...eigen.map(s => { const o = maak("option", "", s.name); o.value = s.voiceURI; return o; }));
   if (eigen.length) $("stem").value = kiesStem().voiceURI;
 }
-async function leesVoor(tekst, nog) {
-  if (app) return new Promise(k => { appGelezen = k; app.leesVoor(spreekbaar(tekst)); });
-  if (!("speechSynthesis" in window)) return "Deze browser kan niet voorlezen.";
-  if (!speechSynthesis.getVoices().length) await new Promise(k => { speechSynthesis.addEventListener("voiceschanged", k, {once: true}); setTimeout(k, 1500); });
-  const stem = kiesStem(), android = /Android/.test(navigator.userAgent);
-  if (!stem && !android) return "Voorlezen lukt nog niet: installeer een Nederlandse stem in Windows (Instellingen, Tijd en taal, Spraak) en herstart de browser.";
-  // Per zin voorlezen, want browsers breken lange stukken af.
-  for (const zin of spreekbaar(tekst).split(/\n+|(?<=[.!?])\s+/).filter(z => /[\p{L}\p{N}]/u.test(z))) {
-    if (!nog()) return "";
-    const fout = await new Promise(klaar => {
-      const u = new SpeechSynthesisUtterance(zin);
-      spraak.zin = u;  // bijhouden, anders ruimt Chrome hem soms te vroeg op
-      if (stem) u.voice = stem;
-      u.lang = stem ? stem.lang.replace("_", "-") : "nl-NL";
-      const op = setTimeout(() => { speechSynthesis.cancel(); klaar("Het voorlezen lukte niet op dit toestel."); }, 8000 + zin.length * 150);
-      u.onstart = () => { figuur.spreekt = true; };
-      u.onboundary = () => { figuur.puls = 1; };  // een nieuw woord
-      u.onend = () => { figuur.spreekt = false; clearTimeout(op); klaar(""); };
-      u.onerror = e => { figuur.spreekt = false; clearTimeout(op); klaar(["canceled", "interrupted"].includes(e.error) ? "" : "Het voorlezen lukte niet op dit toestel."); };
-      speechSynthesis.speak(u);
-    });
-    if (fout) return fout;
-  }
-  return "";
+function inZinnen(tekst) { return spreekbaar(tekst).split(/\n+|(?<=[.!?])\s+/).filter(z => /[\p{L}\p{N}]/u.test(z)); }
+// Leest een heel antwoord voor. Geeft "" of wat er misging.
+function leesVoor(tekst, nog, opBegin) { return maakLezer(nog, opBegin, false).rond(tekst); }
+// Een lezer kan al beginnen terwijl het antwoord nog geschreven wordt: deel() geeft wat er al is, rond() het hele antwoord.
+function maakLezer(nog, opBegin, toonFase = true) {
+  const rij = [];
+  let gelezen = 0, bezig = null, begonnen = false, stem;
+  const begin = () => { if (!begonnen) { begonnen = true; opBegin?.(); } };
+  const lees = async () => {
+    if (stem === undefined) {
+      if (!("speechSynthesis" in window)) return "Deze browser kan niet voorlezen.";
+      if (!speechSynthesis.getVoices().length) await new Promise(k => { speechSynthesis.addEventListener("voiceschanged", k, {once: true}); setTimeout(k, 1500); });
+      stem = kiesStem() || null;
+      if (!stem && !/Android/.test(navigator.userAgent)) return "Voorlezen lukt nog niet: installeer een Nederlandse stem in Windows (Instellingen, Tijd en taal, Spraak) en herstart de browser.";
+    }
+    // Per zin voorlezen, want browsers breken lange stukken af.
+    for (; gelezen < rij.length; gelezen++) {
+      if (!nog()) return "";
+      const fout = await leesZin(rij[gelezen], stem, begin);
+      if (fout) return fout;
+    }
+    return "";
+  };
+  const start = () => { if (toonFase && nog()) zetFase("leest", "Iets fout? Tik op Stop, of op de microfoon om iets anders te zeggen."); };
+  return {
+    deel(tekst) {
+      // De laatste zin is misschien nog niet af, dus die wacht.
+      const heel = tekst.match(/^[^]*(?:[.!?](?=\s)|\n)/)?.[0], zinnen = heel ? inZinnen(heel) : [];
+      if (zinnen.length <= rij.length || !nog()) return;
+      rij.push(...zinnen.slice(rij.length));
+      if (!bezig) { start(); bezig = lees().then(fout => { bezig = null; return fout; }); }
+    },
+    async rond(tekst) {
+      start();
+      if (app) return new Promise(k => { appGelezen = k; opStart = begin; app.leesVoor(spreekbaar(tekst)); });
+      const fout = await bezig, zinnen = inZinnen(tekst);
+      if (fout || !nog()) return fout || "";
+      if (rij.some((z, i) => z !== zinnen[i])) gelezen = 0;  // het werd toch een ander antwoord
+      rij.splice(0, rij.length, ...zinnen);
+      return lees();
+    },
+  };
+}
+function leesZin(zin, stem, begin) {
+  return new Promise(klaar => {
+    const u = new SpeechSynthesisUtterance(zin);
+    spraak.zin = u;  // bijhouden, anders ruimt Chrome hem soms te vroeg op
+    if (stem) u.voice = stem;
+    u.lang = stem ? stem.lang.replace("_", "-") : "nl-NL";
+    const op = setTimeout(() => { speechSynthesis.cancel(); klaar("Het voorlezen lukte niet op dit toestel."); }, 8000 + zin.length * 150);
+    u.onstart = () => { figuur.spreekt = true; begin(); };
+    u.onboundary = () => { figuur.puls = 1; };  // een nieuw woord
+    u.onend = () => { figuur.spreekt = false; clearTimeout(op); klaar(""); };
+    u.onerror = e => { figuur.spreekt = false; clearTimeout(op); klaar(["canceled", "interrupted"].includes(e.error) ? "" : "Het voorlezen lukte niet op dit toestel."); };
+    speechSynthesis.speak(u);
+  });
 }
 $("model").value = localStorage.getItem("model") || "auto";
-$("model").onchange = () => localStorage.setItem("model", $("model").value);
+$("model").onchange = () => { localStorage.setItem("model", $("model").value); zetKlaar(); };
 for (const [id, begin] of [["s-voorlezen", "1"], ["s-doorpraten", "0"]]) {
   $(id).checked = (localStorage.getItem(id) ?? begin) === "1";
   $(id).onchange = () => { localStorage.setItem(id, $(id).checked ? "1" : "0"); if (id === "s-voorlezen" && spraak.fase === "leest") stopSpraak(); };
 }
 document.addEventListener("keydown", e => { if (e.key === "Escape" && (spraak.fase || onderweg)) stopAlles(); });
 if ("speechSynthesis" in window) speechSynthesis.getVoices();  // stemmen alvast laden
+// --- Snelheid ---
+const seconden = x => x.toFixed(1).replace(".", ",") + " s";
+let snelheid = null;
+function meetRegel(m) {
+  const door = m.verstaan_door, stappen = [];
+  if (m.groq_mislukt) stappen.push("vergeefs op Groq gewacht " + seconden(m.groq_mislukt));
+  if (m.spraak_laden > .5) stappen.push("spraak laden " + seconden(m.spraak_laden));
+  if (door) stappen.push(`verstaan ${seconden(m.verstaan)} (${door}${m.waarom ? ": " + m.waarom : ""})`);
+  if (m.weg === "meteen") stappen.push("meteen uitgevoerd");
+  if (m.laden > .5) stappen.push("model laden " + seconden(m.laden));
+  if (m.lezen !== undefined) stappen.push(`nadenken ${seconden(m.lezen + m.schrijven)}`);
+  if (m.zoeken) stappen.push("opzoeken " + seconden(m.zoeken));
+  if (m.cloud) stappen.push("Groq " + seconden(m.cloud));
+  return stappen.join(", ");
+}
+async function toonSnelheid() {
+  try { const r = await fetch("/api/snelheid"); if (!r.ok) return; snelheid = await r.json(); } catch { return; }
+  const met = snelheid.metingen.filter(m => m.eerste_woord ?? m.antwoord), wacht = met.map(m => m.eerste_woord ?? m.antwoord).sort((a, b) => a - b);
+  $("sn-stand").textContent = !snelheid.metingen.length ? "Nog geen metingen. Stel een paar vragen, dan zie je hier hoelang elke stap duurt."
+    : wacht.length ? `Van je laatste woord tot mijn antwoord: meestal ${seconden(wacht[Math.floor(wacht.length / 2)])}, over ${wacht.length === 1 ? "1 gesproken vraag" : wacht.length + " gesproken vragen"}.` : "";
+  $("sn-probleem").textContent = snelheid.spraak_probleem ? `Spraak via Groq lukt nu niet: ${snelheid.spraak_probleem}. Je telefoon schrijft het zelf op en dat duurt langer.` : "";
+  $("sn-lijst").replaceChildren(...snelheid.metingen.slice(0, 6).map(m => {
+    const rij = maak("div", "g"), info = maak("div"), totaal = m.eerste_woord ?? m.antwoord ?? m.server;
+    info.append(maak("span", "", `${m.tijd.slice(11, 16)}  ${seconden(totaal)}`), maak("small", "", meetRegel(m)));
+    rij.append(info); return rij;
+  }));
+  $("sn-kopie").hidden = !snelheid.metingen.length;
+}
+$("sn-kopie").onclick = async () => {
+  const tekst = `Versie ${snelheid.uitgave}, ${snelheid.model}, ${snelheid.spraakmodel || "geen spraakmodel"}, ${snelheid.vrij} MB vrij\n${snelheid.rekenkern}\n`
+    + snelheid.metingen.map(m => JSON.stringify(m)).join("\n");
+  try { await navigator.clipboard.writeText(tekst); }
+  catch {  // op http mag dat niet: dan langs een tekstvak
+    const vak = maak("textarea"); vak.value = tekst; document.body.append(vak); vak.select(); document.execCommand("copy"); vak.remove();
+  }
+  meld("sn-uitslag", "Gekopieerd. Er staan alleen tijden in, geen tekst van jou.");
+};
+$("sn-groq").onchange = () => doe("/api/snelheid", {spraak_cloud: $("sn-groq").checked});
+$("sn-klaar").onchange = () => doe("/api/snelheid", {klaarhouden: $("sn-klaar").value});
+document.addEventListener("visibilitychange", () => { if (!document.hidden) zetKlaar(); });
+zetKlaar();
 $("wis").onclick = () => doe("/api/wis-afgevinkt", {});
 function kies(tab) {
   wissel(() => { document.body.dataset.tab = tab; });
@@ -5524,7 +6539,7 @@ function kies(tab) {
   if (tab !== "verslagen") stilte = 1800;
   $("invoer").placeholder = tab === "home" ? "Vraag of zeg iets" : "Bv. herinner me morgen om 9 uur aan de garage";
   $("berichten").scrollTop = $("berichten").scrollHeight;
-  if (tab === "meer") { toonVoorbeelden(); toonStemmen(); }
+  if (tab === "meer") { toonVoorbeelden(); toonStemmen(); toonSnelheid(); }
   if (tab === "verslagen") haalVerslagen();
   if (tab === "agenda") toonBeeld();
   draai();
@@ -6212,6 +7227,9 @@ async function dicteer() {
   const beurt = ++spraak.beurt, nog = () => beurt === spraak.beurt;
   stilte = 3500;
   zetFase("start", "Microfoon wordt gestart…");
+  // Pas opnemen als de telefoon weet dat dit een verslag is: dat gaat nooit naar de cloud.
+  if (!await zetKlaar(true)) return nog() && zetFase("", "Geen verbinding met de assistent.");
+  if (!nog()) return;
   const uitslag = await (app ? new Promise(k => { appKlaar = k; app.luister("verslag"); }) : hoor(nog));
   if (!nog()) return;
   if (!uitslag) return zetFase("", app ? "" : "Ik hoorde niets.");
@@ -6300,6 +7318,12 @@ function leesHash() {
   nieuwVerslag({spreek: !!app});
 }
 addEventListener("hashchange", leesHash);
+function toonVertrek(r) {
+  if (!document.activeElement?.closest("#r-voor, #r-marge")) { $("r-voor").value = r.voor; $("r-marge").value = r.marge; }
+  $("r-aan").checked = r.aan; $("r-sleutel").hidden = r.sleutel;
+  $("r-stand").textContent = !r.aan ? "" : !r.sleutel ? "Er is nog geen sleutel van TomTom." : r.fout || (r.locatie ? `Laatste locatie gekregen om ${r.locatie}.` : "Ik kreeg nog geen locatie. Zet ze aan in de app op je telefoon.");
+}
+for (const id of ["r-aan", "r-voor", "r-marge"]) $(id).onchange = () => doe("/api/vertrek-instellen", {aan: $("r-aan").checked, voor: +$("r-voor").value, marge: +$("r-marge").value});
 $("i-plaats").oninput = () => { $("i-plaats").dataset.vuil = "1"; };
 $("i-aan").onchange = () => doe("/api/internet", {aan: $("i-aan").checked, plaats: laatste.internet.plaats});
 $("i-form").onsubmit = async e => {
@@ -6396,8 +7420,10 @@ def stel_sleutel_in():
     aanbieder = sys.argv[2] if len(sys.argv) > 2 else "groq"
     if aanbieder == "tavily":
         return stel_zoeksleutel_in()
+    if aanbieder == "tomtom":
+        return stel_routesleutel_in()
     if aanbieder not in CLOUD_AANBIEDERS:
-        sys.exit(f"Onbekende aanbieder. Kies uit: {', '.join(CLOUD_AANBIEDERS)}, tavily")
+        sys.exit(f"Onbekende aanbieder. Kies uit: {', '.join(CLOUD_AANBIEDERS)}, tavily, tomtom")
     print(f"Plak je sleutel van {aanbieder} en druk op Enter.")
     print("Je ziet niets verschijnen, dat is normaal.")
     sleutel = getpass.getpass("Sleutel: ").strip()
@@ -6441,9 +7467,11 @@ def start():
         subprocess.run(["termux-wake-lock"], check=False)
     threading.Thread(target=agenda_lus, daemon=True).start()
     threading.Thread(target=herinner_lus, daemon=True).start()
+    threading.Thread(target=vertrek_lus, daemon=True).start()
     threading.Thread(target=spraak_lus, daemon=True).start()
     threading.Thread(target=backup_lus, daemon=True).start()
     ollama_proces = start_ollama()
+    threading.Thread(target=klaar_lus, daemon=True).start()
     adres = wifi_adres()
     print("\nDe assistent draait. Open in je browser:")
     print(f"  op deze telefoon:  http://127.0.0.1:{POORT}")
@@ -6453,7 +7481,8 @@ def start():
     cloud = lees_cloud()
     print(f"Cloudmodel: {cloud['aanbieder'] if cloud else 'niet ingesteld, alles blijft lokaal'}")
     print(f"Agenda's: {len(lees_agendas())} gekoppeld")
-    print("Spraak: " + ("geïnstalleerd, start vanzelf als je de microfoon gebruikt" if lees_spraak()
+    print("Spraak: " + ("via de cloud, met de telefoon als vangnet" if spraak_via_cloud() else
+                        "geïnstalleerd, start vanzelf als je de microfoon gebruikt" if lees_spraak()
                         else "niet geïnstalleerd (opdracht: assistent spraak)"))
     print("Wachtwoord: " + ("ingesteld" if lees_toegang() is not None else "nog niet, open de pagina en kies er een"))
     print("\nLaat Termux open. Stoppen: CTRL + C\n", flush=True)
