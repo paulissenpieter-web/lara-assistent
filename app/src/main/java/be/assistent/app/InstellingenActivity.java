@@ -26,13 +26,13 @@ import java.util.List;
 
 /** Instellingen van dit toestel. Dient ook als eerste scherm en als veilige stand na herhaalde fouten. */
 public class InstellingenActivity extends Activity {
-    private static final int MIC_THUIS = 1, AUTO = 2, ALGEMEEN = 3, LOCATIE = 4, ALTIJD = 5;
+    private static final int MIC_THUIS = 1, AUTO = 2, ALGEMEEN = 3, LOCATIE = 4, ALTIJD = 5, AGENDA = 6;
     private Keuzes k;
     private Spreker spreker;
     private EditText adres1, adres2, trigger;
-    private TextView updateStand, vertrekStand;
+    private TextView updateStand, vertrekStand, agendaStand;
     private Button auto;
-    private Switch thuis, vertrek;
+    private Switch thuis, vertrek, agenda;
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -92,6 +92,15 @@ public class InstellingenActivity extends Activity {
         vertrek = schakel(l, "Waarschuw me op dit toestel", k.vertrek(), aan -> { if (!aan) { Vertrek.zetAan(this, false); toonVertrek(); } else if (!k.vertrek()) vraagLocatie(); });
         Scherm.tekst(l, "Voor de telefoon die je bij je hebt. De app meet af en toe je locatie, alleen als er een afspraak met een adres aankomt. Je assistent vraagt daarmee de rijtijd aan een routedienst. Zet het ook aan bij Instellingen van je assistent zelf.", 14);
         vertrekStand = Scherm.tekst(l, k.vertrekStand(), 14);
+
+        Scherm.kop(l, "Afspraken");
+        agenda = schakel(l, "Afspraken in mijn agenda zetten", Agenda.aan(this), aan -> {
+            if (!aan) zetAgenda(false);
+            else if (Agenda.mag(this)) zetAgenda(true);
+            else requestPermissions(new String[]{Manifest.permission.READ_CALENDAR, Manifest.permission.WRITE_CALENDAR}, AGENDA);
+        });
+        Scherm.tekst(l, "Voor de telefoon met je Google- of Outlook-agenda. Zeg \"nieuwe afspraak\" tegen je assistent; na je ja zet de app ze in de agenda die je kiest. De app geeft je assistent alleen de namen van je agenda's door, en wijzigt niets wat ze niet zelf maakte.", 14);
+        agendaStand = Scherm.tekst(l, "", 14);
 
         Scherm.kop(l, "Updates");
         Scherm.tekst(l, "Versie " + BuildConfig.VERSION_NAME, 16);
@@ -214,6 +223,28 @@ public class InstellingenActivity extends Activity {
         }
     }
 
+    // --- Afspraken ---
+
+    private void zetAgenda(boolean aan) {
+        k.zetAgenda(aan);
+        AgendaTaak.plan(this);
+        agendaStand.setText(aan ? "Even kijken welke agenda's er zijn…" : "");
+        new Thread(() -> {
+            String s;
+            try {
+                k.zetAgendasGemeld("?");  // altijd opnieuw melden
+                Agenda.meld(getApplicationContext(), new Server(getApplicationContext()));
+                int n = aan ? Agenda.lijst(getApplicationContext()).length() : 0;
+                s = !aan ? "" : n == 0 ? "Ik vind geen agenda waarin ik mag schrijven. Zet je Google- of Outlook-account eerst op deze telefoon, met de agenda erbij."
+                        : n + (n == 1 ? " agenda" : " agenda's") + " gevonden. Geef ze bij Instellingen van je assistent een naam die je vlot uitspreekt.";
+            } catch (java.io.IOException e) {
+                s = "Niet gelukt: " + ("Niet gevonden".equals(e.getMessage()) ? "werk eerst je assistent zelf bij." : e.getMessage());
+            } catch (org.json.JSONException e) { s = "Niet gelukt."; }
+            String t = s;
+            runOnUiThread(() -> agendaStand.setText(t));
+        }).start();
+    }
+
     @Override protected void onResume() { super.onResume(); toonVertrek(); }
 
     // --- Toestemmingen ---
@@ -233,6 +264,9 @@ public class InstellingenActivity extends Activity {
         if (nr == LOCATIE || nr == ALTIJD) {
             if (nr == LOCATIE ? Vertrek.magLocatie(this) : Vertrek.magAltijd(this)) vraagLocatie();
             else { vertrek.setChecked(false); toon(nr == LOCATIE ? "Zonder je exacte locatie kan ik je niet waarschuwen." : "Dit werkt alleen met \"Altijd toestaan\"."); }
+        } else if (nr == AGENDA) {
+            if (Agenda.mag(this)) zetAgenda(true);
+            else { agenda.setChecked(false); toon("Zonder die toestemming kan ik niets in je agenda zetten."); }
         } else if (nr == AUTO) {
             if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED && magMic()) kiesAuto();
             else toon("Zonder die toestemmingen werkt de auto-modus niet.");

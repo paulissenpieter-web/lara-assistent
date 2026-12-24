@@ -85,6 +85,16 @@ final class PaginaBrug {
 
     @JavascriptInterface public void stopLezen() { spreker.stop(); GesprekDienst.pauze = false; stuur("gestopt", "", 0); }
 
+    private volatile long agendaLaatst;
+
+    /** Er wacht een afspraak die in de agenda van deze telefoon moet. De pagina vraagt dit bij elke verversing. */
+    @JavascriptInterface public void agendaWerk() {
+        long nu = android.os.SystemClock.elapsedRealtime();
+        if (!scherm.vertrouwd() || !Agenda.aan(scherm) || agendaLaatst > 0 && nu - agendaLaatst < 5000) return;
+        agendaLaatst = nu;
+        new Thread(() -> { try { Agenda.werk(scherm, server); } catch (IOException e) { /* de volgende keer opnieuw */ } }, "agenda").start();
+    }
+
     void stopAlles() { beurt++; spreker.stop(); GesprekDienst.pauze = false; }
     void sluit() { stopAlles(); spreker.sluit(); }
 }

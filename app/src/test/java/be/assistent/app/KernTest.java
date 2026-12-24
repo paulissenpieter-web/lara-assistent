@@ -37,6 +37,30 @@ public class KernTest {
         assertEquals("Hallo Laura belde", Tekst.zonderTrigger("Hallo Laura belde", "hallo lara"));
     }
 
+    @Test public void triggerInEenAdem() {
+        assertEquals("nieuw gesprek.", Tekst.naTrigger("Hallo Lara, nieuw gesprek.", "hallo lara"));
+        assertEquals("nieuw gesprek", Tekst.naTrigger("Hallo Laura, nieuw gesprek", "hallo lara"));
+        assertEquals("nieuwe afspraak", Tekst.naTrigger("Halo Lara. nieuwe afspraak", "hallo lara"));
+        assertEquals("nieuw gesprek", Tekst.naTrigger("nieuw gesprek", "hallo lara"));
+        String json = "{\"result\":[{\"conf\":1,\"start\":2.0,\"end\":2.3,\"word\":\"hallo\"},{\"conf\":0.9,\"start\":2.3,\"end\":2.7,\"word\":\"lara\"},{\"conf\":1,\"start\":2.8,\"end\":3.5,\"word\":\"[unk]\"}]}";
+        assertArrayEquals(new double[]{2000, 2700}, Trigger.plek(json, new String[]{"hallo", "lara"}), .01);
+        assertNull(Trigger.plek(json, new String[]{"dag", "lara"}));
+        List<short[]> stukken = new ArrayList<>();
+        for (int i = 0; i < 60; i++) { short[] s = new short[512]; if (i < 20 || i >= 30 && i < 45) Arrays.fill(s, (short) 3000); stukken.add(s); }
+        Stem stem = new Stem();
+        assertEquals(480, stem.stemIn(stukken, 40 * 32), 1);
+        assertEquals(0, stem.stemIn(stukken, 15 * 32), 1);
+    }
+
+    @Test public void afspraakTijd() {
+        java.time.ZoneId brussel = java.time.ZoneId.of("Europe/Brussels");
+        assertEquals(java.time.Instant.parse("2026-12-29T13:00:00Z").toEpochMilli(), Tekst.moment("2026-12-29 14:00", false, brussel));
+        assertEquals(java.time.Instant.parse("2026-07-01T12:00:00Z").toEpochMilli(), Tekst.moment("2026-07-01 14:00", false, brussel));
+        assertEquals(java.time.Instant.parse("2026-12-29T00:00:00Z").toEpochMilli(), Tekst.moment("2026-12-29 00:00", true, brussel));
+        assertTrue(new Server.Antwoord("Ik zet ze in je agenda Werk.", false, true).overAgenda());
+        assertFalse(new Server.Antwoord("Ik zet ze in je agenda Werk.", false, false).overAgenda());
+    }
+
     @Test public void stemEnStilte() {
         Stem s = new Stem();
         for (int i = 0; i < 50; i++) assertFalse(s.hoor(.003, 32));

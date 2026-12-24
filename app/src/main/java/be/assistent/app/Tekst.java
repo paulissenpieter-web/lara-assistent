@@ -52,8 +52,43 @@ final class Tekst {
                 + "|dat was het|dat is alles|tot straks|tot later|dag|daag|doei|slaapwel)( bedankt| dank je| lara( croft)?)*");
     }
 
+    /** "2026-12-29 14:00" als tijdstip voor Android. Een hele dag telt daar in UTC. */
+    static long moment(String t, boolean heledag, java.time.ZoneId zone) {
+        return java.time.LocalDateTime.parse(t.replace(' ', 'T')).atZone(heledag ? java.time.ZoneOffset.UTC : zone).toInstant().toEpochMilli();
+    }
+
     /** Het triggerwoord zoals de herkenner het verwacht: kleine letters zonder leestekens. */
     static String trigger(String t) { return kaal(t == null ? "" : t); }
+
+    /** Zoals zonderTrigger, als we zeker zijn dat het triggerwoord vooraan zit: dan mag het ook fout opgeschreven zijn ("Hallo Laura"). */
+    static String naTrigger(String tekst, String trigger) {
+        String zonder = zonderTrigger(tekst, trigger);
+        if (!zonder.equals(tekst.trim())) return zonder;
+        String[] woorden = zonder.split("\\s+");
+        int n = trigger.split(" ").length, beste = -1;
+        double laagst = .34;
+        for (int k = Math.max(1, n - 1); k <= Math.min(n + 1, woorden.length); k++) {
+            String begin = kaal(String.join(" ", java.util.Arrays.copyOf(woorden, k)));
+            double ver = afstand(begin, trigger) / (double) trigger.length();
+            if (ver < laagst) { laagst = ver; beste = k; }
+        }
+        return beste < 0 ? zonder : String.join(" ", java.util.Arrays.copyOfRange(woorden, beste, woorden.length));
+    }
+
+    private static int afstand(String a, String b) {
+        int[] rij = new int[b.length() + 1];
+        for (int j = 0; j < rij.length; j++) rij[j] = j;
+        for (int i = 1; i <= a.length(); i++) {
+            int schuin = rij[0];
+            rij[0] = i;
+            for (int j = 1; j < rij.length; j++) {
+                int hier = Math.min(Math.min(rij[j], rij[j - 1]) + 1, schuin + (a.charAt(i - 1) == b.charAt(j - 1) ? 0 : 1));
+                schuin = rij[j];
+                rij[j] = hier;
+            }
+        }
+        return rij[b.length()];
+    }
 
     /** Haalt een triggerwoord vooraan de zin weg. */
     static String zonderTrigger(String tekst, String trigger) {

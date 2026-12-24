@@ -20,6 +20,7 @@ final class Trigger implements AutoCloseable {
     private final Model model;
     private final Recognizer oor;
     private final String[] woorden;
+    private double gevoed, begin, einde;  // milliseconden sinds het laden; Vosk telt ook door over de zinnen heen
 
     Trigger(Context c, String zin) throws IOException {
         woorden = zin.split(" ");
@@ -35,25 +36,42 @@ final class Trigger implements AutoCloseable {
 
     /** Waar zodra het triggerwoord in dit stukje afgerond is. */
     boolean hoor(short[] s) {
-        return oor.acceptWaveForm(s, s.length) && zitErin(oor.getResult(), woorden);
+        gevoed += Opname.ms(s);
+        return oor.acceptWaveForm(s, s.length) && raak(oor.getResult());
     }
 
     /** Sluit de zin nu af, bv. omdat het stil werd. */
-    boolean rondAf() { boolean ja = zitErin(oor.getFinalResult(), woorden); oor.reset(); return ja; }
+    boolean rondAf() { boolean ja = raak(oor.getFinalResult()); oor.reset(); return ja; }
+
+    private boolean raak(String json) {
+        double[] t = plek(json, woorden);
+        if (t == null) return false;
+        begin = t[0]; einde = t[1];
+        return true;
+    }
+
+    /** Hoeveel milliseconden geluid er al kwam na het triggerwoord, en hoelang het woord zelf duurde. */
+    double sindsEinde() { return gevoed - einde; }
+    double duur() { return einde - begin; }
 
     void opnieuw() { oor.reset(); }
 
-    static boolean zitErin(String json, String[] woorden) {
+    static boolean zitErin(String json, String[] woorden) { return plek(json, woorden) != null; }
+
+    /** Begin en einde van het triggerwoord in milliseconden, of null. Bij herhaling telt het laatste. */
+    static double[] plek(String json, String[] woorden) {
+        double[] uit = null;
         try {
             JSONArray r = new JSONObject(json).optJSONArray("result");
             for (int i = 0; r != null && i + woorden.length <= r.length(); i++) {
                 int n = 0;
                 while (n < woorden.length && r.getJSONObject(i + n).getString("word").equals(woorden[n])
                         && r.getJSONObject(i + n).getDouble("conf") >= ZEKER) n++;
-                if (n == woorden.length) return true;
+                if (n == woorden.length)
+                    uit = new double[]{r.getJSONObject(i).optDouble("start", 0) * 1000, r.getJSONObject(i + n - 1).optDouble("end", 0) * 1000};
             }
         } catch (JSONException e) { /* dan is het niets */ }
-        return false;
+        return uit;
     }
 
     private static synchronized File pakUit(Context c) throws IOException {

@@ -19,8 +19,10 @@ final class Server {
     static final class Fout extends IOException { Fout(String t) { super(t); } }
 
     static final class Antwoord {
-        final String tekst; final boolean gestopt;
-        Antwoord(String tekst, boolean gestopt) { this.tekst = tekst; this.gestopt = gestopt; }
+        final String tekst; final boolean gestopt, werk;
+        Antwoord(String tekst, boolean gestopt, boolean werk) { this.tekst = tekst; this.gestopt = gestopt; this.werk = werk; }
+        /** Gaat dit antwoord over een afspraak die de app nu moet opslaan of schrappen? */
+        boolean overAgenda() { return werk && (tekst.startsWith("Ik zet ze in je agenda") || tekst.startsWith("Ik haal ")); }
     }
 
     private static final int HOME = 1;
@@ -88,7 +90,7 @@ final class Server {
             JSONObject a = r.optJSONObject("antwoord");
             if (a == null) throw new Fout("Ik kreeg geen antwoord.");
             String melding = a.isNull("melding") ? "" : a.optString("melding");
-            return new Antwoord(a.optString("tekst") + (melding.isEmpty() ? "" : "\n" + melding), "gestopt".equals(a.optString("bron")));
+            return new Antwoord(a.optString("tekst") + (melding.isEmpty() ? "" : "\n" + melding), "gestopt".equals(a.optString("bron")), r.optInt("app_werk") > 0);
         } catch (org.json.JSONException e) {
             throw new Fout("Het antwoord was onleesbaar.");
         }
@@ -124,7 +126,9 @@ final class Server {
         }).start();
     }
 
-    private JSONObject json(String pad, JSONObject v, int wacht) throws IOException {
+    JSONObject haal(String pad) throws IOException { return vraag(basis(), "GET", pad, null, null, 15_000, false, null); }
+
+    JSONObject json(String pad, JSONObject v, int wacht) throws IOException {
         return metUitwijk(pad, "application/json", v.toString().getBytes(StandardCharsets.UTF_8), wacht, false, null);
     }
 

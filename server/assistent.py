@@ -67,7 +67,7 @@ from zoneinfo import ZoneInfo
 
 # ---------------------------------------------------------------- 1. Instellingen
 
-UITGAVE = 20  # het updateprogramma leest deze regel
+UITGAVE = 21  # het updateprogramma leest deze regel
 MAP = Path(__file__).resolve().parent
 DATABASE = Path(os.environ.get("ASSISTENT_DB", MAP / "assistent.db"))
 CLOUD_BESTAND = Path(os.environ.get("ASSISTENT_CLOUD", MAP / "cloud.json"))
@@ -182,6 +182,39 @@ def open_database():
             voorstellen TEXT NOT NULL DEFAULT '[]',
             gemaakt TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS commandos (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            zin TEXT NOT NULL,
+            doe TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS toestelagendas (
+            app TEXT NOT NULL,
+            nummer INTEGER NOT NULL,
+            sleutel TEXT NOT NULL,
+            PRIMARY KEY (app, nummer)
+        );
+        CREATE TABLE IF NOT EXISTS agendakeuzes (
+            sleutel TEXT PRIMARY KEY,
+            naam TEXT NOT NULL,
+            account TEXT NOT NULL,
+            roepnaam TEXT NOT NULL,
+            soort TEXT NOT NULL,
+            gebruik INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS nieuweafspraken (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            titel TEXT NOT NULL,
+            plaats TEXT NOT NULL,
+            begin TEXT NOT NULL,
+            einde TEXT NOT NULL,
+            heledag INTEGER NOT NULL,
+            sleutel TEXT NOT NULL,
+            bericht INTEGER NOT NULL,
+            gemaakt TEXT NOT NULL,
+            staat TEXT NOT NULL DEFAULT 'wacht',
+            app TEXT NOT NULL DEFAULT '',
+            event TEXT NOT NULL DEFAULT ''
+        );
         CREATE TABLE IF NOT EXISTS vertrek_gemeld (
             sleutel TEXT PRIMARY KEY,
             tijd TEXT NOT NULL
@@ -267,6 +300,10 @@ def zet_naam(naam):
 
 
 def bewaar_bericht(rol, tekst, bron="", melding="", spoor="", bronnen=()):
+    vang = getattr(lopend, "vang", None)
+    if vang is not None and rol in ("ik", "assistent", "fout"):
+        vang.append((rol, tekst, bron, melding, spoor, list(bronnen)))
+        return
     with db_slot, db:
         # Is het gesprek intussen verwijderd, dan bewaren we het antwoord ook niet meer.
         db.execute(
@@ -1136,7 +1173,15 @@ def zoek_afspraken(van, tot, soort="", zoek="", alleen=()):
         gezien.add((rij["uid"], rij["begin"]))
         uit.append({"titel": rij["titel"], "plaats": rij["plaats"], "begin": rij["begin"], "einde": rij["einde"],
                     "heledag": rij["heledag"], "agenda": agenda["naam"], "soort": agenda["soort"]})
-    return uit
+    # Wat je net met je stem toevoegde, is er nog niet via de agendalink.
+    for a in eigen_afspraken(van, tot):
+        if soort and a["soort"] != soort or alleen or zoek and not all(w in f"{a['titel']} {a['plaats']}".casefold() for w in zoekwoorden(zoek)):
+            continue
+        with db_slot:
+            binnen = db.execute("SELECT 1 FROM afspraken WHERE begin = ? AND titel = ?", (a["begin"], a["titel"])).fetchone()
+        if not binnen:
+            uit.append(a)
+    return sorted(uit, key=lambda a: (a["begin"], not a["heledag"]))
 
 
 MAANDEN = ("januari", "februari", "maart", "april", "mei", "juni", "juli", "augustus",
@@ -1370,10 +1415,6 @@ def noem_uren(a):
     b, e = date.fromisoformat(begin_dag), date.fromisoformat(eind_dag)
     return f"{b.day}/{b.month} {a['begin'][11:]} tot {e.day}/{e.month} {a['einde'][11:]}"
 
-
-ALLEEN_LEZEN = ("Ik kan je agenda's voorlopig alleen lezen, dus ik heb niets toegevoegd of gewijzigd. "
-                "Zet de afspraak zelf in je agenda, dan zie ik ze bij de volgende keer bijwerken. "
-                "Een herinnering kan ik wel maken: zeg bijvoorbeeld \"herinner me morgen om 14 uur aan de leverancier\".")
 
 
 # ---------------------------------------------------------------- 5. Taken en herinneringen
@@ -2988,11 +3029,17 @@ NAAM_VRAAG = re.compile(r"(?i)\W*((en|hallo|hey|hoi)\W+)?(hoe (heet|noem) (je|ji
 
 def _verwerk_bericht(tekst, keuze):
     """Bewaart het bericht en het antwoord. Onderbreken kan tot er iets uitgevoerd wordt."""
+    if commando_in_gesprek(tekst, keuze):
+        return
     vorige = lees_berichten(8)
     bewaar_bericht("ik", tekst)
     wijziging = laatste_wijziging()
     if ONGEDAAN_VRAAG.fullmatch(tekst):
         controleer_stop(vast=True)
+        if uitleg := schrap_nieuwe_afspraak():
+            if uitleg != "*":  # anders staat het antwoord er al
+                bewaar_bericht("assistent", uitleg, "agenda")
+            return
         bewaar_bericht("assistent", maak_ongedaan(wijziging["id"]) if wijziging
                        else "Er is in dit gesprek niets om ongedaan te maken.", "agenda")
         return
@@ -3067,7 +3114,7 @@ def _beantwoord(tekst, keuze, vorige, terug, begrepen):
             acties, antwoord, bron, melding = wat if soort == "lijst" else [], wat if soort == "antwoord" else "", "lokaal", ""
         else:
             # Bij een verbetering komt er nog tekst voor het antwoord: dan niet vooraf voorlezen.
-            beurt["stroom"] = "" if terug or begrepen else "vraag"
+            beurt["stroom"] = "" if terug or begrepen or getattr(lopend, "vang", None) is not None else "vraag"
             acties, antwoord, bron, melding = vraag_ai(tekst, geschiedenis, keuze)
         controleer_stop(vast=True)
     except AgendaVraag as vraag:
@@ -3076,7 +3123,7 @@ def _beantwoord(tekst, keuze, vorige, terug, begrepen):
             return
         controleer_stop(vast=True)
         if vraag.soort == "agenda_wijzigen":
-            bewaar("assistent", ALLEEN_LEZEN, "agenda")
+            agenda_wijzigen(tekst)
         elif vraag.soort == "taken_vraag" and (
                 not zoek_periode(tekst, date.today()) or re.search(r"\b(taak|taken|herinnering)", tekst.casefold())):
             bewaar("assistent", antwoord_taken(tekst), "agenda")
@@ -4456,6 +4503,642 @@ def antwoord_verslagen(tekst):
     return "\n\n".join(delen) + (f"\n\nEr {'zijn' if rest > 1 else 'is'} nog {rest} {'andere' if rest > 1 else 'ander'}, zie Verslagen." if rest else "")
 
 
+# --- Spraakcommando's ---
+# Vaste zinnen die meteen uitgevoerd worden, zonder AI: "nieuw gesprek", "nieuwe afspraak" en de zinnen
+# die je zelf toevoegt bij Instellingen. Een eigen commando staat voor een of meer gewone zinnen.
+
+MAX_COMMANDOS = 50
+MAX_REGELS = 5  # zinnen per eigen commando
+BELEEFD_COMMANDO = r"(?:\W*(?:hallo|hey|hoi|dag|ok[eé]?|lau?ra|alsjeblieft|kun je|kan je|wil je|ik wil|start|begin|open|maak|doe)\b)*\W*(?:met )?(?:maar |even |eens )*"
+NIEUW_GESPREK = re.compile(rf"(?i){BELEEFD_COMMANDO}(?:een |'n )?nieuwe? (?:gesprek|chat|conversatie)(?:\W+(?:starten|beginnen|openen|maken|start|alsjeblieft|aub|graag|lara))*\W*")
+COMMANDO_HULP = re.compile(r"(?i)\W*(?:(?:hallo|hey|lara)\W+)*(?:wat kan ik (?:allemaal |je )*(?:zeggen|vragen)|(?:welke|toon|geef|wat zijn)(?: de| mijn| me| alle)* (?:spraak)?commando['’]?s(?: zijn er| ken je| heb ik| kan ik gebruiken)?)\W*")
+GEEN_COMMANDO = set("ja nee neen stop ok oké oke goed hallo dag annuleer".split())
+
+
+def lees_commandos():
+    with db_slot:
+        return [dict(r) for r in db.execute("SELECT id, zin, doe FROM commandos ORDER BY zin COLLATE NOCASE")]
+
+
+def kale_zin(tekst):
+    """De zin zonder groet, naam en leestekens, om te vergelijken."""
+    t = re.sub(r"\s+", " ", re.sub(r"[^\w\s]", " ", tekst.casefold())).strip()
+    naam = "|".join(re.escape(w) for w in dict.fromkeys(["lara", "laura", *re.findall(r"\w+", lees_naam().casefold())]))
+    kaal = re.sub(rf"^(?:(?:hallo|hey|hoi) )?(?:(?:{naam})(?: |$))+", "", t)
+    return re.sub(r"(?: (?:alsjeblieft|aub))+$", "", kaal).strip() or t
+
+
+def zoek_commando(tekst):
+    """Het eigen commando dat bij deze zin past, of None. Een kleine verstaanfout mag."""
+    if len(tekst) > 120:
+        return None
+    t, beste = kale_zin(tekst), []
+    for c in lees_commandos():
+        zin = kale_zin(c["zin"])
+        if zin == t:
+            return c
+        if len(zin) >= 8 and re.findall(r"\d+", zin) == re.findall(r"\d+", t):
+            gelijk = difflib.SequenceMatcher(None, zin, t).ratio()
+            if gelijk >= .88:
+                beste.append((gelijk, c["id"], c))
+    beste.sort(reverse=True)
+    return beste[0][2] if beste and (len(beste) == 1 or beste[0][0] - beste[1][0] > .04) else None
+
+
+def bewaar_commando(zin, doe, nummer=0):
+    """Geeft een foutmelding of ''."""
+    zin = maak_schoon(zin, 80).strip(" .,!?")
+    regels = [r for r in (maak_schoon(r, 200) for r in str(doe).splitlines()) if r]
+    kaal = kale_zin(zin)
+    if len(re.sub(r"\W", "", kaal)) < 4 or kaal in GEEN_COMMANDO:
+        return "Kies een iets langere zin, zodat ik ze niet per ongeluk hoor."
+    if NIEUW_GESPREK.fullmatch(zin) or NIEUWE_AFSPRAAK.fullmatch(zin) or NIEUW_VERSLAG.fullmatch(zin):
+        return "Dat commando bestaat al."
+    if not regels:
+        return "Schrijf op wat ik dan moet doen."
+    if len(regels) > MAX_REGELS:
+        return f"Hoogstens {MAX_REGELS} zinnen per commando."
+    if is_prive(lees_cloud() or {}, zin + " " + " ".join(regels)):
+        return "Zet geen wachtwoorden in een commando."
+    ander = [c for c in lees_commandos() if c["id"] != nummer]
+    if any(kale_zin(c["zin"]) == kaal for c in ander):
+        return "Je hebt al een commando met die zin."
+    if len(ander) >= MAX_COMMANDOS:
+        return f"Je kunt hoogstens {MAX_COMMANDOS} commando's bewaren."
+    if any(kale_zin(r) == kaal for r in regels):
+        return "Een commando kan zichzelf niet uitvoeren."
+    with db_slot, db:
+        if nummer:
+            db.execute("UPDATE commandos SET zin = ?, doe = ? WHERE id = ?", (zin, "\n".join(regels), nummer))
+        else:
+            db.execute("INSERT INTO commandos (zin, doe) VALUES (?, ?)", (zin, "\n".join(regels)))
+    return ""
+
+
+def is_commando(tekst):
+    """Is deze zin zeker af? Dan hoeft de opname niet langer op stilte te wachten."""
+    with afspraak_slot:
+        bezig = any(datetime.now() - w["tijd"] < AFSPRAAK_WACHT for w in afspraak_bezig.values())
+    return bool(NIEUW_GESPREK.fullmatch(tekst) or bezig and (JA.fullmatch(tekst) or AFSPRAAK_WEG.fullmatch(tekst)) or zoek_commando(tekst))
+
+
+def commando_in_gesprek(tekst, keuze):
+    """Voert een vast of eigen commando uit. Geeft False als het er geen is."""
+    if getattr(lopend, "vang", None) is not None:
+        if afspraak_in_gesprek(tekst):
+            return True
+        return False  # een zin uit een eigen commando start geen ander commando
+    if NIEUW_GESPREK.fullmatch(tekst):
+        open_nieuw_gesprek()
+        bewaar_bericht("assistent", "Nieuw gesprek. Zeg het maar.", "lokaal")
+        return True
+    if COMMANDO_HULP.fullmatch(tekst):
+        bewaar_bericht("ik", tekst)
+        bewaar_bericht("assistent", noem_commandos(), "lokaal")
+        return True
+    # Tijdens het inspreken van een verslag of een afspraak is een zin gewoon een antwoord.
+    bezig = dit_gesprek() in afspraak_bezig or dit_gesprek() in wacht_verslag
+    if not bezig and (commando := zoek_commando(tekst)):
+        voer_commando_uit(tekst, commando, keuze)
+        return True
+    if not afspraak_past(tekst):
+        return False
+    bewaar_bericht("ik", tekst)
+    return afspraak_in_gesprek(tekst)
+
+
+def open_nieuw_gesprek():
+    oud = dit_gesprek()
+    lopend.gesprek = HOME
+    for g in (oud, HOME):
+        afspraak_bezig.pop(g, None)
+        wacht_verslag.pop(g, None)
+        voorstel_voor.pop(g, None)
+        vorige_periode.pop(g, None)
+    if oud != HOME and not lees_berichten(1, oud):
+        verwijder_gesprek(oud)  # net gemaakt voor deze ene zin
+    return begin_nieuw_gesprek()
+
+
+def voer_commando_uit(tekst, commando, keuze):
+    """Doet de zinnen van een eigen commando na elkaar en maakt er een antwoord van."""
+    regels = commando["doe"].split("\n")
+    if any(NIEUW_GESPREK.fullmatch(r) for r in regels):
+        open_nieuw_gesprek()
+        regels = [r for r in regels if not NIEUW_GESPREK.fullmatch(r)]
+        if not regels:
+            bewaar_bericht("assistent", "Nieuw gesprek. Zeg het maar.", "lokaal")
+            return
+    bewaar_bericht("ik", tekst)
+    lopend.vang = uit = []
+    try:
+        for regel in regels:
+            _verwerk_bericht(regel, keuze)
+            if uit and uit[-1][2] == "gestopt":
+                break
+    finally:
+        lopend.vang = None
+    uit = [u for u in uit if u[0] in ("assistent", "fout")]
+    if not uit:
+        bewaar_bericht("fout", "Dat commando gaf geen antwoord.")
+        return
+    bronnen = [b for u in uit for b in u[5]]
+    # Zit er iets uit je agenda bij, dan blijft het hele antwoord weg bij de cloud.
+    bron = next((b for b in ("agenda", "verslag", "geheugen", "internet", "cloud") if any(u[2] == b for u in uit)), uit[-1][2])
+    spoor = [s for u in uit if u[4] for s in json.loads(u[4])]
+    bewaar_bericht("fout" if all(u[0] == "fout" for u in uit) else "assistent",
+                   "\n\n".join(("⚠ " if u[0] == "fout" and len(uit) > 1 else "") + u[1] for u in uit), bron,
+                   ", ".join(dict.fromkeys(u[3] for u in uit if u[3])), json.dumps(spoor, ensure_ascii=False) if spoor else "", bronnen)
+
+
+def noem_commandos():
+    eigen = lees_commandos()
+    return ("Dit kun je altijd zeggen:\n- Nieuw gesprek\n- Nieuwe afspraak\n- Nieuw verslag\n- Herinner me morgen om 9 uur aan de post\n"
+            "- Wat staat er vandaag in mijn agenda\n- Zet melk op de lijst\n"
+            + ("\nJe eigen commando's:\n" + "\n".join(f"- {c['zin']}" for c in eigen) if eigen
+               else "\nJe eigen commando's voeg je toe bij Instellingen."))
+
+
+# --- Nieuwe afspraak ---
+# Een gesprekje dat vraagt wat nog ontbreekt, alles voorleest en pas bewaart na een ja. De assistent
+# schrijft zelf niet in Google of Outlook: de Android-app zet de afspraak in de agenda van de telefoon,
+# en Android werkt het account bij. Zo is er geen extra aanmelding nodig. Dit deel gebruikt geen AI,
+# dus er gaat niets van de afspraak naar de cloud.
+
+AFSPRAAK_WACHT = timedelta(minutes=15)
+AFSPRAAK_DUUR = 60  # minuten, als je niets zegt
+AFSPRAAK_TOON = timedelta(days=2)  # zo lang tonen we ze zelf; daarna moet ze via de agendalink binnen zijn
+afspraak_slot = threading.RLock()
+afspraak_bezig = {}  # per gesprek: wat er al bekend is
+
+JA = re.compile(r"(?i)\W*(?:(?:ja|jawel|yes|jep|ok[eé]?|goed|prima|perfect|zeker|graag|akkoord|juist|correct|(?:dat|het|alles)? ?klopt(?: helemaal)?|(?:dat )?is (?:goed|juist|ok[eé]?)|doe maar|(?:bewaar|zet)(?: (?:ze|hem|het|maar|er|erin|in|mijn|de|agenda))*|dank je|bedankt|lara)\b\W*)+")
+NEE = re.compile(r"(?i)\W*(?:(?:nee|neen|nog niet|(?:dat )?klopt niet|niet juist|fout|verkeerd)\b\W*)+")
+AFSPRAAK_WEG = re.compile(r"(?i)\W*(?:(?:nee|neen|oei|sorry)\W+)?(?:annule\w*|stop(?: maar)?|laat(?: het| dat| ze)? maar(?: zitten)?|vergeet(?: het)?(?: maar)?|toch niet|geen afspraak|niet bewaren)(?: (?:de|die|deze) afspraak)?(?:\W+(?:bedankt|dank je|lara))*\W*")
+GEEN_ADRES = re.compile(r"(?i)\W*(?:(?:nee|neen|geen|niet nodig|dat is niet nodig|(?:dat )?weet ik (?:nog )?niet|zonder|sla over|overslaan|leeg|niets)\b\W*(?:adres|plaats|locatie|nodig)?\W*)+")
+NIEUWE_AFSPRAAK = re.compile(
+    r"(?is)\W*(?:(?:hallo|hey|ok[eé]?|lara|kun je|kan je|wil je|ik wil(?: graag)?|graag)\b\W*)*"
+    r"(?:(?:(?:maak|plan|noteer|voeg|zet|schrijf|start|begin|bewaar)\b(?: me| eens| even| maar| voor mij)*\s+)(?:een |'n |mijn |de )?(?:nieuwe )?|(?:een )?nieuwe )afspraak\b"
+    r"(?:\s+(?:maken|toevoegen|toe|plannen|inplannen|noteren|bewaren|starten|in(?=\s+(?:met|bij|voor|op)\b|\W*$)))?[\s:,.!?-]*(.*)")
+
+_DELEN = r"(?:in de |de |['’]s )?(?:voormiddag|namiddag|middag|avond|ochtend|morgens|middags|avonds)\b"
+_DAGWOORD = (rf"(?:(?:volgende week|komende|aanstaande|volgende|deze)\s+)?(?:{'|'.join(DAGEN)})(?:voormiddag|namiddag|middag|avond|ochtend|morgen)?(?:\s+volgende week)?"
+             r"|vandaag|vanavond|vanmiddag|vannamiddag|vanmorgen|vanochtend|overmorgen|morgen(?:vroeg|avond|middag|namiddag|ochtend|voormiddag)?")
+AFSPRAAK_DAG = re.compile(
+    rf"(?i)\b(?:op\s+)?(?:(?:over|binnen)\s+{GETAL}\s+(?:dag|dagen|week|weken|maand|maanden)"
+    rf"|(?:(?:{'|'.join(DAGEN)})\s+)?(?:de\s+)?\d{{1,2}}(?:e|ste|de)?\s+(?:{'|'.join(MAANDEN)})(?:\s+\d{{4}})?"
+    rf"|(?:(?:{'|'.join(DAGEN)})\s+)?\d{{1,2}}[/-]\d{{1,2}}(?:[/-]\d{{2,4}})?(?!\d)|{_DAGWOORD})\b")
+_KLOK = rf"(?:(?:half|kwart over|kwart voor)\s+{GETAL}(?:\s+uur)?|\d{{1,2}}\s?[:.uh]\s?\d{{2}}(?:\s*uur)?|{GETAL}\s?(?:uur|u)\b(?:\s+\d{{2}}\b)?)"
+AFSPRAAK_SPAN = re.compile(rf"(?i)\b(?:(?:van|vanaf|tussen|om)\s+|(?={_KLOK}\s+tot\b))(?P<van>{_KLOK}|{GETAL})\s+(?:tot(?: en met)?|en)\s+(?P<tot>{_KLOK}|{GETAL}\b)(?:\s+{_DELEN})?")
+AFSPRAAK_STRAKS = re.compile(rf"(?i)\b(?:over|binnen)\s+(?:{GETAL}\s+)?(?:half ?uur|kwartier|minuten|uur|uren)\b")
+AFSPRAAK_DUURT = re.compile(
+    rf"(?i)(?:\b(?:en\s+)?(?:(?:het|dat|die|ze)\s+)?(?:duurt|duur(?: is)?|gedurende)\s+(?:ongeveer\s+)?({GETAL}(?:\s+en\s+een\s+half)?\s+(?:uur|uren|minuten)(?:\s+en\s+(?:een\s+)?(?:half|kwartier))?|anderhalf uur|(?:een\s+)?half ?uur|(?:een\s+|drie\s+)?kwartier)"
+    rf"|\b(?:van\s+|voor\s+)?(anderhalf uur|een half ?uur|(?:een\s+|drie\s+)kwartier|{GETAL}\s+minuten)(?:\s+lang)?|\b(?:van\s+)?({GETAL}\s+(?:uur|uren))\s+lang|\b(?:van|voor)\s+(een uur|{GETAL}\s+uren))\b")
+AFSPRAAK_KLOK = re.compile(rf"(?i)\b(?:(?:om|rond|tegen|vanaf|van)\s+)?{_KLOK}(?:\s+{_DELEN})?|\b(?:om|rond|tegen)\s+\d{{1,2}}\b(?:\s+{_DELEN})?")
+AFSPRAAK_DEEL = re.compile(r"(?i)(?<!\w)(?:in de |['’]s )(?:voormiddag|namiddag|middag|avond|ochtend|morgens|middags|avonds)\b")
+STRAAT = (r"(?:(?:[A-ZÀ-Ý0-9][\w'’.-]*\s+){0,4}?[\w'’.-]*(?:straat|straatje|laan|weg|plein|steenweg|baan|dreef|lei|kaai|markt|dijk|hof|pad|singel|ring|berg|veld|park|gracht|vest|dam|brug|wijk|heide|kouter|lindelaan|zone)"
+          r")")
+_NUMMER = rf"\d+(?!\d|\s*(?:{'|'.join(MAANDEN)}|uur|u\b)|[:.]\d)(?:\s?[a-zA-Z]\b)?(?:\s*(?:bus|/)\s*\w+)?"  # geen datum of uur
+_STAD = r"[A-ZÀ-Ý][\w'’]+(?:[ -](?:[A-ZÀ-Ý][\w'’]+|aan|de|den|op|ten|sur|la)(?=[ -][A-ZÀ-Ý])|[ -][A-ZÀ-Ý][\w'’]+)*"
+_IN_STAD = rf"(?:,?\s+(?:(?:in|te)\s+)?(?:\d{{4}}\s+)?{_STAD}|,?\s+(?:in|te)\s+(?:\d{{4}}\s+)?[\w'’-]+)"
+_VOOR = r"(?:[Ii]n|[Oo]p|[Aa]an|[Bb]ij|[Nn]aar)\s+(?:de\s+|het\s+)?"
+AFSPRAAK_STRAAT = re.compile(rf"(?:\b{_VOOR})?\b(?P<a>{STRAAT}\s+{_NUMMER}{_IN_STAD}?)"
+                             rf"|(?:\b{_VOOR}|[,¦]\s*)(?P<b>(?:[A-ZÀ-Ý][\w'’.-]*\s+){{1,3}}{_NUMMER}{_IN_STAD}?)"  # "Nieuwe Haven 12"
+                             rf"|\b(?:[Ii]n|[Oo]p|[Aa]an)\s+(?:de\s+|het\s+)(?P<c>[\w'’.-]*(?:straat|laan|steenweg|plein|dreef|kaai|markt)\b{_IN_STAD}?)")
+AFSPRAAK_ADRES = re.compile(r"(?i)\b(?:(?:en\s+)?(?:op\s+|met\s+(?:als\s+)?)?(?:het\s+|de\s+)?(?:adres|locatie|plaats)(?:\s+(?:is|wordt|moet zijn))?\s*:?)\s+([^¦;]+)")
+AFSPRAAK_STAD = re.compile(rf"\b(?:in|te)\s+({_STAD}|\d{{4}}\s+{_STAD})")
+AFSPRAAK_ONLINE = re.compile(r"(?i)\b(online|(?:via |op )?(?:teams|zoom|google meet)|telefonisch)\b")
+AFSPRAAK_TITEL = re.compile(r"(?i)\W*(?:(?:nee|neen|maar)\W+)*(?:(?:de\s+)?(?:titel|naam|omschrijving|onderwerp)(?:\s+(?:is|wordt|moet(?: zijn)?))?|noem\s+(?:het|ze|hem)|het heet)\s*:?\s+(.+?)(?:\s+(?:zijn|worden))?\W*")
+
+
+def lees_toestelagendas(alleen_gebruikt=False):
+    """De agenda's op je telefoon waarin de app mag schrijven. Dezelfde agenda op twee telefoons telt een keer."""
+    with db_slot:
+        rijen = db.execute("SELECT k.* FROM agendakeuzes k WHERE EXISTS (SELECT 1 FROM toestelagendas t WHERE t.sleutel = k.sleutel) ORDER BY k.rowid").fetchall()
+    return [dict(r) for r in rijen if r["gebruik"] or not alleen_gebruikt]
+
+
+def meld_toestelagendas(app, agendas):
+    """De app zegt welke agenda's er op dat toestel staan. Een lege lijst: de schakelaar staat uit."""
+    app = re.sub(r"[^\w-]", "", str(app))[:40]
+    if not app or not isinstance(agendas, list):
+        raise ValueError
+    with db_slot, db:
+        db.execute("DELETE FROM toestelagendas WHERE app = ?", (app,))
+        bezet = {r["roepnaam"].casefold() for r in db.execute("SELECT roepnaam FROM agendakeuzes")}
+        for a in agendas[:40]:
+            nummer, naam, account = int(a["id"]), maak_schoon(a.get("naam"), 80), maak_schoon(a.get("account"), 120)
+            sleutel = f"{account}|{naam}"
+            db.execute("INSERT OR REPLACE INTO toestelagendas (app, nummer, sleutel) VALUES (?, ?, ?)", (app, nummer, sleutel))
+            if db.execute("SELECT 1 FROM agendakeuzes WHERE sleutel = ?", (sleutel,)).fetchone():
+                continue
+            # Een voorlopige roepnaam; bij Instellingen kies je er een die je vlot uitspreekt.
+            roep = maak_schoon(re.sub(r"[._]+", " ", re.sub(r"@.*", "", naam)), 30) or "Agenda"
+            basis, n = roep[:1].upper() + roep[1:], 2
+            roep = basis
+            while roep.casefold() in bezet:
+                roep, n = f"{basis} {n}", n + 1
+            bezet.add(roep.casefold())
+            soort = next((s for s, p in SOORT_WOORDEN if re.search(p, f"{naam} {account}".casefold())), "Privé")
+            db.execute("INSERT INTO agendakeuzes (sleutel, naam, account, roepnaam, soort, gebruik) VALUES (?, ?, ?, ?, ?, 1)", (sleutel, naam, account, roep, soort))
+
+
+def wijzig_toestelagenda(sleutel, roepnaam, soort, gebruik):
+    roepnaam = maak_schoon(re.sub(r"[^\w '’-]", "", str(roepnaam)), 30)
+    if len(re.sub(r"\W", "", roepnaam)) < 2:
+        return "Geef een naam van minstens twee letters."
+    if soort not in AGENDA_SOORTEN:
+        return "Kies School, Zelfstandig of Privé."
+    if any(a["roepnaam"].casefold() == roepnaam.casefold() and a["sleutel"] != sleutel for a in lees_toestelagendas()):
+        return "Een andere agenda heet al zo."
+    with db_slot, db:
+        db.execute("UPDATE agendakeuzes SET roepnaam = ?, soort = ?, gebruik = ? WHERE sleutel = ?", (roepnaam, soort, 1 if gebruik else 0, sleutel))
+    return ""
+
+
+def kies_toestelagenda(tekst, los=True):
+    """De genoemde agenda, of None. 'los' laat ook "de tweede" en kleine verstaanfouten toe, als antwoord op de vraag welke."""
+    woord = r"\w+"
+    agendas, t = lees_toestelagendas(True), " ".join(re.findall(woord, tekst.casefold()))
+    raak = [a for a in agendas if f" {' '.join(re.findall(woord, a['roepnaam'].casefold()))} " in f" {t} "]
+    if raak:
+        return max(raak, key=lambda a: len(a["roepnaam"]))
+    for soort, patroon in SOORT_WOORDEN:
+        zo = [a for a in agendas if a["soort"] == soort]
+        if len(zo) == 1 and re.search(patroon, t):
+            return zo[0]
+    if not los:
+        return None
+    for i, woorden in enumerate(("eerste|een|1", "tweede|twee|2", "derde|drie|3", "vierde|vier|4", "vijfde|vijf|5")):
+        if i < len(agendas) and re.fullmatch(rf"(?:in |op |de |nummer |agenda )*(?:{woorden})(?: agenda)?", t):
+            return agendas[i]
+    if re.search(r"\blaatste\b", t) and agendas:
+        return agendas[-1]
+    t = re.sub(r"^(?:in |de |het |mijn |agenda |kalender )+|(?: agenda| kalender)$", "", t)
+    dichtst = sorted(((difflib.SequenceMatcher(None, a["roepnaam"].casefold(), t).ratio(), i) for i, a in enumerate(agendas)), reverse=True)
+    return agendas[dichtst[0][1]] if dichtst and dichtst[0][0] >= .7 and (len(dichtst) == 1 or dichtst[0][0] - dichtst[1][0] > .1) else None
+
+
+def ontleed_afspraak(tekst):
+    """Haalt agenda, tijd, duur en adres uit de zin. Wat overblijft is de titel. Alles nog als tekst."""
+    uit = {"dag": "", "klok": "", "deel": "", "duur": 0, "heledag": False, "plaats": "", "stad": "", "agenda": None, "titel": "", "geen_adres": False}
+    t = " " + re.sub(r"\s+", " ", tekst).strip().rstrip(".!?") + " "
+
+    def neem(patroon, doe, keer=1):
+        nonlocal t
+        for _ in range(keer):
+            g = patroon.search(t)
+            if not g:
+                return
+            t = t[:g.start()] + " ¦ " + t[g.end():]
+            doe(g)
+
+    namen = "|".join(re.escape(n) for n in sorted({a["roepnaam"] for a in lees_toestelagendas(True)}
+                                                  | {"school", "zelfstandige", "zelfstandig", "privé", "prive"}, key=len, reverse=True))
+
+    def zet_agenda(g):
+        naam = next((x for x in g.groups() if x), "")
+        uit["agenda"] = kies_toestelagenda(naam, los=False) if naam else None
+
+    neem(re.compile(rf"(?i)\b(?:en\s+)?(?:zet (?:het|ze|die) )?(?:in|op|voor|bij)\s+(?:(?:de|het|mijn|m'n)\s+)?(?:({namen})[ -]?(?:agenda|kalender)\b|(?:agenda|kalender)\b(?:\s+(?:van\s+)?({namen})\b)?)|\bagenda\s*:?\s+({namen})\b"), zet_agenda)
+    if g := re.search(r"(?i)\b(?:de\s+)?(?:hele|ganse|heel de) dag\b", t):
+        uit["heledag"], t = True, t[:g.start()] + " ¦ " + t[g.end():]
+    neem(re.compile(r"(?i)\b(?:en\s+)?(?:geen|zonder)\s+(?:adres|plaats|locatie)\b"), lambda g: uit.update(geen_adres=True))
+    neem(AFSPRAAK_SPAN, lambda g: uit.update(klok="om " + g["van"] + ("" if re.search(r"(?i)uur|u\b|[:.]", g["van"]) or g["van"].casefold().startswith(("half", "kwart")) else " uur"),
+                                             duur=round(lees_duur(f"van {g['van']} tot {g['tot']}") * 60)))
+    neem(AFSPRAAK_STRAKS, lambda g: uit.update(dag=g[0].strip(), klok=g[0].strip()))
+    neem(AFSPRAAK_DUURT, lambda g: uit.update(duur=round(lees_duur(next(x for x in g.groups() if x)) * 60) or 60))
+    if not uit["klok"]:
+        neem(AFSPRAAK_KLOK, lambda g: uit.update(klok=g[0].strip()))
+    if (g := AFSPRAAK_ADRES.search(t)) and (plek := g[1]).strip():
+        # Het uitdrukkelijke adres loopt tot de volgende dag, het uur of de agenda.
+        d = AFSPRAAK_DAG.search(plek)
+        while d and re.search(r"\d", d[0]) and re.search(rf"(?i){STRAAT}\s*$", plek[:d.start()]):
+            d = AFSPRAAK_DAG.search(plek, d.end())
+        stuk = plek[:d.start()] if d else plek
+        uit["plaats"] = stuk
+        t = t[:g.start()] + " ¦ " + (plek[d.start():] if d else "") + " " + t[g.end():]
+    elif g := AFSPRAAK_STRAAT.search(t):
+        uit["plaats"] = g["a"] or g["b"] or g["c"]
+        t = t[:g.start()] + " ¦ " + t[g.end():]
+    neem(AFSPRAAK_DAG, lambda g: uit.update(dag=uit["dag"] + " " + g[0].strip()))
+    neem(AFSPRAAK_DEEL, lambda g: uit.update(deel=g[0].strip()))
+    if not uit["plaats"]:
+        neem(AFSPRAAK_ONLINE, lambda g: uit.update(plaats=g[1][:1].upper() + g[1][1:]))
+    if not uit["plaats"]:
+        neem(AFSPRAAK_STAD, lambda g: uit.update(stad=g[1]))
+    uit["plaats"] = netjes_adres(uit["plaats"])
+    if not uit["deel"] and (g := re.search(r"(?i)(voormiddag|namiddag|avond|ochtend|middag|vroeg|vanmorgen)", uit["dag"])):
+        uit["deel"] = "in de " + g[1] if g[1].casefold() not in ("vroeg", "vanmorgen") else "'s ochtends"
+    delen = [re.sub(r"^[\s,.:;-]+|[\s,.:;-]+$", "", d) for d in t.split("¦")]
+    delen = [re.sub(r"(?i)^(?:(?:en|dat|het|is|om|op|voor de)\s+)+(?=\w)|(?:\s|^)(?:en|om|op|in|van|voor|bij|met|is|het|de|een)$", "", d).strip(" ,.:;-") for d in delen]
+    uit["titel"] = maak_titel(" ".join(d for d in delen if d))
+    return uit
+
+
+def netjes_adres(tekst):
+    tekst = re.sub(r"(?i)^\W*(?:(?:het|dat|de|adres|is|in|op|aan|naar|locatie|plaats)\b\s*:?\s*)+(?=\S)", "", maak_schoon(tekst, 140)).strip(" ,.;:-")
+    tekst = re.sub(r"(?i)(?<=\d)(\s?[a-z])?\s*,?\s+(?:in|te)\s+(?=\w)", lambda g: (g[1] or "") + ", ", tekst)
+    return tekst[:1].upper() + tekst[1:]
+
+
+def maak_titel(tekst):
+    t = re.sub(r"(?i)^(?:(?:ik (?:heb|moet)|we hebben|er is|zet|plan|noteer|voeg|maak|schrijf|reserveer|bewaar|nieuwe|een|mijn|de|het|genaamd|met als (?:titel|naam)|titel|naam)\b\s*:?\s*)+", "", tekst)
+    t = re.sub(r"(?i)\s+(?:in|toe|toevoegen|zetten|plannen|inplannen|noteren|gepland)$", "", " " + t).strip(" ,.:;-")
+    if re.match(r"(?i)(?:met|bij|voor|over)\b", t):
+        t = "Afspraak " + t
+    t = "" if re.fullmatch(r"(?i)(?:de |een )?(?:afspraak|en|dan|dat|het|is|ja|nee|euh|uh)?", t) else t
+    return maak_schoon(t[:1].upper() + t[1:], 120)
+
+
+def vul_afspraak(w, d, nu, titel=True):
+    """Neemt over wat er in de zin stond. Geeft waar als er iets nieuws bij was."""
+    iets = False
+    if d["agenda"]:
+        w["agenda"], iets = d["agenda"]["sleutel"], True
+    if d["heledag"]:
+        w.update(heledag=True, uur=""); iets = True
+    deel = d["deel"] or w.get("deel", "")
+    if d["deel"]:
+        w["deel"] = d["deel"]
+    if d["dag"] or d["klok"]:
+        iets, straks = True, d["dag"] == d["klok"] and bool(d["klok"])
+        if straks:
+            dag, uur, _ = lees_wanneer(d["klok"], nu)
+            w.update(dag=dag, uur=uur, heledag=False)
+        else:
+            if d["dag"]:
+                woorden = d["dag"]
+                if re.search(rf"(?i)\d\s*(?:e|ste|de)?\s*(?:[/-]\s*\d|{'|'.join(MAANDEN)})", woorden):  # "vrijdag 8 januari": de datum telt
+                    woorden = re.sub(rf"(?i)\b(?:{'|'.join(DAGEN)})\b", "", woorden)
+                dag = lees_wanneer(woorden, nu)[0]
+                if dag:
+                    w["dag"] = dag
+            if d["klok"]:
+                klok = re.sub(r"(?i)^(?:vanaf|van|rond|tegen)\b", "om", d["klok"])
+                if d["dag"] or w.get("dag"):
+                    tijd = zoek_uur(f"{klok} {deel}")
+                    if tijd:
+                        w.update(uur=f"{tijd[0]:02}:{tijd[1]:02}", heledag=False)
+                else:
+                    dag, uur, _ = lees_wanneer(f"{klok} {deel}", nu)
+                    w.update(dag=dag, uur=uur, heledag=False)
+    if d["duur"]:
+        w["duur"], iets = d["duur"], True
+    if d["plaats"]:
+        w["plaats"], iets = d["plaats"], True
+        w["adres_af"] = True
+    elif d["stad"]:
+        w["plaats"], iets = d["stad"], True
+    elif d["geen_adres"]:
+        w.update(plaats="", adres_af=True)
+        iets = True
+    if titel and d["titel"] and not w["titel"]:
+        w["titel"], iets = d["titel"], True
+    return iets
+
+
+def afspraak_verlopen(w, nu):
+    if not w["dag"]:
+        return False
+    if w["heledag"] or not w["uur"]:
+        return w["dag"] < nu.date()
+    return datetime.fromisoformat(f"{w['dag']} {w['uur']}") <= nu
+
+
+def afspraak_tijden(w):
+    if w["heledag"]:
+        return f"{w['dag']} 00:00", f"{w['dag'] + timedelta(days=1)} 00:00"
+    begin = datetime.fromisoformat(f"{w['dag']} {w['uur']}")
+    return begin.isoformat(" ", "minutes"), (begin + timedelta(minutes=w["duur"] or AFSPRAAK_DUUR)).isoformat(" ", "minutes")
+
+
+def noem_nieuwe(w):
+    """Dag en uren, om voor te lezen."""
+    begin, einde = afspraak_tijden(w)
+    dag = noem_dag(w["dag"]).capitalize()
+    if w["heledag"]:
+        return f"{dag}, de hele dag"
+    return f"{dag} van {begin[11:]} tot {einde[11:]}" + ("" if einde[:10] == begin[:10] else " de dag erna")
+
+
+def volgende_vraag(w, nu):
+    """De tekst van de volgende vraag, of de samenvatting als alles bekend is."""
+    vooraf = ""
+    if afspraak_verlopen(w, nu):
+        w.update(dag=None, uur="", heledag=False)
+        vooraf = "Dat moment is al voorbij. "
+    agendas = lees_toestelagendas(True)
+    if w["agenda"] not in [a["sleutel"] for a in agendas]:
+        w["agenda"] = agendas[0]["sleutel"] if len(agendas) == 1 else ""
+    if not w["titel"]:
+        w["vraagt"] = "titel"
+        return vooraf + ("Voor wie of wat is de afspraak?" if w["dag"] else "Voor wie of wat is de afspraak, en wanneer?")
+    if not w["dag"]:
+        w["vraagt"] = "dag"
+        return vooraf + "Wanneer is het? Zeg de dag en het uur."
+    if not w["uur"] and not w["heledag"]:
+        w["vraagt"] = "uur"
+        return vooraf + f"Hoe laat, {noem_dag(w['dag'])}? Je kunt ook \"hele dag\" zeggen."
+    if not w["adres_af"]:
+        w["vraagt"] = "adres"
+        return (f"Wat is het adres in {w['plaats']}? Zeg \"geen\" als {w['plaats']} volstaat." if w["plaats"]
+                else "Wat is het adres? Zeg \"geen\" als dat niet nodig is.")
+    if not w["agenda"]:
+        w["vraagt"] = "agenda"
+        namen = [a["roepnaam"] for a in agendas]
+        return f"In welke agenda: {', '.join(namen[:-1])} of {namen[-1]}?"
+    w["vraagt"] = "ja"
+    begin, einde = afspraak_tijden(w)
+    botst = [] if w["heledag"] else [a["titel"] for a in zoek_afspraken(w["dag"], w["dag"]) if not a["heledag"] and a["begin"] < einde and a["einde"] > begin]
+    agenda = next(a for a in agendas if a["sleutel"] == w["agenda"])
+    return "\n".join(filter(None, [
+        f"{w['titel']}.", noem_nieuwe(w) + ".", (w["plaats"] or "Zonder adres") + ".", f"Agenda: {agenda['roepnaam']}.",
+        f"Let op: dan heb je ook {' en '.join(botst[:3])}." if botst else "",
+        "Herhalen kan ik nog niet, dus ik zet ze er één keer in." if w["herhaalt"] else "",
+        "Klopt dat? Zeg ja, of zeg wat er anders moet."]))
+
+
+def afspraak_past(tekst):
+    """Hoort deze zin bij een nieuwe afspraak?"""
+    w = afspraak_bezig.get(dit_gesprek())
+    if w and datetime.now() - w["tijd"] > AFSPRAAK_WACHT:
+        afspraak_bezig.pop(dit_gesprek(), None)
+        w = None
+    if NIEUWE_AFSPRAAK.fullmatch(tekst) and dit_gesprek() not in wacht_verslag:
+        return True
+    # Een duidelijke andere vraag tussendoor krijgt gewoon antwoord; de afspraak blijft openstaan.
+    return bool(w) and (JA.fullmatch(tekst) is not None or vlugge_opdracht(tekst) is None and not NIEUW_VERSLAG.fullmatch(tekst) and not VERTREK_VRAAG.fullmatch(tekst))
+
+
+def afspraak_in_gesprek(tekst):
+    """Een stap in het maken van een afspraak. Geeft False als de zin daar niet over gaat."""
+    if not afspraak_past(tekst):
+        return False
+    if g := NIEUWE_AFSPRAAK.fullmatch(tekst):
+        begin_afspraak(g[1])
+        return True
+    w, nu, t = afspraak_bezig[dit_gesprek()], datetime.now(), re.sub(r"\s+", " ", tekst).strip()
+    w["tijd"] = nu
+    if AFSPRAAK_WEG.fullmatch(t):
+        afspraak_bezig.pop(dit_gesprek(), None)
+        bewaar_bericht("assistent", "Goed, ik bewaar geen afspraak.", "agenda")
+        return True
+    vraagt, begrepen = w["vraagt"], True
+    if titel := AFSPRAAK_TITEL.fullmatch(t):
+        w["titel"] = maak_titel(titel[1])
+    elif vraagt == "ja" and JA.fullmatch(t):
+        bewaar_nieuwe_afspraak(w)
+        return True
+    elif vraagt == "ja" and NEE.fullmatch(t):
+        bewaar_bericht("assistent", "Wat moet er anders? Zeg bijvoorbeeld: om 3 uur, of het adres is Kerkstraat 5 in Gent. Zeg annuleer om te stoppen.", "agenda")
+        return True
+    elif vraagt == "adres" and GEEN_ADRES.fullmatch(t):
+        w["adres_af"] = True
+    elif vraagt == "adres":
+        d = ontleed_afspraak(t)
+        w["plaats"] = netjes_adres(re.split(r"(?i)\s+(?:en )?in (?:mijn |de )?(?:\w+ ?)?agenda\b", t)[0])
+        w["adres_af"] = True
+        if d["agenda"]:
+            w["agenda"] = d["agenda"]["sleutel"]
+    elif vraagt == "agenda":
+        a = kies_toestelagenda(t)
+        if a:
+            w["agenda"] = a["sleutel"]
+        else:  # misschien verbeter je nog iets: "het is om 4 uur"
+            begrepen = vul_afspraak(w, ontleed_afspraak(t), nu, titel=False)
+    else:
+        if vraagt == "uur" and (g := re.fullmatch(rf"(?i)\W*(?:om |rond )?({GETAL})\W*", t)):
+            t = f"om {g[1]} uur"
+        d = ontleed_afspraak(re.sub(r"(?i)^\W*(?:(?:nee|neen|maar|ja)\W+)+", "", t))
+        begrepen = vul_afspraak(w, d, nu, titel=vraagt == "titel")
+        if not begrepen and vraagt == "ja" and len(t.split()) <= 6 and (a := kies_toestelagenda(t, los=False)):
+            w["agenda"], begrepen = a["sleutel"], True  # "nee, in privé"
+    vraag = volgende_vraag(w, nu)
+    bewaar_bericht("assistent", ("" if begrepen else "Dat begreep ik niet. ") + vraag, "agenda")
+    return True
+
+
+def begin_afspraak(tekst):
+    """Start het gesprekje met wat er al gezegd is."""
+    if not lees_toestelagendas(True):
+        bewaar_bericht("assistent", GEEN_TOESTELAGENDA, "agenda")
+        return
+    nu = datetime.now()
+    w = {"tijd": nu, "titel": "", "dag": None, "uur": "", "duur": 0, "heledag": False, "plaats": "", "adres_af": False,
+         "agenda": "", "vraagt": "", "herhaalt": bool(zoek_herhaling(tekst))}
+    vul_afspraak(w, ontleed_afspraak(tekst), nu)
+    afspraak_bezig[dit_gesprek()] = w
+    bewaar_bericht("assistent", volgende_vraag(w, nu), "agenda")
+
+
+GEEN_TOESTELAGENDA = ("Ik kan nog niet in je agenda schrijven. Open op je telefoon de Lara-app, ga naar Instellingen van de app en zet "
+                      "\"Afspraken in mijn agenda zetten\" aan. Daarna kun je \"nieuwe afspraak\" zeggen.")
+AGENDA_ANDERS = re.compile(r"(?i)\b(verplaats\w*|verzet\w*|verschuif\w*|annule\w*|verwijder\w*|schrap\w*|wis\b|wijzig\w*|verander\w*|afzeg\w*|afgelast|zeg .* af|haal .* (?:uit|weg)|niet door\w*|valt weg)\b")
+
+
+def agenda_wijzigen(tekst):
+    """De AI denkt dat er iets in de agenda moet veranderen."""
+    if AGENDA_ANDERS.search(tekst):
+        bewaar_bericht("assistent", "Een afspraak verplaatsen of schrappen kan ik nog niet. Doe dat voorlopig zelf in je agenda. Ik heb niets gewijzigd.", "agenda")
+    else:
+        begin_afspraak(tekst)
+
+
+def bewaar_nieuwe_afspraak(w):
+    afspraak_bezig.pop(dit_gesprek(), None)
+    controleer_stop(vast=True)
+    begin, einde = afspraak_tijden(w)
+    roep = next((a["roepnaam"] for a in lees_toestelagendas() if a["sleutel"] == w["agenda"]), "")
+    with db_slot:
+        bewaar_bericht("assistent", f"Ik zet ze in je agenda {roep}. Dat gebeurt zodra de app op je telefoon verbinding heeft, meestal binnen een kwartier.", "agenda")
+        bericht = db.execute("SELECT MAX(id) AS id FROM berichten").fetchone()["id"]
+        with db:
+            db.execute("INSERT INTO nieuweafspraken (titel, plaats, begin, einde, heledag, sleutel, bericht, gemaakt) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                       (w["titel"], w["plaats"], begin, einde, 1 if w["heledag"] else 0, w["agenda"], bericht, datetime.now().isoformat(" ", "seconds")))
+
+
+def eigen_afspraken(van, tot):
+    """Net gemaakte afspraken, tot ze via de agendalink binnenkomen."""
+    grens = (datetime.now() - AFSPRAAK_TOON).isoformat(" ", "seconds")
+    with db_slot:
+        rijen = db.execute(
+            "SELECT n.*, k.roepnaam, k.soort FROM nieuweafspraken n JOIN agendakeuzes k ON k.sleutel = n.sleutel "
+            "WHERE n.staat IN ('wacht', 'bezig', 'bewaard') AND (n.gemaakt > ? OR n.staat != 'bewaard') AND n.begin < ? AND n.einde > ?",
+            (grens, f"{tot + timedelta(days=1)} 00:00", f"{van} 00:00")).fetchall()
+    return [{"titel": r["titel"], "plaats": r["plaats"], "begin": r["begin"], "einde": r["einde"], "heledag": r["heledag"],
+             "agenda": r["roepnaam"], "soort": r["soort"]} for r in rijen]
+
+
+# --- Werk voor de app ---
+# De app haalt op wat er klaarstaat (GET), claimt het, voert het uit en meldt het resultaat. Claimen zorgt dat
+# twee telefoons met dezelfde agenda de afspraak niet allebei maken.
+
+
+def werk_voor(app):
+    with db_slot:
+        rijen = db.execute(
+            "SELECT DISTINCT n.id, n.titel, n.plaats, n.begin, n.einde, n.heledag, n.staat, n.gemaakt, "
+            "(SELECT nummer FROM toestelagendas t WHERE t.app = ? AND t.sleutel = n.sleutel LIMIT 1) AS agenda FROM nieuweafspraken n "
+            "WHERE (n.staat = 'wacht' OR n.staat IN ('bezig', 'weg') AND n.app = ?) ORDER BY n.id LIMIT 20", (app, app)).fetchall()
+    return [{"id": r["id"], "actie": "weg" if r["staat"] == "weg" else "zet", "agenda": r["agenda"], "titel": r["titel"], "plaats": r["plaats"],
+             "begin": r["begin"], "einde": r["einde"], "heledag": bool(r["heledag"]), "sleutel": re.sub(r"\D", "", f"{r['id']}{r['gemaakt']}")} for r in rijen if r["agenda"] is not None]
+
+
+def wachtend_werk():
+    with db_slot:
+        return db.execute("SELECT COUNT(*) AS n FROM nieuweafspraken WHERE staat IN ('wacht', 'bezig', 'weg')").fetchone()["n"]
+
+
+def app_neemt(app, nummer):
+    """Waar als deze telefoon het mag doen."""
+    with db_slot, db:
+        rij = db.execute("SELECT 1 FROM nieuweafspraken n JOIN toestelagendas t ON t.sleutel = n.sleutel AND t.app = ? WHERE n.id = ?", (app, nummer)).fetchone()
+        if not rij:
+            return False
+        return db.execute("UPDATE nieuweafspraken SET app = ?, staat = CASE staat WHEN 'weg' THEN 'weg' ELSE 'bezig' END "
+                          "WHERE id = ? AND (staat = 'wacht' OR staat IN ('bezig', 'weg') AND app = ?)", (app, nummer, app)).rowcount == 1
+
+
+def app_klaar(app, nummer, gelukt, event="", fout=""):
+    """Het resultaat van de app. Geeft de tekst om voor te lezen."""
+    with db_slot, db:
+        r = db.execute("SELECT n.*, k.roepnaam FROM nieuweafspraken n JOIN agendakeuzes k ON k.sleutel = n.sleutel WHERE n.id = ? AND n.app = ?", (nummer, app)).fetchone()
+        if not r or r["staat"] not in ("bezig", "weg"):
+            return ""
+        weg, dag = r["staat"] == "weg", date.fromisoformat(r["begin"][:10])
+        wanneer = noem_dag(dag) + ("" if r["heledag"] else " om " + r["begin"][11:])
+        if weg:
+            nieuw, tekst = ("geschrapt", f"✓ {r['titel']} is weer uit je agenda {r['roepnaam']}.") if gelukt else (
+                "bewaard", f"⚠ Ik kreeg {r['titel']} niet uit je agenda. Verwijder ze zelf.")
+        else:
+            nieuw, tekst = ("bewaard", f"✓ {r['titel']} staat in je agenda {r['roepnaam']}, {wanneer}.") if gelukt else (
+                "mislukt", f"⚠ {r['titel']} op {wanneer} staat niet in je agenda. {maak_schoon(fout, 160) or 'Het schrijven lukte niet'}.")
+        db.execute("UPDATE nieuweafspraken SET staat = ?, event = ? WHERE id = ?", (nieuw, maak_schoon(event, 40) or r["event"], nummer))
+        db.execute("UPDATE berichten SET tekst = ? WHERE id = ?", (tekst, r["bericht"]))
+        if not gelukt and datetime.now() - datetime.fromisoformat(r["gemaakt"]) > timedelta(minutes=2):
+            # Je bent wellicht al met iets anders bezig: laat het op Home staan tot je het gezien hebt.
+            db.execute("INSERT INTO berichten (rol, tekst, gesprek) VALUES ('herinnering', ?, ?)", (tekst, HOME))
+    return tekst
+
+
+def schrap_nieuwe_afspraak():
+    """"Maak ongedaan" vlak na een nieuwe afspraak. Geeft de tekst, of '' als dat het laatste antwoord niet was."""
+    laatste = next((b for b in reversed(lees_berichten(6)) if b["rol"] == "assistent"), None)
+    with db_slot, db:
+        r = laatste and db.execute("SELECT * FROM nieuweafspraken WHERE bericht = ?", (laatste["id"],)).fetchone()
+        if not r or r["staat"] not in ("wacht", "bezig", "bewaard"):
+            return ""
+        if r["staat"] == "bezig":
+            return "De app schrijft de afspraak net op. Probeer het zo dadelijk nog eens."
+        db.execute("UPDATE nieuweafspraken SET staat = ? WHERE id = ?", ("geschrapt" if r["staat"] == "wacht" else "weg", r["id"]))
+        if r["staat"] == "wacht":
+            return f"↩ {r['titel']} gaat niet in je agenda."
+    bewaar_bericht("assistent", f"Ik haal {r['titel']} weer uit je agenda, zodra de app verbinding heeft.", "agenda")
+    with db_slot, db:
+        db.execute("UPDATE nieuweafspraken SET bericht = (SELECT MAX(id) FROM berichten) WHERE id = ?", (r["id"],))
+    return "*"
+
+
 # ---------------------------------------------------------------- 7. Spraak
 #
 # De pagina stuurt een opname naar deze telefoon. whisper.cpp zet ze hier om naar
@@ -4705,7 +5388,7 @@ def maak_leesbaar(tekst):
 def eigen_woorden():
     """Namen en woorden uit je eigen agenda, taken en lijst. Zo herkent het model ze beter."""
     vandaag = date.today()
-    teksten = [lees_naam()] + [a["naam"] for a in lees_agendas()] + [t["titel"] for t in lees_taken()[:15]]
+    teksten = [lees_naam()] + [c["zin"] for c in lees_commandos()[:15]] + [a["roepnaam"] for a in lees_toestelagendas(True)] + [a["naam"] for a in lees_agendas()] + [t["titel"] for t in lees_taken()[:15]]
     teksten += [i["product"] for i in lees_lijst()[:15]] + [f["tekst"] for f in lees_feiten()[-10:]]
     teksten += [a["titel"] for a in zoek_afspraken(vandaag - timedelta(days=2), vandaag + timedelta(days=21))]
     uit, gezien, lengte = [], set(SPRAAK_HINT.casefold().replace(",", " ").replace(".", " ").split()), 0
@@ -4987,7 +5670,7 @@ def stel_wachtwoord_in():
 # Daarom kun je ze ook ophalen op je pc of een andere telefoon.
 
 BACKUP_MAP = Path(os.environ.get("ASSISTENT_BACKUPS", MAP / "backups"))
-BACKUP_TABELLEN = ("boodschappen", "taken", "gesprekken", "berichten", "geheugen", "verslagen")
+BACKUP_TABELLEN = ("boodschappen", "taken", "gesprekken", "berichten", "geheugen", "verslagen", "commandos")
 BACKUP_DAGEN = 7  # zoveel dagelijkse kopieën blijven op de telefoon staan
 MAX_BACKUP = 60_000_000
 
@@ -5046,6 +5729,7 @@ def backup_lus():
 
 def zet_terug(inhoud):
     """Vervangt de gegevens door die uit een back-up. Geeft (gelukt, tekst)."""
+    afspraak_bezig.clear()
     try:
         backup = json.loads(inhoud)
         if backup["soort"] != "assistent-backup" or not isinstance(backup["tabellen"], dict):
@@ -5226,6 +5910,10 @@ class Pagina(BaseHTTPRequestHandler):
             self.stuur(200, self.wacht_op_tekst(vraag.get("nummer", [""])[0], vraag.get("vanaf", ["0"])[0]))
         elif self.path == "/api/snelheid":
             self.stuur(200, toon_snelheid())
+        elif self.path.split("?")[0] == "/api/app-werk":
+            # Alleen lezen, zodat dit niet telt als gebruik en bijwerken overdag blijft werken.
+            vraag = urllib.parse.parse_qs(self.path.partition("?")[2])
+            self.stuur(200, {"werk": werk_voor(vraag.get("app", [""])[0])})
         elif self.path == "/api/verslagen":
             self.stuur(200, toon_verslagen())
         elif self.path.split("?")[0] == "/api/stand":
@@ -5283,7 +5971,8 @@ class Pagina(BaseHTTPRequestHandler):
                 wanneer, gezegd, stap = laatste_spraak.pop(code_afdruk(self.code())[:16], (0, "", None))
                 antwoord = verwerk_bericht(tekst, keuze if keuze in MODELKEUZES else "auto", gesprek, str(gegevens.get("nummer", ""))[:40],
                                            stap if gezegd == tekst and time.monotonic() - wanneer < 60 else None)
-                return self.stuur(200, {**stand(gegevens), "fout": "", "gesprek": gesprek, "antwoord": antwoord})
+                gesprek = dit_gesprek()  # "nieuw gesprek" gaat verder op Home
+                return self.stuur(200, {**stand({**gegevens, "bekijk": gesprek} if gegevens.get("bekijk") == 0 else gegevens), "fout": "", "gesprek": gesprek, "antwoord": antwoord})
             elif self.path == "/api/verslag":
                 tekst, nummer = str(gegevens.get("tekst", "")).strip()[:MAX_VERSLAG], int(gegevens.get("id") or 0)
                 if not tekst:
@@ -5304,6 +5993,23 @@ class Pagina(BaseHTTPRequestHandler):
                 else:
                     fout = beslis_voorstel(nummer, gegevens["nr"], gegevens["actie"], gegevens)
                 return self.stuur(200, {"fout": fout, **toon_verslagen()})
+            elif self.path == "/api/app-agendas":
+                meld_toestelagendas(gegevens["app"], gegevens["agendas"])
+                return self.stuur(200, {})
+            elif self.path == "/api/app-neem":
+                return self.stuur(200, {"mag": app_neemt(str(gegevens["app"]), int(gegevens["id"]))})
+            elif self.path == "/api/app-klaar":
+                return self.stuur(200, {"tekst": app_klaar(str(gegevens["app"]), int(gegevens["id"]), gegevens["gelukt"] is True,
+                                                           str(gegevens.get("event", "")), str(gegevens.get("fout", "")))})
+            elif self.path == "/api/commando":
+                fout = bewaar_commando(gegevens["zin"], gegevens["doe"], int(gegevens.get("id") or 0))
+                return self.stuur(200, {**stand(gegevens), "fout": fout})
+            elif self.path == "/api/commando-weg":
+                with db_slot, db:
+                    db.execute("DELETE FROM commandos WHERE id = ?", (int(gegevens["id"]),))
+            elif self.path == "/api/toestelagenda":
+                fout = wijzig_toestelagenda(str(gegevens["sleutel"]), gegevens["roepnaam"], gegevens["soort"], gegevens["gebruik"])
+                return self.stuur(200, {**stand(gegevens), "fout": fout})
             elif self.path == "/api/verslag-weg":
                 with db_slot, db:
                     db.execute("DELETE FROM verslagen WHERE id = ?", (int(gegevens["id"]),))
@@ -5496,7 +6202,7 @@ class Pagina(BaseHTTPRequestHandler):
         stap["verstaan"] = round(time.monotonic() - begin - stap.get("spraak_laden", 0) - stap.get("groq_mislukt", 0), 2)
         laatste_spraak[toestel] = (time.monotonic(), tekst, stap)
         # "klaar": deze zin is duidelijk af, dus de pagina hoeft niet langer op stilte te wachten.
-        klaar = bool(tekst) and (tekst.endswith("?") or vlugge_opdracht(tekst) is not None)
+        klaar = bool(tekst) and (tekst.endswith("?") or is_commando(tekst) or vlugge_opdracht(tekst) is not None)
         self.stuur(200, {"tekst": tekst, "fout": "", "klaar": klaar, **({"via": "cloud"} if stap["verstaan_door"] == "Groq" else {})})
 
 
@@ -5512,7 +6218,7 @@ def stand(vraag=None):
     return {
         "bekijk": bekijk, "gesprekken": lees_gesprekken(), "ouder": len(berichten) > aantal, "herinneringen": lees_herinneringen(),
         "internet": {"aan": internet_aan(), "sleutel": bool(lees_zoeksleutel()), "plaats": lees_zoekplaats()},
-        "vertrek": stand_vertrek(),
+        "vertrek": stand_vertrek(), "commandos": lees_commandos(), "toestelagendas": lees_toestelagendas(), "app_werk": wachtend_werk(),
         "naam": lees_naam(), "vorige_afspraak": (vorige_afspraak(datetime.now()) or {}).get("titel", ""),
         "versie": VERSIE, "lijst": lees_lijst(), "berichten": berichten[-aantal:], "bezig": bezig_in == bekijk, "bezig_in": bezig_in, "spraak": bool(lees_spraak() or spraak_via_cloud()),
         "spraak_cloud": bool(spraak_via_cloud()), "spraak_keuze": lees_instelling("spraak_cloud", "1") == "1", "klaarhouden": lees_klaarhouden(), "bijwerken": lees_bijwerken(), "wegwijzer": lees_instelling("wegwijzer", "1") == "1",
@@ -5928,6 +6634,13 @@ body[data-tab=verslagen] :is(#chat, #gesprekken, #agenda), body:not([data-tab=ve
 }
 @media (max-height: 520px) { #h-verslag { display: none; } }
 nav .let-op { color: var(--fout); }
+#co-doe { width: 100%; resize: vertical; font: inherit; color: inherit; background: var(--vlak); border: 1px solid var(--rand); border-radius: 12px; padding: 10px 12px; }
+#co-ideeen { display: flex; flex-wrap: wrap; gap: 6px; }
+#meer #co-form .knop { margin: 0; padding: 7px 11px; font-size: .85rem; font-weight: 400; color: inherit; background: none; border: 1px solid var(--rand); }
+#co-lijst .g > div { flex: 1; min-width: 0; overflow-wrap: anywhere; } #co-lijst small { white-space: pre-line; }
+.ta { display: grid; grid-template-columns: auto 1fr auto; gap: 4px 10px; align-items: center; margin: 12px 0; }
+.ta input[type=text], .ta select { min-width: 0; width: 100%; font: inherit; color: inherit; background: var(--vlak); border: 1px solid var(--rand); border-radius: 10px; padding: 8px 10px; }
+.ta input[type=checkbox] { width: 22px; height: 22px; } .ta small { grid-column: 2 / -1; overflow-wrap: anywhere; }
 </style>
 </head>
 <body data-tab="home">
@@ -6127,6 +6840,27 @@ nav .let-op { color: var(--fout); }
     </ol>
   </div>
   <p class="zacht" id="i-klaar" hidden>Je eigen sleutel van Tavily is ingesteld.</p>
+  <h2>Spraakcommando's</h2>
+  <p>Kies een zin en zeg wat ik dan moet doen. Ik voer het meteen uit, ook na "Hallo Lara". Altijd al mogelijk: "nieuw gesprek", "nieuwe afspraak" en "nieuw verslag".</p>
+  <div id="co-lijst"></div>
+  <form id="co-form" autocomplete="off">
+    <label for="co-zin">Als ik zeg</label>
+    <input id="co-zin" required maxlength="80" placeholder="Bv. Goedemorgen">
+    <label for="co-doe">Dan doe je dit, één zin per regel, hoogstens 5</label>
+    <textarea id="co-doe" required rows="3" maxlength="1000" placeholder="Bv. Wat staat er vandaag in mijn agenda"></textarea>
+    <div id="co-ideeen" role="group" aria-label="Voeg een voorbeeld toe"></div>
+    <button id="co-knop">Toevoegen</button>
+    <button type="button" class="knop" id="co-niet" hidden>Annuleer</button>
+    <p id="co-uitslag" role="status"></p>
+  </form>
+  <h2>Afspraken bewaren</h2>
+  <p id="ta-leeg">Ik kan nog niet in je agenda schrijven. Open op je telefoon de Android-app, ga naar Instellingen van de app en zet "Afspraken in mijn agenda zetten" aan. Een extra aanmelding bij Google of Outlook is niet nodig.</p>
+  <div id="ta-er" hidden>
+    <p>In deze agenda's op je telefoon mag ik een afspraak zetten, telkens pas nadat je ja zegt. Geef ze een naam die je vlot uitspreekt.</p>
+    <div id="ta-lijst"></div>
+    <p id="ta-uitslag" role="status"></p>
+    <p class="zacht" id="ta-wacht" hidden></p>
+  </div>
   <h2>Op tijd vertrekken</h2>
   <label class="vink"><input type="checkbox" id="r-aan"><span>Waarschuw me als ik moet vertrekken naar een afspraak met een adres. Je locatie, op ongeveer 100 meter na, en het adres gaan dan naar de routedienst TomTom. De naam van de afspraak gaat niet mee, en ik bewaar je locatie niet.</span></label>
   <p><label>Hoeveel minuten vooraf <select id="r-voor"><option>5</option><option>10</option><option selected>15</option><option>20</option><option>30</option><option>45</option></select></label></p>
@@ -6353,6 +7087,7 @@ function toon(s) {
   toonGeheugen(s);
   if (s.naam && s.naam !== naam) { if (document.title === (naam || "Assistent")) document.title = s.naam; naam = s.naam; if (document.activeElement !== $("n-naam")) $("n-naam").value = naam; }
   if (s.vertrek) toonVertrek(s.vertrek);
+  toonCommandos(s); toonToestelagendas(s);
   if (s.internet) { $("i-aan").checked = s.internet.aan; $("i-sleutel").hidden = s.internet.sleutel; $("i-klaar").hidden = !s.internet.sleutel; if (document.activeElement !== $("i-plaats") && !$("i-plaats").dataset.vuil) $("i-plaats").value = s.internet.plaats; }
   toonBijwerken(s);
   if (s.klaarhouden) { $("sn-groq").checked = s.spraak_keuze; $("sn-rij").hidden = $("sn-wegrij").hidden = !s.cloud; $("sn-weg").checked = s.wegwijzer; $("sn-geen").hidden = !!s.cloud; if (document.activeElement !== $("sn-klaar")) $("sn-klaar").value = s.klaarhouden; }
@@ -7714,6 +8449,63 @@ function leesHash() {
   nieuwVerslag({spreek: !!app});
 }
 addEventListener("hashchange", leesHash);
+// --- Spraakcommando's en agenda's om in te schrijven ---
+const CO_IDEEEN = ["Wat staat er vandaag in mijn agenda", "Welke taken heb ik vandaag", "Wat staat er op mijn lijst", "Wanneer moet ik vertrekken", "Nieuw verslag", "Nieuwe afspraak"];
+let vorigeCommandos = "", vorigeToestel = "", coNummer = 0;
+$("co-ideeen").replaceChildren(...CO_IDEEEN.map(t => {
+  const k = maak("button", "knop", t);
+  k.type = "button";
+  k.onclick = () => { const v = $("co-doe"); v.value = (v.value.trim() ? v.value.trim() + "\n" : "") + t; };
+  return k;
+}));
+function coKlaar() { coNummer = 0; $("co-form").reset(); $("co-knop").textContent = "Toevoegen"; $("co-niet").hidden = true; }
+$("co-niet").onclick = () => { coKlaar(); meld("co-uitslag", "", false); };
+$("co-form").onsubmit = async e => {
+  e.preventDefault();
+  const zin = $("co-zin").value.trim(), s = await haal("/api/commando", {id: coNummer, zin, doe: $("co-doe").value});
+  meld("co-uitslag", !s ? "Geen verbinding met de assistent." : s.fout || `Bewaard. Zeg voortaan: ${zin}.`, !s || s.fout);
+  if (s && !s.fout) coKlaar();
+  toon(laatste);
+};
+function toonCommandos(s) {
+  const sleutel = JSON.stringify(s.commandos);
+  if (!s.commandos || sleutel === vorigeCommandos) return;
+  vorigeCommandos = sleutel;
+  $("co-lijst").replaceChildren(...s.commandos.map(c => {
+    const rij = maak("div", "g"), info = maak("div", "", c.zin), pas = maak("button", "knop", "Wijzig");
+    const weg = zeker(maak("button", "knop", "Wissen"), () => { if (coNummer === c.id) coKlaar(); doe("/api/commando-weg", {id: c.id}); });
+    info.append(maak("small", "", c.doe));
+    pas.type = "button"; pas.setAttribute("aria-label", "Wijzig: " + c.zin); weg.setAttribute("aria-label", "Wissen: " + c.zin);
+    pas.onclick = () => { coNummer = c.id; $("co-zin").value = c.zin; $("co-doe").value = c.doe; $("co-knop").textContent = "Bewaar"; $("co-niet").hidden = false; $("co-zin").focus(); };
+    rij.append(info, pas, weg);
+    return rij;
+  }));
+}
+function toonToestelagendas(s) {
+  if (!s.toestelagendas) return;
+  if (s.app_werk && app?.agendaWerk) app.agendaWerk();
+  const sleutel = JSON.stringify([s.toestelagendas, s.app_werk]);
+  if (sleutel === vorigeToestel || document.activeElement?.closest("#ta-lijst")) return;
+  vorigeToestel = sleutel;
+  $("ta-leeg").hidden = s.toestelagendas.length > 0; $("ta-er").hidden = !s.toestelagendas.length;
+  $("ta-wacht").hidden = !s.app_werk;
+  $("ta-wacht").textContent = s.app_werk === 1 ? "Er wacht 1 afspraak op de app op je telefoon." : `Er wachten ${s.app_werk} afspraken op de app op je telefoon.`;
+  $("ta-lijst").replaceChildren(...s.toestelagendas.map(a => {
+    const rij = maak("div", "ta"), aan = maak("input"), naam = maak("input"), soort = maak("select");
+    aan.type = "checkbox"; aan.checked = !!a.gebruik; aan.setAttribute("aria-label", "Gebruik " + a.roepnaam);
+    naam.type = "text"; naam.value = a.roepnaam; naam.maxLength = 30; naam.setAttribute("aria-label", "Naam die je uitspreekt voor " + a.naam);
+    soort.setAttribute("aria-label", "Soort van " + a.roepnaam);
+    soort.append(...["School", "Zelfstandig", "Privé"].map(n => maak("option", "", n))); soort.value = a.soort;
+    aan.onchange = naam.onchange = soort.onchange = async () => {
+      const s = await haal("/api/toestelagenda", {sleutel: a.sleutel, roepnaam: naam.value, soort: soort.value, gebruik: aan.checked});
+      meld("ta-uitslag", !s ? "Geen verbinding met de assistent." : s.fout || "Bewaard.", !s || s.fout);
+      if (s && !s.fout) Object.assign(a, {roepnaam: naam.value}); else naam.value = a.roepnaam;
+    };
+    rij.append(aan, naam, soort, maak("small", "", a.naam === a.account ? a.naam : `${a.naam} (${a.account})`));
+    return rij;
+  }));
+}
+
 function toonVertrek(r) {
   if (!document.activeElement?.closest("#r-voor, #r-marge")) { $("r-voor").value = r.voor; $("r-marge").value = r.marge; }
   $("r-aan").checked = r.aan; $("r-sleutel").hidden = r.sleutel;

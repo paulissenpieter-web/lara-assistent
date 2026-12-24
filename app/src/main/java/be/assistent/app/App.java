@@ -33,6 +33,7 @@ public class App extends Application {
         m.createNotificationChannel(new NotificationChannel(VERTREK, "Op tijd vertrekken", NotificationManager.IMPORTANCE_HIGH));
         UpdateTaak.plan(this);
         Vertrek.herstel(this);
+        AgendaTaak.plan(this);
     }
 
     static boolean veiligeStand(android.content.Context c) { return new Keuzes(c).valpartijen() >= 3; }

@@ -58,6 +58,21 @@ final class Keuzes {
         return true;
     }
 
+    // Afspraken in de agenda van dit toestel
+    boolean agenda() { return p.getBoolean("agenda", false); }
+    void zetAgenda(boolean aan) { p.edit().putBoolean("agenda", aan).apply(); }
+    String agendasGemeld() { return p.getString("agendas_gemeld", "[]"); }
+    void zetAgendasGemeld(String s) { p.edit().putString("agendas_gemeld", s).apply(); }
+    /** Het nummer van dit toestel bij de assistent, willekeurig gekozen. */
+    synchronized String toestel() {
+        String t = p.getString("toestel", "");
+        if (t.isEmpty()) p.edit().putString("toestel", t = java.util.UUID.randomUUID().toString()).commit();
+        return t;
+    }
+    /** Welke afspraak van de assistent welk nummer kreeg in de agenda van Android. */
+    String gemaakt(String id) { return p.getString("gemaakt_" + id, ""); }
+    void zetGemaakt(String id, String nummer) { p.edit().putString("gemaakt_" + id, nummer).commit(); }
+
     boolean zelfBijwerken() { return p.getBoolean("bijwerken", true); }
     void zetZelfBijwerken(boolean aan) { p.edit().putBoolean("bijwerken", aan).apply(); }
     String updateStand() { return p.getString("update_stand", ""); }

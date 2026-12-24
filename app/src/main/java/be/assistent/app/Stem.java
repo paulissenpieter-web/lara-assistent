@@ -35,6 +35,18 @@ final class Stem {
     double tijdMs() { return tijdMs; }
     double ruis() { return ruis; }
 
+    /** Hoeveel milliseconden stem er zit in de laatste 'laatste' milliseconden van deze stukken. */
+    double stemIn(java.util.List<short[]> stukken, double laatste) {
+        double som = 0, terug = 0;
+        for (int i = stukken.size() - 1; i >= 0 && terug < laatste; i--) {
+            short[] s = stukken.get(i);
+            double ms = Opname.ms(s);
+            terug += ms;
+            if (niveau(s, s.length) > Math.max(vloer, ruis * factor)) som += ms;
+        }
+        return som;
+    }
+
     /** Nieuwe opname; wat over de ruis geleerd is, blijft. */
     void opnieuw() { stemMs = stilMs = reeksMs = gatMs = tijdMs = 0; }
 }

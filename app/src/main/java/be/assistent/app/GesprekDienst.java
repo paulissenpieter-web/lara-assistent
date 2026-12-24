@@ -160,7 +160,7 @@ public class GesprekDienst extends Service {
                     if (System.currentTimeMillis() - laatst > 180_000) { spreek("Ik hang op. Tot straks.", true); wachtOpStem(mic); break; }
                     continue;
                 }
-                begin = beurt(mic, stem, opname, null);
+                begin = beurt(mic, stem, opname, null, false);
                 laatst = System.currentTimeMillis();
             }
         } catch (IOException e) {
@@ -218,7 +218,7 @@ public class GesprekDienst extends Service {
                 if (!raak) continue;
                 actief = false;
                 trigger.opnieuw();
-                naTrigger(mic, stem, trigger, zin, new ArrayList<>(uiting));
+                naTrigger(mic, stem, trigger, new ArrayList<>(uiting));
                 uiting.clear();
                 mic.leeg();
                 zet("Ik wacht op \"" + zin + "\"");
@@ -228,13 +228,28 @@ public class GesprekDienst extends Service {
         }
     }
 
-    private void naTrigger(Microfoon mic, Stem stem, Trigger trigger, String zin, List<short[]> uiting) throws InterruptedException {
+    private void naTrigger(Microfoon mic, Stem stem, Trigger trigger, List<short[]> uiting) throws InterruptedException {
         vraagFocus(false);
         try {
             server.maakSpraakKlaar();
             List<short[]> opname = null;
-            // "Hallo Lara, zet melk op de lijst" in een adem: dan zit de opdracht er al in.
-            if (uiting.size() * Microfoon.MS > 3000) opname = uiting;
+            // "Hallo Lara, nieuw gesprek" in een adem: het triggerwoord wordt al herkend terwijl je verder praat.
+            boolean inEenAdem = false;
+            double na = trigger.sindsEinde();
+            for (int i = 0; i < 10 && !(inEenAdem = stem.stemIn(uiting, na - 100) >= 96); i++) {  // nog 0,3 seconde meeluisteren
+                short[] s = mic.volgende();
+                if (s == null) break;
+                uiting.add(s);
+                na += Microfoon.MS;
+            }
+            if (inEenAdem) {
+                // Neem verder op, vanaf het triggerwoord. Wat ervoor gezegd werd, hoort er niet bij.
+                int vanaf = uiting.size() - (int) Math.ceil((na + trigger.duur() + 200) / Microfoon.MS);
+                List<short[]> begin = new ArrayList<>(uiting.subList(Math.max(0, vanaf), uiting.size()));
+                zet("Ik luister");
+                opname = Opname.neem(mic, stem, begin, 6000, Opname.STILTE, () -> luister && !bel && !weg, () -> false, null, vroeg());
+                if (opname == null) return;
+            }
             while (luister && !bel && !weg) {
                 if (opname == null) {
                     piep(ToneGenerator.TONE_PROP_ACK);
@@ -244,7 +259,8 @@ public class GesprekDienst extends Service {
                     if (opname == null) { piep(ToneGenerator.TONE_PROP_NACK); return; }
                 }
                 einde = false;
-                beurt(mic, stem, opname, trigger);
+                beurt(mic, stem, opname, trigger, inEenAdem);
+                inEenAdem = false;
                 if (einde) return;
                 opname = null;
             }
@@ -260,7 +276,7 @@ public class GesprekDienst extends Service {
     private boolean einde;
 
     /** Bij bellen (trigger null) kun je er gewoon door praten; dan geeft dit het begin van je nieuwe zin terug. */
-    private List<short[]> beurt(Microfoon mic, Stem stem, List<short[]> opname, Trigger trigger) throws InterruptedException {
+    private List<short[]> beurt(Microfoon mic, Stem stem, List<short[]> opname, Trigger trigger, boolean metTrigger) throws InterruptedException {
         boolean vlot = keuzes.vlot();
         long woord = System.nanoTime() - (long) (stem.stilMs() * 1e6);  // toen klonk het laatste woord
         try {
@@ -271,7 +287,7 @@ public class GesprekDienst extends Service {
             Future<Server.Verstaan> verstaan = v != null && v.lopend != null ? v.lopend : pool.submit(() -> server.versta(Wav.maak(opname), vlot, null));
             wacht(mic, null, verstaan);
             if (gestopt(trigger)) return null;
-            String tekst = Tekst.zonderTrigger(verstaan.get().tekst, keuzes.trigger());
+            String tekst = metTrigger ? Tekst.naTrigger(verstaan.get().tekst, keuzes.trigger()) : Tekst.zonderTrigger(verstaan.get().tekst, keuzes.trigger());
             viaCloud = verstaan.get().cloud;
             if (tekst.isEmpty()) { gezegd = ""; return null; }
             gezegd = tekst;
@@ -282,7 +298,7 @@ public class GesprekDienst extends Service {
             }
             zet("Ik denk na…");
             String nummer = UUID.randomUUID().toString();
-            Future<Server.Antwoord> vraag = pool.submit(() -> server.zeg(tekst, nummer, vlot));
+            Future<Server.Antwoord> vraag = pool.submit(() -> metAgenda(server.zeg(tekst, nummer, vlot)));
             Stroom stroom = new Stroom();
             pool.execute(() -> server.volg(nummer, stroom, () -> !vraag.isDone()));
             List<short[]> nieuw = wacht(mic, trigger == null ? stem : null, vraag, stroom);
@@ -306,6 +322,15 @@ public class GesprekDienst extends Service {
             antwoord = fout;
             return leesVoor(mic, stem, fout, trigger);
         }
+    }
+
+    /** Gaat het over een afspraak, dan zetten we ze eerst in de agenda. Zo zeg je pas dat het gelukt is als dat zo is. */
+    private Server.Antwoord metAgenda(Server.Antwoord a) {
+        if (!a.overAgenda()) return a;
+        try {
+            String uitslag = Agenda.werk(this, server);
+            return uitslag.isEmpty() ? a : new Server.Antwoord(uitslag, false, false);
+        } catch (IOException e) { return a; }  // de taak probeert het binnen een kwartier opnieuw
     }
 
     private VroegVerstaan vroeg;
