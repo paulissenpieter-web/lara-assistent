@@ -65,10 +65,6 @@ public class InstellingenActivity extends Activity {
         Scherm.knop(l, "Stem van " + aurora + " (privé)", () -> kiesStem(Keuzes.AURORA));
         Scherm.knop(l, "Stem van " + barbara + " (online)", () -> kiesStem(Keuzes.BARBARA));
 
-        Scherm.kop(l, "Bellen");
-        schakel(l, "Begin met " + barbara, k.vlot(), aan -> k.zetVlot(aan));
-        Scherm.tekst(l, "Uit: bellen begint met " + aurora + ", en je vragen blijven op je telefoon. Aan: bellen begint met " + barbara + ", en je vragen gaan naar Groq (VS). Haar vraag je gewone dingen; je agenda en andere gegevens ziet ze niet. Wisselen kan altijd: zeg tijdens het bellen \"hallo " + aurora + "\" of \"hallo " + barbara + "\". Je stem omzetten naar tekst gebeurt zoals je bij Instellingen van je assistent koos.", 14);
-
         Scherm.kop(l, "Triggerwoorden");
         Scherm.tekst(l, "Neem telkens twee of meer gewone Nederlandse woorden, zoals \"hallo aurora\". Een te kort woord geeft valse starts.", 14);
         Scherm.tekst(l, aurora + ", privé op je telefoon", 14);

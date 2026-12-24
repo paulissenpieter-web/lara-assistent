@@ -20,12 +20,19 @@ final class Trigger implements AutoCloseable {
     private static final String[] LIJKT_OP = {"", "lara", "laura", "klara", "papa", "mama", "oma", "opa", "allemaal", "daar"};
     private static final String MODEL_VERSIE = "nl-0.22";
     private final Model model;
+    static final String[] ONDERBREEK = {"stop", "nee"};
+    private static final double ZEKER_KORT = .9;  // een kort woord moet duidelijker zijn dan "hallo Aurora"
     private final Recognizer oor;
+    private Recognizer oorSpreek;  // enkel terwijl de assistent praat: kent ook "stop" en "nee"
+    private String kort = "";
+    private double spreekGevoed, kortBegin;  // milliseconden, geteld zoals oorSpreek
+    private final String[] zinnen;
     private final String[][] woorden;
     private int welk;
     private double gevoed, begin, einde;  // milliseconden sinds het laden; Vosk telt ook door over de zinnen heen
 
     Trigger(Context c, String... zinnen) throws IOException {
+        this.zinnen = zinnen;
         woorden = new String[zinnen.length][];
         for (int i = 0; i < zinnen.length; i++) woorden[i] = zinnen[i].split(" ");
         model = new Model(pakUit(c).getPath());
@@ -48,6 +55,53 @@ final class Trigger implements AutoCloseable {
 
     /** Welk triggerwoord je laatst zei: de plaats in de lijst van de constructor. */
     int welk() { return welk; }
+
+    /** Zoals hoor(), maar terwijl de assistent praat. Dan volstaat ook "stop" of "nee"; zie kort(). */
+    boolean hoorTijdensSpreken(short[] s) {
+        gevoed += Opname.ms(s);
+        if (oorSpreek == null) return oor.acceptWaveForm(s, s.length) && raak(oor.getResult());
+        spreekGevoed += Opname.ms(s);
+        if (!oorSpreek.acceptWaveForm(s, s.length)) return false;
+        String json = oorSpreek.getResult();
+        kort = "";
+        if (raak(json)) return true;
+        kort = kortWoord(json);
+        double[] t = kort.isEmpty() ? null : plek(json, new String[]{kort});
+        kortBegin = t == null ? 0 : t[0];
+        return !kort.isEmpty();
+    }
+
+    /** "stop" of "nee" als dat haar onderbrak, anders "". */
+    String kort() { return kort; }
+
+    /** Hoeveel milliseconden geluid er kwam sinds dat woord begon. */
+    double sindsKort() { return spreekGevoed - kortBegin; }
+
+    /** Zet het luisteren naar "stop" en "nee" klaar. Lukt dat niet, dan werkt het triggerwoord nog. */
+    void beginSpreken() {
+        kort = "";
+        try {
+            if (oorSpreek == null) {
+                java.util.List<String> lijst = woordenlijst(zinnen);
+                lijst.addAll(java.util.List.of(ONDERBREEK));
+                oorSpreek = new Recognizer(model, Wav.HZ, new JSONArray(lijst).toString());
+                oorSpreek.setWords(true);
+                spreekGevoed = 0;
+            } else oorSpreek.reset();
+        } catch (IOException | RuntimeException e) { oorSpreek = null; }
+        oor.reset();
+    }
+
+    /** Het eerste onderbreekwoord in dit resultaat, of "". */
+    static String kortWoord(String json) {
+        try {
+            JSONArray r = new JSONObject(json).optJSONArray("result");
+            for (int i = 0; r != null && i < r.length(); i++)
+                for (String w : ONDERBREEK)
+                    if (r.getJSONObject(i).getString("word").equals(w) && r.getJSONObject(i).getDouble("conf") >= ZEKER_KORT) return w;
+        } catch (JSONException e) { /* dan is het niets */ }
+        return "";
+    }
 
     /** Waar zodra een triggerwoord in dit stukje afgerond is. */
     boolean hoor(short[] s) {
@@ -112,5 +166,5 @@ final class Trigger implements AutoCloseable {
         }
     }
 
-    @Override public void close() { oor.close(); model.close(); }
+    @Override public void close() { if (oorSpreek != null) oorSpreek.close(); oor.close(); model.close(); }
 }

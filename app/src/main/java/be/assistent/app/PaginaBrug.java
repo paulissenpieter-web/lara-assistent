@@ -25,6 +25,17 @@ final class PaginaBrug {
         };
     }
 
+    /** Volgt ook wat de app zelf zegt, bij "Hallo Aurora". Alleen terwijl de pagina te zien is. */
+    private final Spreker.Volger gesprek = new Spreker.Volger() {
+        @Override public void zin(String t) { stuur("zin", t, 0); }
+        @Override public void woord(int plaats) { stuur("woord", "", plaats); }
+        @Override public void stil() { stuur("stil", "", 0); }
+    };
+    void kijkMee(boolean aan) {
+        if (aan) GesprekDienst.meekijker = gesprek;
+        else if (GesprekDienst.meekijker == gesprek) { GesprekDienst.meekijker = null; stuur("stil", "", 0); }
+    }
+
     private void stuur(String soort, String tekst, double waarde) {
         try {
             scherm.naarPagina(new JSONObject().put("soort", soort).put("tekst", tekst == null ? "" : tekst).put("waarde", waarde).toString());
@@ -32,9 +43,6 @@ final class PaginaBrug {
     }
 
     @JavascriptInterface public String versie() { return BuildConfig.VERSION_NAME; }
-    @JavascriptInterface public void bel() { if (scherm.vertrouwd()) scherm.runOnUiThread(() -> scherm.bel(null)); }
-    /** Bellen met "aurora" of "barbara". */
-    @JavascriptInterface public void belMet(String wie) { if (scherm.vertrouwd()) scherm.runOnUiThread(() -> scherm.bel(wie)); }
     @JavascriptInterface public void instellingen() { if (scherm.vertrouwd()) scherm.runOnUiThread(scherm::instellingen); }
 
     @JavascriptInterface public void luister() { luister(""); }
@@ -49,7 +57,6 @@ final class PaginaBrug {
     @JavascriptInterface public void stopLuisteren() { klaar = true; }
 
     private void neemOp(double stilte) {
-        if (GesprekDienst.isAanHetBellen()) { stuur("fout", "Je bent al aan het bellen.", 0); return; }
         int mijn = ++beurt;
         klaar = false;
         spreker.stop();
@@ -69,7 +76,7 @@ final class PaginaBrug {
                 if (mijn != beurt) return;
                 if (op == null) { stuur("gestopt", "Ik hoorde niets.", 0); return; }
                 stuur("herkent", "", 0);
-                String t = server.versta(Wav.maak(op), false, null).tekst;
+                String t = server.versta(Wav.maak(op), null).tekst;
                 if (mijn != beurt) return;
                 if (t.isEmpty()) stuur("fout", "Ik heb je niet verstaan. Probeer het nog eens.", 0); else stuur("tekst", t, 0);
             } catch (Server.Fout e) {

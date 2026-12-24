@@ -135,6 +135,7 @@ public class HoofdActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         if (web == null) return;
+        brug.kijkMee(true);
         Keuzes k = new Keuzes(this);
         if (k.adressen().isEmpty()) { startActivity(new Intent(this, InstellingenActivity.class)); return; }
         if (!geladenVoor.equals(k.adressen().toString()) || mislukt || basis == null) laad();
@@ -143,7 +144,7 @@ public class HoofdActivity extends Activity {
     }
 
     @Override protected void onPause() { super.onPause(); CookieManager.getInstance().flush(); }
-    @Override protected void onStop() { super.onStop(); if (brug != null) brug.stopAlles(); }
+    @Override protected void onStop() { super.onStop(); if (brug != null) { brug.kijkMee(false); brug.stopAlles(); } }
 
     private void laad() {
         if (zoekt) return;
@@ -172,7 +173,6 @@ public class HoofdActivity extends Activity {
 
     void naarPagina(String json) { runOnUiThread(() -> { if (!isDestroyed() && vertrouwd) web.evaluateJavascript("window.vanApp && vanApp(" + json + ")", null); }); }
     void instellingen() { startActivity(new Intent(this, InstellingenActivity.class)); }
-    void bel(String wie) { brug.stopAlles(); startActivity(new Intent(this, BelActivity.class).putExtra("wie", wie)); }
 
     private void download(String link, String inhoud, String soort) {
         if (!Adres.hoortBij(link, basis)) return;

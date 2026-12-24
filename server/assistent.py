@@ -67,7 +67,7 @@ from zoneinfo import ZoneInfo
 
 # ---------------------------------------------------------------- 1. Instellingen
 
-UITGAVE = 30  # het updateprogramma leest deze regel
+UITGAVE = 31  # het updateprogramma leest deze regel
 MAP = Path(__file__).resolve().parent
 DATABASE = Path(os.environ.get("ASSISTENT_DB", MAP / "assistent.db"))
 CLOUD_BESTAND = Path(os.environ.get("ASSISTENT_CLOUD", MAP / "cloud.json"))
@@ -2748,7 +2748,7 @@ def waarom_niet_cloud(cloud, tekst):
 # Stel je Aurora een gewone vraag, dan gaat er niets naar Barbara voor je ja zegt.
 
 MODUSSEN = {"aurora": "Aurora", "barbara": "Barbara"}  # met de standaardnaam; aan te passen bij Instellingen
-BARBARA_WACHT = timedelta(minutes=5)  # zo lang geldt je ja op "zal ik dit aan Barbara vragen?"
+BARBARA_WACHT = timedelta(minutes=15)  # zo lang geldt je ja op "zal ik dit aan Barbara vragen?"
 wacht_barbara = {}  # per gesprek: de vraag die op je ja wacht
 GROET = r"(?:hallo|hallo daar|hey|hé|hoi|hi|dag|ok[eé]?|goeie ?morgen|goede ?morgen|goeie ?middag|goede ?middag|goeien ?avond|goeden ?avond)"
 # Zonder groet en zonder komma kan het ook over iemand met die naam gaan: "Barbara komt morgen". Dan moet er een vraag of bevel volgen.
@@ -2799,7 +2799,7 @@ def welke_modus(woord, soepel=True):
 
 
 # Alleen een duidelijk ja telt: "dank je" is er geen.
-_WEL = r"(?:ja|jawel|jep|yes|ok[eé]?|goed|prima|graag|zeker|(?:dat )?is goed|(?:dat )?mag|doe (?:dat )?maar|doe dat|vraag (?:het|dat|maar)(?: maar| eens)*)"
+_WEL = r"(?:ja|jawel|jep|yes|natuurlijk|tuurlijk|uiteraard|absoluut|ga je gang|toe maar|stuur (?:het |dat )?maar door|ok[eé]?|goed|prima|graag|zeker|(?:dat )?is goed|(?:dat )?mag|doe (?:dat |het )?maar|doe dat|vraag (?:het|dat|maar)(?: maar| eens)*)"
 WEL_BARBARA = re.compile(rf"(?i)\W*{_WEL}\b(?:\W+(?:{_WEL}|hoor|maar|alsjeblieft|aub|dank je|bedankt)\b)*\W*")
 _NIET = r"(?:nee|neen|laat maar(?: zitten)?|(?:dat )?(?:is )?niet nodig|(?:dat )?hoeft niet|toch niet|niet doen|stop|annuleer|vergeet het(?: maar)?)"
 NIET_BARBARA = re.compile(rf"(?i)\W*{_NIET}\b(?:\W+(?:{_NIET}|hoor|maar|dank je|bedankt)\b)*\W*")
@@ -2885,13 +2885,13 @@ class NaarBarbara(Exception):
     """Aurora kreeg een gewone vraag. Die gaat pas naar Barbara na een ja."""
 
 
-def vraag_eerst(tekst, soort="gewoon", zoek=""):
+def vraag_eerst(tekst, soort="gewoon", zoek="", aangevuld=False):
     """Onthoudt de vraag en geeft de zin waarmee Aurora toestemming vraagt."""
     wacht_barbara[dit_gesprek()] = {"tijd": datetime.now(), "tekst": tekst, "soort": soort, "zoek": zoek}
     if not lees_cloud():
-        return "Daarvoor moet ik op internet zoeken. Zal ik dat doen?"
+        return "Daarvoor moet ik op internet zoeken. Zal ik dat doen" + (f": “{tekst.rstrip(' ?.!')}”?" if aangevuld else "?")
     return (("Daarvoor moet er op internet gezocht worden." if soort == "opzoeken" else "Dat gaat niet over je eigen gegevens.")
-            + f" Zal ik dit aan {lees_namen()['barbara']} vragen?")
+            + f" Zal ik dit aan {lees_namen()['barbara']} vragen" + (f": “{tekst.rstrip(' ?.!')}”?" if aangevuld else "?"))
 
 
 def lees_wacht_barbara():
@@ -2903,7 +2903,9 @@ def barbara_in_gesprek(tekst):
     """Je antwoord op "zal ik dit aan Barbara vragen?". Geeft False als de zin daar niet over gaat."""
     w = lees_wacht_barbara()
     wacht_barbara.pop(dit_gesprek(), None)  # elke andere zin betekent: toch niet
-    ja, nee = w and WEL_BARBARA.fullmatch(tekst), w and NIET_BARBARA.fullmatch(tekst)
+    # "ja, vraag het maar aan Barbara" is gewoon ja
+    kaal = re.sub(r"(?i)\s+(?:door\s+)?(?:aan\s+)?([\w'’-]+)(?=\W*$)", lambda g: "" if welke_modus(g[1]) == "barbara" else g[0], tekst)
+    ja, nee = w and WEL_BARBARA.fullmatch(kaal), w and NIET_BARBARA.fullmatch(kaal)
     if not ja and not nee:
         return False
     bewaar_bericht("ik", tekst)
@@ -2915,6 +2917,7 @@ def barbara_in_gesprek(tekst):
             rol, antwoord, bron, melding, spoor, bronnen = _met_stop(zoek_antwoord, w["tekst"], w["zoek"] or w["tekst"], "barbara")
             bewaar_bericht(rol, antwoord, bron, melding, spoor, bronnen, "barbara")
         else:
+            barbara_kreeg[dit_gesprek()] = w["tekst"]
             uit = vraag_barbara(lees_cloud(), w["tekst"], [])  # alleen die ene vraag, niets uit het gesprek met Aurora
             controleer_stop(vast=True)
             toon_antwoord(*uit, w["tekst"], bewaar_bericht)
@@ -3215,13 +3218,12 @@ def herschrijf(vorige, tekst):
     try:
         uit = json.loads(lees_ollama({
             "model": opdracht_model(),
-            "messages": [
-                {"role": "system", "content": "De gebruiker verbetert zijn eigen vorige zin. Schrijf de vorige zin opnieuw, met alleen "
+            "messages": met_kop(tekst, "De gebruiker verbetert zijn eigen vorige zin. Schrijf de vorige zin opnieuw, met alleen "
                  "die verbetering erin. Laat al de rest woord voor woord staan. Antwoord nooit op de zin zelf.\n"
                  'Vorige: "zet thee op de lijst" Verbetering: "nee, ik bedoelde groene thee" -> {"zin":"zet groene thee op de lijst"}\n'
                  'Vorige: "herinner me vrijdag om 9 uur aan de post" Verbetering: "ik bedoelde 11 uur" -> {"zin":"herinner me vrijdag om 11 uur aan de post"}\n'
-                 'Vorige: "wat staat er dinsdag in mijn agenda?" Verbetering: "nee, ik bedoel woensdag" -> {"zin":"wat staat er woensdag in mijn agenda?"}'},
-                {"role": "user", "content": f'Vorige: "{vorige}" Verbetering: "{tekst}"'}],
+                 'Vorige: "wat staat er dinsdag in mijn agenda?" Verbetering: "nee, ik bedoel woensdag" -> {"zin":"wat staat er woensdag in mijn agenda?"}',
+                                f'Vorige: "{vorige}" Verbetering: "{tekst}"'),
             "format": {"type": "object", "properties": {"zin": {"type": "string"}}, "required": ["zin"]},
         }))["zin"]
         zin = re.sub(r"\s+", " ", uit).strip()[:MAX_BERICHT]
@@ -3230,6 +3232,218 @@ def herschrijf(vorige, tekst):
     # De zin mag alleen woorden bevatten die de gebruiker zelf gebruikte.
     eigen = set(re.findall(r"\w+", f"{vorige} {tekst}".casefold()))
     return zin if zin and set(re.findall(r"\w+", zin.casefold())) <= eigen else ""
+
+
+# --- Vervolgberichten ---
+# Het model leest elke zin als een nieuwe opdracht. Daarom zoeken we eerst uit of je antwoordt op wat Aurora net vroeg.
+# Wat we zelf vroegen, handelen we meteen af. De rest vult het model op de telefoon aan tot een volledige zin.
+
+VERVOLG_WACHT = timedelta(minutes=15)  # daarna is een vraag van Aurora vergeten
+barbara_kreeg = {}  # per gesprek: de vraag die met jouw ja naar Barbara ging
+wacht_keuze = {}  # per gesprek: een opdracht waarvoor je nog een taak of product moet kiezen
+VERWIJSWOORD = re.compile(r"(?i)\b(?:die|deze|dat|dit|hem|daar(?:van|over|aan|mee)?|ervan|erover|eraan)\b")
+NIEUWE_ZIN = re.compile(r"(?i)\W*(?:wat|hoe\w*|wanneer|waar\w*|wie|welke?|zet|voeg|schrap|haal|verwijder|herinner|noteer|toon|geef|zoek|verplaats|verzet|plan|vertel|schrijf|lees|onthoud|vergeet|kun|kan|staat|staan|heb|moet|is|ik)\b")
+VERVOLG_WOORDEN = set("zet toon geef lees herinner verzet verplaats schrap verwijder haal vink maak noteer onthoud zoek vertel leg uit me mij mijn ik de het een aan af op van naar in om voor en "
+                      "lijst boodschappenlijst agenda taak taken wat wie waar wanneer waarom hoe welke is zijn staat staan er niet meer over".split())
+
+
+def onthoud_keuze(veld, acties, uitslagen, tekst):
+    """Na "Welke taak bedoel je: A, B?" weten we zo nog wat er met A of B moest gebeuren."""
+    wacht_keuze.pop(dit_gesprek(), None)
+    if len(acties) == len(uitslagen) == 1 and not uitslagen[0]["ok"] and (g := re.fullmatch(r"Welke (?:taak )?bedoel je(?: met .+?)?: (.+)\?", uitslagen[0]["tekst"])):
+        wacht_keuze[dit_gesprek()] = {"veld": veld, "actie": acties[0], "opties": g[1].split(", "), "tekst": tekst, "vraag": uitslagen[0]["tekst"]}
+
+
+def kies_optie(tekst, opties):
+    """Welke van de opties bedoel je met "die van Janssens" of "de tweede"? Geeft '' bij twijfel."""
+    t = tekst.casefold()
+    for i, woord in enumerate(("eerste", "tweede", "derde", "vierde")):
+        if re.search(rf"\b{woord}\b", t):
+            return opties[i] if i < len(opties) else ""
+    if re.search(r"\blaatste\b", t):
+        return opties[-1]
+    woorden = set(re.findall(r"\w{3,}", t)) - KLEINE_WOORDEN
+    punten = [len(woorden & set(re.findall(r"\w{3,}", o.casefold()))) for o in opties]
+    return opties[punten.index(max(punten))] if max(punten) and punten.count(max(punten)) == 1 else ""
+
+
+def laatste_zin_vraagt(antwoord):
+    return antwoord["tekst"].rstrip(" ”\"'").endswith("?")
+
+
+def vers_antwoord(antwoord):
+    """Is dit antwoord het laatste bericht voor dat van jou, en nog niet te oud?"""
+    with db_slot:
+        rij = db.execute("SELECT tijd > datetime('now', ?) AS vers FROM berichten WHERE id = ?",
+                         (f"-{int(VERVOLG_WACHT.total_seconds())} seconds", antwoord["id"])).fetchone()
+    return bool(rij and rij["vers"])
+
+
+# "Nee" betekent dat je haar verbetert. "Stop" betekent alleen: zwijg en luister.
+STOP_ZIN = re.compile(r"(?i)\W*(?:(?:ja|ok[eé]?|nee|neen)\W+)?(?:stop|stoppen|zwijg|stil|wacht)(?:\W+(?:stop|maar|eens|even|nu|aurora|barbara))*\W*")
+STOP_VOORAF = re.compile(r"(?i)^\W*(?:(?:stop|wacht)\b\W*)+(?=(?:nee|neen|niet|ik bedoel\w*|fout|verkeerd)\b)")
+NEE_VOORAF = re.compile(r"(?i)^\W*(?:(?:nee|neen|fout|verkeerd|mis)\b\W*)+(?=\w)")
+NIET_MAAR = re.compile(r"(?i)^\W*(?:(?:niet|geen)\b.+\bmaar\b.+|maak (?:er|daar)\b.+\bvan\W*|doe (?:er )?(?:toch )?(?:liever|beter)\b.+)")
+WIJZIGT = re.compile(r"(?i)\W*(?:zet|voeg|haal|schrap|verwijder|herinner|verzet|noteer|onthoud|maak)\b")
+VERBETER_WACHT = timedelta(minutes=5)
+wacht_verbeter = {}  # per gesprek: de zin die je na "nee" of "stop" kunt verbeteren
+
+
+def neem_verbeter():
+    w = wacht_verbeter.pop(dit_gesprek(), None)
+    return w if w and datetime.now() - w["tijd"] < VERBETER_WACHT else None
+
+
+def zet_verbeter(soort, eerder, antwoord):
+    wacht_verbeter[dit_gesprek()] = {"tijd": datetime.now(), "soort": soort, "eerder": eerder, "antwoord": antwoord["id"] if antwoord else 0}
+
+
+def is_verbetering(tekst, wacht, antwoord, modus):
+    """Verbeter je de vorige zin? "nee, karnemelk", "niet melk maar karnemelk", of iets kort na "nee" of "stop"."""
+    if VERBETERING.search(tekst):
+        return True
+    if NIET_BARBARA.fullmatch(tekst) or WEL_BARBARA.fullmatch(tekst) or not antwoord or modus == "barbara" and antwoord["bron"] in ("cloud", "internet"):
+        return False
+    if wacht:
+        return bool(NEE_VOORAF.match(tekst) or NIET_MAAR.match(tekst) or len(tekst.split()) <= 6 and not (NIEUWE_ZIN.match(tekst) and len(tekst.split()) > 2))
+    if not vers_antwoord(antwoord) or laatste_zin_vraagt(antwoord):
+        return False  # "nee, morgen" is dan een antwoord op haar vraag
+    return bool(NEE_VOORAF.match(tekst) or NIET_MAAR.match(tekst))
+
+
+VERVOLG_UITLEG = ("Je krijgt het laatste stukje van een gesprek tussen een gebruiker en zijn assistent, en wat de gebruiker nu zegt. "
+                  "Schrijf wat de gebruiker nu bedoelt als een volledige zin die op zichzelf duidelijk is: een opdracht aan de assistent of een vraag. Vervang woorden als die, dat, daar en ze door waar ze over gaan. "
+                  "Antwoord nooit zelf en verzin niets bij. Zegt de gebruiker ja op een voorstel, schrijf dan dat voorstel als opdracht, nooit als vraag. "
+                  "Staat de zin al op zichzelf of gaat hij over iets anders, neem hem dan letterlijk over.\n"
+                  'Gebruiker: "staat er brood op?" Assistent: "Nee. Zal ik brood op je lijst zetten?" Nu: "ja doe maar" -> {"zin":"zet brood op mijn lijst"}\n'
+                  'Gebruiker: "ik moet de kapper nog bellen" Assistent: "Wil je dat ik je daar maandag om 10 uur aan herinner?" Nu: "ja" -> {"zin":"herinner me maandag om 10 uur aan kapper bellen"}\n'
+                  'Gebruiker: "wat een week" Assistent: "Wil je je taken zien?" Nu: "graag" -> {"zin":"toon mijn taken"}\n'
+                  'Gebruiker: "zet kaas op de lijst" Assistent: "Toegevoegd: kaas" Nu: "haal die er toch maar af" -> {"zin":"haal kaas van mijn lijst"}\n'
+                  'Gebruiker: "verzet de taak was ophalen" Assistent: "Naar wanneer mag ik Was ophalen verzetten?" Nu: "maandag" -> {"zin":"verzet de taak was ophalen naar maandag"}\n'
+                  'Gebruiker: "hoe hoog is de Eiffeltoren?" Assistent: "330 meter." Nu: "en wie bouwde hem?" -> {"zin":"wie bouwde de Eiffeltoren?"}\n'
+                  'Gebruiker: "waarom is gras groen?" Assistent: "Door bladgroen." Nu: "en waarom wordt het soms geel?" -> {"zin":"waarom wordt gras soms geel?"}\n'
+                  'Gebruiker: "hoe hoog is de Eiffeltoren?" Assistent: "330 meter." Nu: "zet kaas op de lijst" -> {"zin":"zet kaas op de lijst"}')
+
+
+def met_kop(tekst, uitleg, zin, kort=False):
+    """Een hulpvraag aan het model, met dezelfde vaste instructies vooraan. Die staan al in het werkgeheugen van
+    Ollama. Zonder dat begin moet het model ze bij je volgende vraag helemaal opnieuw lezen."""
+    if kort:
+        return [{"role": "system", "content": uitleg}, {"role": "user", "content": zin}]
+    kop = lokale_vraag(lees_cloud() is not None, internet_aan(), tekst, [])[0]
+    return [kop, {"role": "user", "content": f"Nu een andere opdracht. De regels en antwoordvormen hierboven gelden hiervoor niet.\n{uitleg}\n\n{zin}"}]
+
+
+def vul_aan(eerder, antwoord, tekst, kort=False):
+    """Maakt van "naar vrijdag" een volledige zin, met wat jullie net zeiden. Dat gebeurt op de telefoon. Geeft '' als het niet lukt."""
+    try:
+        uit = json.loads(lees_ollama({
+            "model": opdracht_model(),
+            "messages": met_kop(tekst, VERVOLG_UITLEG, f'Gebruiker: "{eerder[:300]}" Assistent: "{antwoord[:400]}" Nu: "{tekst}"', kort),
+            "format": {"type": "object", "properties": {"zin": {"type": "string"}}, "required": ["zin"]},
+            "options": {"temperature": 0, "num_predict": 120},
+        }))["zin"]
+        zin = re.sub(r"\s+", " ", uit).strip(" \"“”")[:MAX_BERICHT]
+    except (AIFout, ValueError, KeyError, TypeError):
+        return ""
+    # Alleen woorden uit het gesprek, plus gewone opdrachtwoorden. Zo verzint het model geen taak of product.
+    eigen = VERVOLG_WOORDEN | set(re.findall(r"\w+", f"{eerder} {antwoord} {tekst}".casefold()))
+    if not zin or not set(re.findall(r"\w+", zin.casefold())) <= eigen or re.match(r"(?i)(?:wil|zal|mag|moet) (?:ik|je)\b", zin):
+        return ""
+    return zin
+
+
+def lees_vervolg(tekst, eerder, antwoord, modus):
+    """Hoort deze zin bij het vorige antwoord? Geeft de volledige zin, een functie die het antwoord geeft, of None."""
+    keuze = wacht_keuze.pop(dit_gesprek(), None)
+    ja, nee = WEL_BARBARA.fullmatch(tekst), NIET_BARBARA.fullmatch(tekst)
+    online = antwoord["bron"] in ("cloud", "internet")
+    if modus == "barbara" and online:
+        return None  # Barbara ziet haar eigen gesprek
+    if online and WEL_BARBARA.fullmatch(eerder):  # voor haar antwoord zei je alleen "ja": dan telt de vraag zelf
+        eerder = barbara_kreeg.get(dit_gesprek(), "")
+    vers = vers_antwoord(antwoord)
+    vraagt = vers and laatste_zin_vraagt(antwoord)
+
+    def zeg(wat, bron="lokaal"):
+        def doe():
+            controleer_stop(vast=True)
+            bewaar_bericht("assistent", wat, bron)
+        return doe
+
+    def zeg_lui(maak):
+        def doe():
+            controleer_stop(vast=True)
+            bewaar_bericht("assistent", maak(), "lokaal")
+        return doe
+
+    def voer(actie, bericht, soort):
+        def doe():
+            controleer_stop(vast=True)
+            uitslagen, spoor = met_spoor(lambda: [voer_taak_uit(actie, bericht, True) if soort == "taak" else voer_ai_actie_uit(actie, bericht)])
+            bewaar_bericht("assistent", toon_uitslagen(uitslagen), "agenda" if soort == "taak" else "lokaal", spoor=spoor)
+        return doe
+
+    if STOP_ZIN.fullmatch(tekst):
+        zet_verbeter("stop", eerder, antwoord)
+        return zeg("Oké, ik luister.")
+    if not vraagt:
+        if nee and vers and re.fullmatch(r"(?i)\W*(?:(?:nee|neen)\b\W*)+", tekst) and antwoord["bron"] != "gestopt":
+            zet_verbeter("nee", eerder, antwoord)
+            return zeg("Sorry. Wat moet het zijn?")
+        if ja or nee:  # er stond niets open, of het is te lang geleden
+            return zeg("Ik weet niet meer waarop je ja zegt. Zeg het eens in een hele zin." if ja and laatste_zin_vraagt(antwoord) else "Oké.")
+    elif nee:
+        return zeg("Goed, de taak blijft staan zonder herinnering." if "eraan herinneren?" in antwoord["tekst"] else "Goed, dan doe ik niets.")
+    if vraagt and keuze and keuze["vraag"] in antwoord["tekst"]:
+        if optie := kies_optie(tekst, keuze["opties"]):
+            return voer({**keuze["actie"], keuze["veld"]: optie}, f"{keuze['tekst']} {optie}", keuze["veld"])
+        if ja:
+            return zeg(keuze["vraag"])
+    if vraagt and (g := re.search(r'Taak bewaard: (?P<a>.+?)(?:, tegen [^,]+)?\. Wanneer mag ik je eraan herinneren\?$|Naar wanneer mag ik "(?P<b>.+)" verzetten\?$', antwoord["tekst"])):
+        nu, titel = datetime.now(), g["a"] or g["b"]
+        taak = next((t for t in lees_taken() if t["titel"].casefold() == titel.casefold()), None)
+        dag, uur, _ = lees_wanneer(tekst, nu)
+        if taak and (dag or uur) and len(tekst.split()) <= 10 and not (NIEUWE_ZIN.match(tekst) and not re.search(r"(?i)\bherinner|verzet", tekst)):
+            wanneer = tekst
+            if taak["dag"] and not zoek_periode(tekst, nu.date()) and not re.search(r"(?i)\b(?:over|binnen|straks)\b", tekst):
+                d = date.fromisoformat(taak["dag"])  # "om 9 uur" bij een taak tegen vrijdag
+                wanneer = f"{d.day} {MAANDEN[d.month - 1]} {d.year} {tekst}"
+            return voer({"soort": "verzetten", "taak": taak["titel"], "wanneer": wanneer},
+                        f"{'herinner me' if g['a'] else 'verzet'} {wanneer} {taak['titel']}", "taak")
+        if ja:
+            return zeg("Zeg maar wanneer, bijvoorbeeld: morgen om 9 uur.")
+    if ja and re.search(r"Zal ik (?:dit aan \S+ vragen|dat doen)\b", antwoord["tekst"]):
+        return zeg("Ik ben je vraag intussen kwijt. Stel ze nog eens.")  # de assistent is net herstart
+    if ja and online and eerder:
+        # Je zegt ja tegen Barbara. Ze krijgt alleen wat ze al wist: jouw vorige vraag en haar eigen antwoord.
+        return lambda: antwoord_aan_barbara(tekst, eerder, antwoord)
+    woorden = len(tekst.split())
+    if not vers or woorden > 12 or vlugge_opdracht(tekst):
+        return None
+    if not ja:
+        verwijst = VERWIJSWOORD.search(tekst) or re.match(r"(?i)\W*en\b.*\?", tekst) and antwoord["bron"] != "agenda"
+        if woorden >= 3 and NIEUWE_ZIN.match(tekst) and not verwijst or not vraagt and (not verwijst or modus == "barbara"):
+            return None
+    zin = vul_aan(eerder, antwoord["tekst"], tekst, online)
+    if zin and online and (cloud := lees_cloud()) and not raakt_eigen(zin) and not WIJZIGT.match(zin) and not vlugge_opdracht(zin) and vraagt_opzoeken(zin) is None and not waarom_niet_cloud(cloud, zin):
+        return zeg_lui(lambda: vraag_eerst(zin, aangevuld=True))  # verder over wat Barbara vertelde: dan hoeft het model niet nog eens te kiezen
+    if zin and zin.casefold().strip(" .?!") != tekst.casefold().strip(" .?!"):
+        return zin
+    return zeg("Ik ben niet zeker waarop je ja zegt. Zeg het eens in een hele zin.") if ja else None
+
+
+def antwoord_aan_barbara(tekst, eerder, antwoord):
+    try:
+        cloud = lees_cloud()
+        if not cloud:
+            raise AIFout(f"{lees_namen()['barbara']} is nu niet bereikbaar.")
+        eerst = {"rol": "ik", "tekst": eerder, "bron": "", "wie": "barbara"}
+        uit = vraag_barbara(cloud, tekst, voor_barbara(cloud, [eerst, antwoord]))
+        controleer_stop(vast=True)
+        toon_antwoord(*uit, tekst, bewaar_bericht)
+    except AIFout as fout:
+        bewaar_bericht("fout", str(fout), wie="barbara")
 
 
 NAAM_VRAAG = re.compile(r"(?i)\W*((en|hallo|hey|hoi)\W+)?(hoe (heet|noem) (je|jij)|wie ben (je|jij)|wat is (je|jouw) naam)( eigenlijk| ook alweer)?\W*")
@@ -3264,13 +3478,30 @@ def _verwerk_bericht(tekst, modus):
     eerder = next((b["tekst"] for b in reversed(vorige) if b["rol"] == "ik"), "")
     if antwoord and (g := re.search(r'begrepen als "(.+)"', antwoord["melding"])):
         eerder = g[1]  # een verbetering van een verbetering
+    wacht = neem_verbeter() if getattr(lopend, "vang", None) is None else None
+    fout_id = wacht["antwoord"] if wacht else antwoord["id"] if antwoord else 0
+    if wacht:
+        eerder = wacht["eerder"]
+    tekst = vraag = STOP_VOORAF.sub("", tekst)
     try:
-        if eerder and VERBETERING.search(tekst) and (nieuw := herschrijf(eerder, tekst)):
+        if eerder and getattr(lopend, "vang", None) is None and is_verbetering(tekst, wacht, antwoord, modus) and (nieuw := herschrijf(eerder, tekst)):
             controleer_stop()
             vraag, begrepen = nieuw, f'begrepen als "{nieuw}"'
-            if wijziging and antwoord and wijziging["id"] == antwoord["id"]:
+            if wijziging and wijziging["id"] == fout_id:
                 terug = maak_ongedaan(wijziging["id"])  # eerst de fout terugdraaien, dan opnieuw
-            vorige = [b for b in vorige if b["rol"] != "herinnering"][:-2]
+            vorige = [b for b in vorige if b["rol"] != "herinnering"][:-4 if wacht else -2]
+            if antwoord and (wacht or antwoord["wie"] == "aurora"):
+                modus = "aurora"  # het ging over je eigen gegevens
+        elif wacht and wacht["soort"] == "nee" and WIJZIGT.match(tekst):
+            if wijziging and wijziging["id"] == fout_id:  # "nee", en dan de hele opdracht opnieuw
+                controleer_stop()
+                terug = maak_ongedaan(fout_id)
+        elif antwoord and getattr(lopend, "vang", None) is None and (vervolg := lees_vervolg(tekst, eerder, antwoord, modus)):
+            controleer_stop()
+            if callable(vervolg):  # het antwoord ligt al vast
+                return vervolg()
+            # De zin kan nu iets uit je eigen gegevens bevatten: Aurora leest ze, en vraagt het voor er iets naar buiten gaat.
+            vraag, begrepen, modus = vervolg, f'begrepen als "{vervolg}"', "aurora"
         _beantwoord(vraag, modus, vorige, terug, begrepen)
     except Gestopt:
         bewaar_bericht("assistent", "\n".join(filter(None, [terug, "Gestopt." if terug else "Gestopt. Er is niets gewijzigd."])), "gestopt", begrepen)
@@ -3300,6 +3531,7 @@ def toon_antwoord(acties, antwoord, bron, melding, tekst, bewaar):
         return bewaar("assistent", antwoord or "Daar heb ik geen antwoord op.", bron, melding)
     # Toon wat er echt gebeurd is, niet wat de AI beweert. De lijst zelf blijft bij Aurora.
     uitslagen, spoor = met_spoor(lambda: [voer_ai_actie_uit(actie, tekst) for actie in acties])
+    onthoud_keuze("product", acties, uitslagen, tekst)
     if bron == "cloud":
         bron, melding = "lokaal", f"voorgesteld door {lees_namen()['barbara']}"
     bewaar("assistent", toon_uitslagen(uitslagen), bron, melding, spoor)
@@ -3316,7 +3548,7 @@ def _beantwoord(tekst, modus, vorige, terug, begrepen):
         # Een zoekvraag gaat naar buiten. Aurora vraagt dat eerst.
         if modus == "aurora" and internet_aan() and not is_prive(lees_cloud() or {}, f"{vraag} {zoek}"):
             controleer_stop(vast=True)
-            bewaar("assistent", vraag_eerst(vraag, "opzoeken", zoek), "lokaal")
+            bewaar("assistent", vraag_eerst(vraag, "opzoeken", zoek, bool(begrepen)), "lokaal")
         else:
             bewaar(*_met_stop(zoek_antwoord, vraag, zoek, modus))
 
@@ -3359,6 +3591,7 @@ def _beantwoord(tekst, modus, vorige, terug, begrepen):
             bewaar("assistent", antwoord_taken(tekst), "agenda")
         elif vraag.soort == "taken":
             uitslagen, spoor = met_spoor(lambda: [voer_taak_uit(a, tekst, len(vraag.acties) == 1) for a in vraag.acties])
+            onthoud_keuze("taak", vraag.acties, uitslagen, tekst)
             bewaar("assistent", toon_uitslagen(uitslagen), "agenda", spoor=spoor)
         elif vraag.soort == "onthouden" and len(vraag.acties) == 1 and als_taak(vraag.acties[0], tekst):
             uitslagen, spoor = met_spoor(lambda: [voer_taak_uit(als_taak(vraag.acties[0], tekst), tekst, True)])
@@ -3373,7 +3606,7 @@ def _beantwoord(tekst, modus, vorige, terug, begrepen):
         return
     except NaarBarbara:
         controleer_stop(vast=True)
-        bewaar("assistent", vraag_eerst(tekst), "lokaal")
+        bewaar("assistent", vraag_eerst(tekst, aangevuld=bool(begrepen)), "lokaal")
         return
     except AIFout as fout:
         bewaar("fout", str(fout))
@@ -4852,6 +5085,9 @@ def open_nieuw_gesprek():
     lopend.gesprek = HOME
     for g in (oud, HOME):
         wacht_barbara.pop(g, None)
+        wacht_keuze.pop(g, None)
+        barbara_kreeg.pop(g, None)
+        wacht_verbeter.pop(g, None)
         afspraak_bezig.pop(g, None)
         hulp_bezig.pop(g, None)
         wacht_verslag.pop(g, None)
@@ -7864,6 +8100,8 @@ def zet_terug(inhoud):
     """Vervangt de gegevens door die uit een back-up. Geeft (gelukt, tekst)."""
     afspraak_bezig.clear()
     hulp_bezig.clear()
+    wacht_keuze.clear()
+    wacht_verbeter.clear()
     try:
         backup = json.loads(inhoud)
         if backup["soort"] != "assistent-backup" or not isinstance(backup["tabellen"], dict):
@@ -8524,9 +8762,9 @@ form { display: flex; gap: 8px; padding: 12px 20px 16px; }
 form input { flex: 1; min-width: 0; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--rand); background: var(--kaart); }
 form button { padding: 0 20px; border: 0; border-radius: 12px; background: var(--accent); color: var(--op-accent); font-weight: 600; }
 button:disabled { opacity: .5; cursor: default; }
-form #mic, form #bel { flex: none; width: 48px; padding: 0; display: grid; place-items: center; background: var(--kaart); color: var(--accent); border: 1px solid var(--rand); }
+form #mic { flex: none; width: 48px; padding: 0; display: grid; place-items: center; background: var(--kaart); color: var(--accent); border: 1px solid var(--rand); }
 #stop { background: var(--fout); color: var(--kaart); }
-#mic svg, #bel svg { width: 22px; height: 22px; }
+#mic svg { width: 22px; height: 22px; }
 #mic[aria-pressed=true] { background: var(--accent); color: var(--op-accent); box-shadow: 0 0 0 calc(var(--luid, 0) * 9px) color-mix(in srgb, var(--accent) 35%, transparent); }
 #spraakrij { display: flex; flex-wrap: wrap; gap: 4px 18px; align-items: center; padding: 0 20px 14px; font-size: .9rem; color: var(--zacht); }
 #spraakrij label { display: flex; gap: 8px; align-items: center; padding: 4px 0; cursor: pointer; }
@@ -8904,7 +9142,6 @@ nav .let-op { color: var(--fout); }
   <form id="formulier">
     <input id="invoer" aria-label="Je bericht" placeholder="Bv. herinner me morgen om 9 uur aan de garage" maxlength="2000" autocomplete="off">
     <button type="button" id="mic" aria-label="Spreek je bericht in" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button>
-    <button type="button" id="bel" class="mic-stijl" aria-label="Bellen" title="Bellen" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4h4l2 5-2.5 1.5a11 11 0 0 0 5 5L15 13l5 2v4a1 1 0 0 1-1 1A15 15 0 0 1 4 5a1 1 0 0 1 1-1z"/></svg></button>
     <button id="stuur">Stuur</button>
     <button type="button" id="stop" hidden>Stop</button>
   </form>
@@ -9523,7 +9760,7 @@ window.vanApp = ({soort, tekst = "", waarde = 0}) => {
   else if (soort === "tekst") { if (!appKlaar) luister(true); rond({tekst}); }
   else if (soort === "zin") gezicht.appZin(tekst);
   else if (soort === "woord") gezicht.woord(waarde);
-  else if (soort === "stil") { if (!appGelezen) gezicht.klaar(); }  // de app sprak zelf, bij hallo of bellen
+  else if (soort === "stil") { if (!appGelezen) gezicht.klaar(); }  // de app sprak zelf, bij hallo
   else if (soort === "leest") { figuur.spreekt = true; gezicht.appLeest(); opStart?.(); opStart = null; }
   else if (soort === "gelezen") gelezen("");
   else if (soort === "opdracht") appOpdracht?.(tekst);
@@ -9531,8 +9768,7 @@ window.vanApp = ({soort, tekst = "", waarde = 0}) => {
   else if (soort === "fout") { if (appKlaar) rond({fout: tekst}); else if (appGelezen) gelezen(tekst); else zetFase("", tekst); }
 };
 if (app) {
-  $("bel").hidden = $("app-instellingen").hidden = false;
-  $("bel").onclick = () => { stopAlles(); app.belMet ? app.belMet(wie) : app.bel(); };
+  $("app-instellingen").hidden = false;
   $("app-instellingen").onclick = () => app.instellingen();
 }
 const EERSTE_POGING = 700;  // na zoveel stilte beginnen we alvast op te schrijven; spreek je verder, dan telt dat niet
@@ -10436,7 +10672,7 @@ const gezicht = {
   stil() { clearTimeout(this.wacht); this.buiten = false; this.stem.nu = null; },
   // Een oudere app meldt alleen dat ze begint en klaar is. Dan schatten we, en leren we het tempo per keer bij.
   appLeest() { this.exact = false; clearTimeout(this.wacht); const t = this.tekst; this.wacht = setTimeout(() => { if (!this.exact && figuur.spreekt) { this.zeg(t); this.stem.nu.schat = true; } }, 250); },
-  appZin(zin) { this.exact = true; clearTimeout(this.wacht); this.klaar(); this.buiten = !figuur.spreekt; this.zeg(zin); },  // buiten: de app spreekt zelf, bij hallo of bellen
+  appZin(zin) { this.exact = true; clearTimeout(this.wacht); this.klaar(); this.buiten = !figuur.spreekt; this.zeg(zin); },  // buiten: de app spreekt zelf, bij hallo
   draai() {
     if (!this.plaat || document.hidden || document.body.dataset.tab !== "home") return;
     this.wakker = performance.now(); clearTimeout(this.timer); this.vorige = 0; this.timer = setTimeout(() => this.beeld());

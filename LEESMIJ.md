@@ -11,3 +11,7 @@ Terug naar een oudere app: bouw de oude code met een hoger nummer, want Android 
 De sleutels staan nooit in dit project.
 
 Onderdelen van anderen: Vosk en het model small-nl 0.22 (Apache 2.0), JNA (Apache 2.0 of LGPL 2.1).
+
+Stand 1.8 (code 9): uitgegeven met server 31. Nieuw: het gezicht op Home beweegt mee bij "Hallo Lara" (seintjes zin, woord en stil; vraagt server 30).
+Ook nieuw in 1.8: "stop" en "nee" onderbreken terwijl de assistent praat (Trigger.hoorTijdensSpreken). "Stop" sluit het gesprek dan niet meer af. Vraagt server 31.
+Weg in 1.8: bellen met de assistent zelf (belscherm, snelknop, instellingen). Een klant bellen met de stem blijft (Contacten, opdracht "bel").

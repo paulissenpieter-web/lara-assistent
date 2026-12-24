@@ -40,7 +40,7 @@ final class Server {
         List<String> alle = keuzes.adressen();
         for (String a : alle) {
             try {
-                JSONObject s = vraag(a, "GET", "/api/stand", null, null, 4000, false, null);
+                JSONObject s = vraag(a, "GET", "/api/stand", null, null, 4000, null);
                 if (!s.has("versie")) continue;
                 String naam = s.optString("naam", "");
                 if (!naam.isEmpty()) keuzes.zetNaam(naam);
@@ -81,19 +81,19 @@ final class Server {
         Verstaan(String tekst, boolean klaar, boolean cloud) { this.tekst = tekst; this.klaar = klaar; this.cloud = cloud; }
     }
 
-    Verstaan versta(byte[] wav, boolean vlot, Verzoek verzoek) throws IOException {
-        JSONObject r = metUitwijk("/api/spraak", "audio/wav", wav, 120_000, vlot, verzoek);
+    Verstaan versta(byte[] wav, Verzoek verzoek) throws IOException {
+        JSONObject r = metUitwijk("/api/spraak", "audio/wav", wav, 120_000, verzoek);
         if (!r.optString("fout").isEmpty()) throw new Fout(r.optString("fout"));
         return new Verstaan(r.optString("tekst").trim(), r.optBoolean("klaar"), "cloud".equals(r.optString("via")));
     }
 
-    Antwoord zeg(String tekst, String nummer, String wie, boolean vlot) throws IOException {
+    Antwoord zeg(String tekst, String nummer, String wie) throws IOException {
         try {
             JSONObject v = new JSONObject().put("tekst", tekst).put("gesprek", HOME).put("nummer", nummer).put("wie", wie)
-                    .put("model", Keuzes.AURORA.equals(wie) ? "lokaal" : vlot ? "cloud" : "auto")  // voor een assistent van voor versie 24
+                    .put("model", Keuzes.AURORA.equals(wie) ? "lokaal" : "auto")  // voor een assistent van voor versie 24
                     .put("kan", new JSONArray(List.of(Opdracht.KAN.split(" "))));
             // Geen tweede poging: het bericht kan al aangekomen zijn en iets op de lijst gezet hebben.
-            JSONObject r = vraag(basis(), "POST", "/api/bericht", "application/json", v.toString().getBytes(StandardCharsets.UTF_8), 300_000, false, null);
+            JSONObject r = vraag(basis(), "POST", "/api/bericht", "application/json", v.toString().getBytes(StandardCharsets.UTF_8), 300_000, null);
             if (!r.optString("fout").isEmpty()) throw new Fout(r.optString("fout"));
             JSONObject a = r.optJSONObject("antwoord");
             if (a == null) throw new Fout("Ik kreeg geen antwoord.");
@@ -117,7 +117,7 @@ final class Server {
         int al = 0;
         try {
             while (door.getAsBoolean()) {
-                JSONObject r = vraag(basis(), "GET", "/api/tussen?nummer=" + nummer + "&vanaf=" + al, null, null, 20_000, false, null);
+                JSONObject r = vraag(basis(), "GET", "/api/tussen?nummer=" + nummer + "&vanaf=" + al, null, null, 20_000, null);
                 if (r.optBoolean("klaar")) return;
                 String t = r.optString("tekst");
                 if (t.length() > al) { al = t.length(); stroom.groeit(t.stripLeading()); }
@@ -138,26 +138,26 @@ final class Server {
         }).start();
     }
 
-    JSONObject haal(String pad) throws IOException { return vraag(basis(), "GET", pad, null, null, 15_000, false, null); }
+    JSONObject haal(String pad) throws IOException { return vraag(basis(), "GET", pad, null, null, 15_000, null); }
 
     JSONObject json(String pad, JSONObject v, int wacht) throws IOException {
-        return metUitwijk(pad, "application/json", v.toString().getBytes(StandardCharsets.UTF_8), wacht, false, null);
+        return metUitwijk(pad, "application/json", v.toString().getBytes(StandardCharsets.UTF_8), wacht, null);
     }
 
     /** Bij het verlaten van huis wisselt het netwerk: dan een keer opnieuw zoeken. */
-    private JSONObject metUitwijk(String pad, String soort, byte[] inhoud, int wacht, boolean vlot, Verzoek verzoek) throws IOException {
+    private JSONObject metUitwijk(String pad, String soort, byte[] inhoud, int wacht, Verzoek verzoek) throws IOException {
         try {
-            return vraag(basis(), "POST", pad, soort, inhoud, wacht, vlot, verzoek);
+            return vraag(basis(), "POST", pad, soort, inhoud, wacht, verzoek);
         } catch (Fout f) {
             throw f;
         } catch (IOException e) {
             if (verzoek != null && verzoek.weg()) throw e;
             basis = null;
-            return vraag(basis(), "POST", pad, soort, inhoud, wacht, vlot, verzoek);
+            return vraag(basis(), "POST", pad, soort, inhoud, wacht, verzoek);
         }
     }
 
-    private static JSONObject vraag(String basis, String wijze, String pad, String soort, byte[] inhoud, int wacht, boolean vlot, Verzoek verzoek) throws IOException {
+    private static JSONObject vraag(String basis, String wijze, String pad, String soort, byte[] inhoud, int wacht, Verzoek verzoek) throws IOException {
         HttpURLConnection v = (HttpURLConnection) new URL(basis + pad).openConnection();
         try {
             if (verzoek != null) verzoek.begin(v);
@@ -167,7 +167,6 @@ final class Server {
             v.setReadTimeout(wacht);
             String koek = CookieManager.getInstance().getCookie(basis);
             if (koek != null) v.setRequestProperty("Cookie", koek);
-            if (vlot) v.setRequestProperty("X-Vlot", "1");
             if (inhoud != null) {
                 v.setDoOutput(true);
                 v.setRequestProperty("Content-Type", soort);

@@ -25,7 +25,7 @@ final class Spreker {
     private final ConcurrentHashMap<String, String> teksten = new ConcurrentHashMap<>();  // per zin die nog moet klinken, voor wie meevolgt
 
     /** Volgt het spreken: welke zin begint, en waar in die zin het volgende woord staat. Niet elke stem meldt de woorden. */
-    interface Volger { void zin(String tekst); void woord(int plaats); }
+    interface Volger { void zin(String tekst); void woord(int plaats); default void stil() { } }
     volatile Volger volger;
     private volatile String wie = Keuzes.AURORA;
     private volatile boolean spreekt;
@@ -69,8 +69,11 @@ final class Spreker {
             r = naAfloop;
             naAfloop = null;
         }
+        meldStil();
         if (r != null) r.run();
     }
+
+    private void meldStil() { Volger v = volger; if (v != null) v.stil(); }
 
     private boolean wacht() {
         try { return klaar.await(8, TimeUnit.SECONDS) && gelukt; }
@@ -149,6 +152,7 @@ final class Spreker {
     void stop() {
         synchronized (this) { naAfloop = null; open = spreekt = false; laatste = ""; teksten.clear(); }
         tts.stop();
+        meldStil();
     }
     void sluit() { stop(); tts.shutdown(); }
 }

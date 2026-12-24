@@ -55,8 +55,6 @@
             <meta-data android:name="android.app.shortcuts" android:resource="@xml/snel" />
         </activity>
         <activity android:name=".InstellingenActivity" android:exported="false" android:windowSoftInputMode="adjustResize" />
-        <activity android:name=".BelActivity" android:exported="false" android:launchMode="singleTask"
-            android:showWhenLocked="true" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout" />
 
         <service android:name=".GesprekDienst" android:exported="false" android:foregroundServiceType="microphone" />
         <!-- WhatsApp en sms voorlezen, alleen als je het aanzet en Android er toestemming voor geeft. -->

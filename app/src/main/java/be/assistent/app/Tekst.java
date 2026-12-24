@@ -50,9 +50,17 @@ final class Tekst {
     static boolean isAfscheid(String t, String... namen) {
         StringBuilder wie = new StringBuilder("lara( croft)?");
         for (String n : namen) if (!kaal(n).isEmpty()) wie.append("|").append(Pattern.quote(kaal(n)));
-        return kaal(t).matches("(ok[eé]? )?(ophangen|hang( maar)? op|je mag ophangen|be[eë]indig( het)? gesprek|stop( maar)?( met luisteren)?"
+        return kaal(t).matches("(ok[eé]? )?(ophangen|hang( maar)? op|je mag ophangen|be[eë]indig( het)? gesprek|stop( maar)? met luisteren"
                 + "|dat was het|dat is alles|tot straks|tot later|dag|daag|doei|slaapwel)( bedankt| dank je| (" + wie + "))*");
     }
+
+    /** "Stop" terwijl ze praat: ze zwijgt en luistert. Het gesprek blijft open. */
+    static boolean isStop(String t) {
+        return kaal(t).matches("(ok[eé]? |ja |nee )?(stop|zwijg|wacht)( (stop|maar|even|eens|nu|aurora|barbara))*");
+    }
+
+    /** Zegt ze dit woord zelf in haar antwoord? Dan mag het haar niet onderbreken. */
+    static boolean zegtZelf(String antwoord, String woord) { return (" " + kaal(antwoord) + " ").contains(" " + woord); }
 
     /** "2026-12-29 14:00" als tijdstip voor Android. Een hele dag telt daar in UTC. */
     static long moment(String t, boolean heledag, java.time.ZoneId zone) {

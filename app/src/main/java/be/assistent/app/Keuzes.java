@@ -39,10 +39,6 @@ final class Keuzes {
 
     boolean thuis() { return p.getBoolean("thuis", false); }
     void zetThuis(boolean aan) { p.edit().putBoolean("thuis", aan).apply(); }
-    boolean vlot() { return p.getBoolean("vlot", false); }
-    void zetVlot(boolean aan) { p.edit().putBoolean("vlot", aan).apply(); }
-    /** Met wie een gesprek begint als je zelf niet koos. */
-    String belWie() { return vlot() ? BARBARA : AURORA; }
 
     String auto() { return p.getString("auto", ""); }
     String autoNaam() { return p.getString("auto_naam", ""); }
@@ -85,7 +81,7 @@ final class Keuzes {
     String gemaakt(String id) { return p.getString("gemaakt_" + id, ""); }
     void zetGemaakt(String id, String nummer) { p.edit().putString("gemaakt_" + id, nummer).commit(); }
 
-    // Bellen en timers
+    // Klanten opbellen en timers
     boolean contacten() { return p.getBoolean("contacten", false); }
     void zetContacten(boolean aan) { p.edit().putBoolean("contacten", aan).apply(); }
     String timers() { return p.getString("timers", "[]"); }

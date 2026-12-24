@@ -26,8 +26,18 @@ public class KernTest {
     }
 
     @Test public void afscheid() {
-        for (String ja : new String[]{"Ophangen.", "Stop maar", "Oké, tot straks!", "Dag Lara.", "Hang maar op", "Dat was het, bedankt."}) assertTrue(ja, Tekst.isAfscheid(ja));
+        for (String ja : new String[]{"Ophangen.", "Stop maar met luisteren", "Oké, tot straks!", "Dag Lara.", "Hang maar op", "Dat was het, bedankt."}) assertTrue(ja, Tekst.isAfscheid(ja));
         for (String nee : new String[]{"Stop de oven om vijf uur", "Welke dag is het?", "Dag van de klant noteren", "Zet melk op de lijst"}) assertFalse(nee, Tekst.isAfscheid(nee));
+    }
+
+    @Test public void stopEnNee() {
+        for (String ja : new String[]{"Stop.", "Stop maar", "Oké, stop!", "Wacht even", "Stop, stop"}) { assertTrue(ja, Tekst.isStop(ja)); assertFalse(ja, Tekst.isAfscheid(ja)); }
+        for (String nee : new String[]{"Stop de timer", "Nee, karnemelk", "Stop, nee, om tien uur", "Nee"}) assertFalse(nee, Tekst.isStop(nee));
+        assertTrue(Tekst.zegtZelf("Nee, melk staat niet op je lijst.", "nee"));
+        assertTrue(Tekst.zegtZelf("De stoppen zijn kapot", "stop"));
+        assertFalse(Tekst.zegtZelf("Je hebt een vergadering", "nee"));
+        assertEquals("nee", Trigger.kortWoord("{\"result\":[{\"conf\":1,\"word\":\"nee\"},{\"conf\":1,\"word\":\"[unk]\"}]}"));
+        assertEquals("", Trigger.kortWoord("{\"result\":[{\"conf\":0.6,\"word\":\"stop\"}]}"));
     }
 
     @Test public void triggerwoord() {
@@ -96,18 +106,6 @@ public class KernTest {
         assertEquals(0, s.stemMs(), 0);
         for (int i = 0; i < 20; i++) s.hoor(.12, 32);
         assertTrue(s.stemMs() > 500);
-    }
-
-    @Test public void onderbreken() {
-        Onderbreker o = new Onderbreker(.004);
-        Random r = new Random(2);
-        for (int i = 0; i < 400; i++) assertFalse("eigen echo", o.hoor(.01 + r.nextDouble() * .02, 32));
-        int nodig = 0;
-        while (!o.hoor(.12, 32)) assertTrue(++nodig < 20);
-        o = new Onderbreker(.004);
-        for (int i = 0; i < 30; i++) o.hoor(.01, 32);
-        for (int i = 0; i < 4; i++) assertFalse("een kuch", o.hoor(.2, 32));
-        for (int i = 0; i < 30; i++) assertFalse(o.hoor(.01, 32));
     }
 
     @Test public void wav() {
