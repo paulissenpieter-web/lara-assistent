@@ -67,7 +67,7 @@ from zoneinfo import ZoneInfo
 
 # ---------------------------------------------------------------- 1. Instellingen
 
-UITGAVE = 21  # het updateprogramma leest deze regel
+UITGAVE = 22  # het updateprogramma leest deze regel
 MAP = Path(__file__).resolve().parent
 DATABASE = Path(os.environ.get("ASSISTENT_DB", MAP / "assistent.db"))
 CLOUD_BESTAND = Path(os.environ.get("ASSISTENT_CLOUD", MAP / "cloud.json"))
@@ -214,6 +214,11 @@ def open_database():
             staat TEXT NOT NULL DEFAULT 'wacht',
             app TEXT NOT NULL DEFAULT '',
             event TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS afspraakwijzigingen (
+            oud INTEGER PRIMARY KEY,
+            nieuw INTEGER NOT NULL,
+            tijd TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS vertrek_gemeld (
             sleutel TEXT PRIMARY KEY,
@@ -1160,7 +1165,7 @@ def zoek_afspraken(van, tot, soort="", zoek="", alleen=()):
             "SELECT * FROM afspraken WHERE begin < ? AND (einde > ? OR begin >= ?) ORDER BY begin, heledag DESC, titel",
             (f"{tot + timedelta(days=1)} 00:00", f"{van} 00:00", f"{van} 00:00"),
         ).fetchall()
-    uit, gezien = [], set()
+    uit, gezien, verborgen = [], set(), verborgen_afspraken()
     for rij in rijen:
         agenda = agendas.get(rij["agenda"])
         # Dezelfde uitnodiging in twee accounts toon je maar een keer.
@@ -1170,6 +1175,8 @@ def zoek_afspraken(van, tot, soort="", zoek="", alleen=()):
             continue
         if zoek and not all(w in f"{rij['titel']} {rij['plaats']}".casefold() for w in zoekwoorden(zoek)):
             continue
+        if (rij["titel"], rij["plaats"], rij["begin"], rij["einde"]) in verborgen:
+            continue
         gezien.add((rij["uid"], rij["begin"]))
         uit.append({"titel": rij["titel"], "plaats": rij["plaats"], "begin": rij["begin"], "einde": rij["einde"],
                     "heledag": rij["heledag"], "agenda": agenda["naam"], "soort": agenda["soort"]})
@@ -1178,8 +1185,8 @@ def zoek_afspraken(van, tot, soort="", zoek="", alleen=()):
         if soort and a["soort"] != soort or alleen or zoek and not all(w in f"{a['titel']} {a['plaats']}".casefold() for w in zoekwoorden(zoek)):
             continue
         with db_slot:
-            binnen = db.execute("SELECT 1 FROM afspraken WHERE begin = ? AND titel = ?", (a["begin"], a["titel"])).fetchone()
-        if not binnen:
+            binnen = db.execute("SELECT * FROM afspraken WHERE begin = ? AND titel = ?", (a["begin"], a["titel"])).fetchall()
+        if all((b["titel"], b["plaats"], b["begin"], b["einde"]) in verborgen for b in binnen):
             uit.append(a)
     return sorted(uit, key=lambda a: (a["begin"], not a["heledag"]))
 
@@ -4653,7 +4660,7 @@ def voer_commando_uit(tekst, commando, keuze):
 
 def noem_commandos():
     eigen = lees_commandos()
-    return ("Dit kun je altijd zeggen:\n- Nieuw gesprek\n- Nieuwe afspraak\n- Nieuw verslag\n- Herinner me morgen om 9 uur aan de post\n"
+    return ("Dit kun je altijd zeggen:\n- Nieuw gesprek\n- Nieuwe afspraak\n- Verplaats mijn afspraak met Janssens naar vrijdag om 3 uur\n- Schrap mijn afspraak met Janssens\n- Nieuw verslag\n- Herinner me morgen om 9 uur aan de post\n"
             "- Wat staat er vandaag in mijn agenda\n- Zet melk op de lijst\n"
             + ("\nJe eigen commando's:\n" + "\n".join(f"- {c['zin']}" for c in eigen) if eigen
                else "\nJe eigen commando's voeg je toe bij Instellingen."))
@@ -4947,14 +4954,21 @@ def volgende_vraag(w, nu):
         w["vraagt"] = "agenda"
         namen = [a["roepnaam"] for a in agendas]
         return f"In welke agenda: {', '.join(namen[:-1])} of {namen[-1]}?"
+    oud = w.get("oud")
+    if oud and zelfde_afspraak(w):
+        w["vraagt"] = "anders"
+        return vooraf + f"{noem_bewaarde(oud)}. Wat wil je wijzigen? Zeg bijvoorbeeld: naar vrijdag om 3 uur, of het adres is Kerkstraat 5 in Gent."
     w["vraagt"] = "ja"
     begin, einde = afspraak_tijden(w)
-    botst = [] if w["heledag"] else [a["titel"] for a in zoek_afspraken(w["dag"], w["dag"]) if not a["heledag"] and a["begin"] < einde and a["einde"] > begin]
+    botst = [] if w["heledag"] else [a["titel"] for a in zoek_afspraken(w["dag"], w["dag"]) if not a["heledag"] and a["begin"] < einde and a["einde"] > begin
+                                     and not (oud and (a["titel"], a["begin"]) == (oud["titel"], oud["begin"]))]
+    eerder = oud and datetime.now() - datetime.fromisoformat(oud["gemaakt"]) > timedelta(hours=1)
     agenda = next(a for a in agendas if a["sleutel"] == w["agenda"])
     return "\n".join(filter(None, [
-        f"{w['titel']}.", noem_nieuwe(w) + ".", (w["plaats"] or "Zonder adres") + ".", f"Agenda: {agenda['roepnaam']}.",
+        f"{'Wordt: ' if oud else ''}{w['titel']}.", noem_nieuwe(w) + ".", (w["plaats"] or "Zonder adres") + ".", f"Agenda: {agenda['roepnaam']}.",
         f"Let op: dan heb je ook {' en '.join(botst[:3])}." if botst else "",
         "Herhalen kan ik nog niet, dus ik zet ze er één keer in." if w["herhaalt"] else "",
+        "Voegde je er zelf notities of genodigden aan toe, dan vallen die weg." if eerder else "",
         "Klopt dat? Zeg ja, of zeg wat er anders moet."]))
 
 
@@ -4964,6 +4978,8 @@ def afspraak_past(tekst):
     if w and datetime.now() - w["tijd"] > AFSPRAAK_WACHT:
         afspraak_bezig.pop(dit_gesprek(), None)
         w = None
+    if wijziging_past(tekst):
+        return True
     if NIEUWE_AFSPRAAK.fullmatch(tekst) and dit_gesprek() not in wacht_verslag:
         return True
     # Een duidelijke andere vraag tussendoor krijgt gewoon antwoord; de afspraak blijft openstaan.
@@ -4974,24 +4990,30 @@ def afspraak_in_gesprek(tekst):
     """Een stap in het maken van een afspraak. Geeft False als de zin daar niet over gaat."""
     if not afspraak_past(tekst):
         return False
+    w, nu, t = afspraak_bezig.get(dit_gesprek()), datetime.now(), re.sub(r"\s+", " ", tekst).strip()
+    if w and AFSPRAAK_WEG.fullmatch(t):
+        stop_afspraak(w)
+        return True
+    if wijziging_past(tekst):
+        begin_wijziging(tekst)
+        return True
     if g := NIEUWE_AFSPRAAK.fullmatch(tekst):
         begin_afspraak(g[1])
         return True
-    w, nu, t = afspraak_bezig[dit_gesprek()], datetime.now(), re.sub(r"\s+", " ", tekst).strip()
     w["tijd"] = nu
-    if AFSPRAAK_WEG.fullmatch(t):
-        afspraak_bezig.pop(dit_gesprek(), None)
-        bewaar_bericht("assistent", "Goed, ik bewaar geen afspraak.", "agenda")
+    if wijziging_verder(w, t, nu):
         return True
     vraagt, begrepen = w["vraagt"], True
     if titel := AFSPRAAK_TITEL.fullmatch(t):
         w["titel"] = maak_titel(titel[1])
     elif vraagt == "ja" and JA.fullmatch(t):
-        bewaar_nieuwe_afspraak(w)
+        (bewaar_wijziging if w.get("oud") else bewaar_nieuwe_afspraak)(w)
         return True
     elif vraagt == "ja" and NEE.fullmatch(t):
         bewaar_bericht("assistent", "Wat moet er anders? Zeg bijvoorbeeld: om 3 uur, of het adres is Kerkstraat 5 in Gent. Zeg annuleer om te stoppen.", "agenda")
         return True
+    elif w.get("oud") and vraagt in ("ja", "anders"):
+        begrepen = wijzig_verder(w, t, nu)
     elif vraagt == "adres" and GEEN_ADRES.fullmatch(t):
         w["adres_af"] = True
     elif vraagt == "adres":
@@ -5039,7 +5061,7 @@ AGENDA_ANDERS = re.compile(r"(?i)\b(verplaats\w*|verzet\w*|verschuif\w*|annule\w
 def agenda_wijzigen(tekst):
     """De AI denkt dat er iets in de agenda moet veranderen."""
     if AGENDA_ANDERS.search(tekst):
-        bewaar_bericht("assistent", "Een afspraak verplaatsen of schrappen kan ik nog niet. Doe dat voorlopig zelf in je agenda. Ik heb niets gewijzigd.", "agenda")
+        begin_wijziging(tekst)
     else:
         begin_afspraak(tekst)
 
@@ -5063,7 +5085,8 @@ def eigen_afspraken(van, tot):
     with db_slot:
         rijen = db.execute(
             "SELECT n.*, k.roepnaam, k.soort FROM nieuweafspraken n JOIN agendakeuzes k ON k.sleutel = n.sleutel "
-            "WHERE n.staat IN ('wacht', 'bezig', 'bewaard') AND (n.gemaakt > ? OR n.staat != 'bewaard') AND n.begin < ? AND n.einde > ?",
+            "WHERE n.staat IN ('wacht', 'bezig', 'bewaard') AND (n.gemaakt > ? OR n.staat != 'bewaard') AND n.begin < ? AND n.einde > ? "
+            "AND n.id NOT IN (SELECT v.oud FROM afspraakwijzigingen v LEFT JOIN nieuweafspraken x ON x.id = v.nieuw WHERE v.nieuw = 0 OR x.staat != 'mislukt')",
             (grens, f"{tot + timedelta(days=1)} 00:00", f"{van} 00:00")).fetchall()
     return [{"titel": r["titel"], "plaats": r["plaats"], "begin": r["begin"], "einde": r["einde"], "heledag": r["heledag"],
              "agenda": r["roepnaam"], "soort": r["soort"]} for r in rijen]
@@ -5079,8 +5102,11 @@ def werk_voor(app):
         rijen = db.execute(
             "SELECT DISTINCT n.id, n.titel, n.plaats, n.begin, n.einde, n.heledag, n.staat, n.gemaakt, "
             "(SELECT nummer FROM toestelagendas t WHERE t.app = ? AND t.sleutel = n.sleutel LIMIT 1) AS agenda FROM nieuweafspraken n "
-            "WHERE (n.staat = 'wacht' OR n.staat IN ('bezig', 'weg') AND n.app = ?) ORDER BY n.id LIMIT 20", (app, app)).fetchall()
-    return [{"id": r["id"], "actie": "weg" if r["staat"] == "weg" else "zet", "agenda": r["agenda"], "titel": r["titel"], "plaats": r["plaats"],
+            "WHERE (n.staat = 'wacht' OR n.staat IN ('bezig', 'weg') AND n.app = ? OR n.staat = 'bewaard' AND n.app = ? AND EXISTS "
+            "(SELECT 1 FROM afspraakwijzigingen v JOIN nieuweafspraken x ON x.id = v.nieuw WHERE v.oud = n.id AND x.staat IN ('wacht', 'bezig'))) "
+            "ORDER BY n.staat IN ('weg', 'bewaard'), n.id LIMIT 20", (app, app, app)).fetchall()
+    # De oude versie van een gewijzigde afspraak staat er al bij, achteraan: app_neemt geeft ze pas vrij als de nieuwe er staat.
+    return [{"id": r["id"], "actie": "weg" if r["staat"] in ("weg", "bewaard") else "zet", "agenda": r["agenda"], "titel": r["titel"], "plaats": r["plaats"],
              "begin": r["begin"], "einde": r["einde"], "heledag": bool(r["heledag"]), "sleutel": re.sub(r"\D", "", f"{r['id']}{r['gemaakt']}")} for r in rijen if r["agenda"] is not None]
 
 
@@ -5095,8 +5121,11 @@ def app_neemt(app, nummer):
         rij = db.execute("SELECT 1 FROM nieuweafspraken n JOIN toestelagendas t ON t.sleutel = n.sleutel AND t.app = ? WHERE n.id = ?", (app, nummer)).fetchone()
         if not rij:
             return False
-        return db.execute("UPDATE nieuweafspraken SET app = ?, staat = CASE staat WHEN 'weg' THEN 'weg' ELSE 'bezig' END "
-                          "WHERE id = ? AND (staat = 'wacht' OR staat IN ('bezig', 'weg') AND app = ?)", (app, nummer, app)).rowcount == 1
+        mag = db.execute("UPDATE nieuweafspraken SET app = ?, staat = CASE staat WHEN 'weg' THEN 'weg' ELSE 'bezig' END "
+                         "WHERE id = ? AND (staat = 'wacht' OR staat IN ('bezig', 'weg') AND app = ?)", (app, nummer, app)).rowcount == 1
+        if mag and db.execute("SELECT staat FROM nieuweafspraken WHERE id = ?", (nummer,)).fetchone()["staat"] == "weg":
+            app_haalt_weg.add(nummer)
+        return mag
 
 
 def app_klaar(app, nummer, gelukt, event="", fout=""):
@@ -5107,13 +5136,32 @@ def app_klaar(app, nummer, gelukt, event="", fout=""):
             return ""
         weg, dag = r["staat"] == "weg", date.fromisoformat(r["begin"][:10])
         wanneer = noem_dag(dag) + ("" if r["heledag"] else " om " + r["begin"][11:])
-        if weg:
-            nieuw, tekst = ("geschrapt", f"✓ {r['titel']} is weer uit je agenda {r['roepnaam']}.") if gelukt else (
+        app_haalt_weg.discard(nummer)
+        # Bij een wijziging: v is de rij die zegt welke oude afspraak deze nieuwe vervangt.
+        v = db.execute("SELECT * FROM afspraakwijzigingen WHERE nieuw > 0 AND ? IN (oud, nieuw) ORDER BY oud = ? DESC", (nummer, nummer)).fetchone()
+        if weg and v and v["oud"] == nummer:
+            tekst = "" if gelukt else f"⚠ De afspraak is gewijzigd, maar de oude versie, {r['titel']} op {wanneer}, kreeg ik niet uit je agenda. Verwijder ze zelf."
+            nieuw = "geschrapt"
+        elif weg:
+            nieuw, tekst = ("geschrapt", f"✓ {r['titel']} is uit je agenda {r['roepnaam']}.") if gelukt else (
                 "bewaard", f"⚠ Ik kreeg {r['titel']} niet uit je agenda. Verwijder ze zelf.")
+            if not gelukt:
+                db.execute("DELETE FROM afspraakwijzigingen WHERE oud = ?", (nummer,))
+        elif v and v["nieuw"] == nummer:
+            nieuw, tekst = ("bewaard", f"✓ Gewijzigd: {r['titel']} staat in je agenda {r['roepnaam']}, {wanneer}.") if gelukt else (
+                "mislukt", f"⚠ De wijziging is niet gelukt, dus de afspraak staat er nog zoals ze was. {maak_schoon(fout, 160) or 'Het schrijven lukte niet'}.")
+            if gelukt:
+                db.execute("UPDATE nieuweafspraken SET staat = 'weg', bericht = ? WHERE id = ? AND staat = 'bewaard'", (r["bericht"], v["oud"]))
+            else:
+                # Stond de oude nog nergens, dan is er ook niets om naar terug te keren: probeer die opnieuw.
+                db.execute("DELETE FROM afspraakwijzigingen WHERE oud = ?", (v["oud"],))
+                db.execute("UPDATE nieuweafspraken SET staat = 'wacht' WHERE id = ? AND staat = 'geschrapt' AND event = ''", (v["oud"],))
         else:
             nieuw, tekst = ("bewaard", f"✓ {r['titel']} staat in je agenda {r['roepnaam']}, {wanneer}.") if gelukt else (
                 "mislukt", f"⚠ {r['titel']} op {wanneer} staat niet in je agenda. {maak_schoon(fout, 160) or 'Het schrijven lukte niet'}.")
         db.execute("UPDATE nieuweafspraken SET staat = ?, event = ? WHERE id = ?", (nieuw, maak_schoon(event, 40) or r["event"], nummer))
+        if not tekst:  # de app leest de laatste tekst voor, en dat is dan nog altijd die van de wijziging
+            return db.execute("SELECT COALESCE(MAX(tekst), '') AS t FROM berichten WHERE id = ?", (r["bericht"],)).fetchone()["t"]
         db.execute("UPDATE berichten SET tekst = ? WHERE id = ?", (tekst, r["bericht"]))
         if not gelukt and datetime.now() - datetime.fromisoformat(r["gemaakt"]) > timedelta(minutes=2):
             # Je bent wellicht al met iets anders bezig: laat het op Home staan tot je het gezien hebt.
@@ -5125,7 +5173,10 @@ def schrap_nieuwe_afspraak():
     """"Maak ongedaan" vlak na een nieuwe afspraak. Geeft de tekst, of '' als dat het laatste antwoord niet was."""
     laatste = next((b for b in reversed(lees_berichten(6)) if b["rol"] == "assistent"), None)
     with db_slot, db:
-        r = laatste and db.execute("SELECT * FROM nieuweafspraken WHERE bericht = ?", (laatste["id"],)).fetchone()
+        r = laatste and db.execute("SELECT * FROM nieuweafspraken WHERE bericht = ? ORDER BY id DESC LIMIT 1", (laatste["id"],)).fetchone()
+    if r and (tekst := draai_wijziging_terug(r)):
+        return tekst
+    with db_slot, db:
         if not r or r["staat"] not in ("wacht", "bezig", "bewaard"):
             return ""
         if r["staat"] == "bezig":
@@ -5137,6 +5188,386 @@ def schrap_nieuwe_afspraak():
     with db_slot, db:
         db.execute("UPDATE nieuweafspraken SET bericht = (SELECT MAX(id) FROM berichten) WHERE id = ?", (r["id"],))
     return "*"
+
+
+# --- Een bewaarde afspraak wijzigen of schrappen ---
+# Alleen wat je met mij maakte: de app raakt andere afspraken niet aan. Een wijziging wordt een nieuwe
+# afspraak; pas als die in de agenda staat, gaat de oude weg. Mislukt er iets, dan heb je ze dus nog.
+
+_LARA = r"(?:hallo|hey|ok[eé]?|lara|nee|neen|sorry|oei|toch)"
+_VRAAG = r"(?:(?:kan|kun|wil|zou|kunt) (?:je|jij|u)(?: kunnen)?|ik wil(?: graag)?|ik zou(?: graag)?|gelieve|graag)"
+_WIJZIG = r"(?:verplaats|verzet|verschuif|verschuiven|wijzig|verander|bewerk|corrigeer|verbeter|pas|vervroeg|verlaat)\w*"
+_SCHRAP = r"(?:annuleer|annuleren|verwijder\w*|schrap\w*|wis(?:sen)?|haal|zeg)"
+_AFSPRAAK = r"(?:\w*afspraak|vergadering|meeting)"
+_WAT = r"(?:uur|tijdstip|tijd|dag|datum|adres|locatie|plaats|titel|naam|omschrijving|agenda|duur)"
+# "Verplaats het naar 3 uur", maar niet "verplaats het oudercontact": er mag geen naam op volgen.
+_DEZE = rf"(?:ze|hem|het|die|dat|deze|dit)(?=\W*$|\s+(?:naar|om|op|in|van|een|half|kwartier|toch|maar|even|nog|uit|weg|{GETAL})\b)"
+WIJZIG_AFSPRAAK = re.compile(
+    rf"(?i)\W*(?:{_LARA}\b\W*)*(?:{_VRAAG}\s+)?(?:(?P<schrap>{_SCHRAP})\b|(?P<wijzig>{_WIJZIG}\b|zet(?=\s+(?:de|mijn|die|deze)\s+.*\b(?:naar|op|om|in)\b)))(?P<a>.*\b{_AFSPRAAK}\b.*)"
+    rf"|\W*(?:{_LARA}\b\W*)*(?:{_VRAAG}\s+)?(?!.*\bnieuwe {_AFSPRAAK})(?P<b>(?:(?:de|mijn|die|deze|het|een)\s+)[^?]*?\b{_AFSPRAAK}\b.*?)\s+(?:(?P<schrap2>annuleren|verwijderen|schrappen|wissen|afzeggen|(?:gaat|gaan) niet door|valt weg|is (?:afgelast|geannuleerd)|mag weg)|(?P<wijzig2>(?:verplaatsen|verzetten|verschuiven|wijzigen|veranderen|aanpassen|bewerken|vervroegen)\b|(?:moet|wordt|is (?:verplaatst|verzet))\b)(?P<c>.*))\W*")
+# Vlak nadat ik een afspraak bewaarde of wijzigde, weet ik over welke het gaat.
+WIJZIG_DEZE = re.compile(
+    rf"(?i)\W*(?:{_LARA}\b\W*)*(?:{_VRAAG}\s+)?(?:(?P<schrap>{_SCHRAP})\s+{_DEZE}\b.*"
+    rf"|(?:{_WIJZIG}|zet)\s+(?P<a>{_DEZE}|(?:het|de)\s+{_WAT}\b).*"
+    rf"|(?P<b>(?:het|ze|dat|(?:het|de)\s+{_WAT})\s+(?:moet|wordt|is)\s+.*)"
+    r"|(?P<c>maak er\s+.*\bvan)\W*)")
+WIJZIG_HULP = re.compile(r"(?i)\W*(?:hoe|wanneer|waarom|wat|welke|wie|kan ik|moet ik|mag ik)\b.*")
+WIJZIG_VELD = re.compile(rf"(?i)\b(?:het|de)\s+({_WAT})\b(?:\s+(?=(?:van|voor)\s+(?:de|mijn|die|deze|het)\b)(?:van|voor))?")
+VERSCHUIF = re.compile(rf"(?i)\b(?P<n>half ?uur|(?:een )?kwartier|(?:{GETAL}\s+)?(?:minuten|uur|uren|dag|dagen|week|weken))\s+(?P<kant>later|vroeger|eerder)\b")
+NIET_ZELF = ("Die afspraak staat in je agenda, maar ik heb ze niet zelf gemaakt. Ik kan voorlopig alleen afspraken wijzigen of schrappen "
+             "die je met mij maakte. Doe het dus zelf in je agenda. Ik heb niets gewijzigd.")
+
+
+def afspraak_van_antwoord():
+    """De afspraak waarover mijn laatste antwoord ging, of None."""
+    laatste = next((b for b in reversed(lees_berichten(6)) if b["rol"] == "assistent"), None)
+    with db_slot:
+        r = laatste and db.execute("SELECT * FROM nieuweafspraken WHERE bericht = ? ORDER BY id DESC LIMIT 1", (laatste["id"],)).fetchone()
+    return dict(r) if r and r["staat"] in ("wacht", "bezig", "bewaard") else None
+
+
+def ontleed_wijziging(tekst, over_deze):
+    """Wat moet er gebeuren? Geeft (schrap, bron, veld, doel): welke afspraak, en wat er nieuw is."""
+    if WIJZIG_HULP.fullmatch(tekst):
+        return None
+    t = re.sub(r"\s+", " ", tekst).strip().rstrip(".!?")
+    if g := WIJZIG_AFSPRAAK.fullmatch(t):
+        if g["b"]:
+            schrap, rest = bool(g["schrap2"]), f"{g['b']} ¦ {g['c'] or ''}"
+        else:
+            # "Zeg" en "haal" zeggen pas iets samen met "af" of "uit".
+            if g["schrap"] and re.match(r"(?i)zeg", g["schrap"]) and not re.search(r"(?i)\baf$", t) or \
+                    g["schrap"] and re.match(r"(?i)haal", g["schrap"]) and not re.search(r"(?i)\b(?:uit|weg)\b", t):
+                return None
+            schrap, rest = bool(g["schrap"]), re.sub(r"(?i)\s+aan$", "", g["a"])
+            if schrap:
+                rest = re.sub(r"(?i)\s+(?:af|weg|uit (?:mijn|de) (?:\w+ ?)?(?:agenda|kalender))$", "", rest)
+    elif over_deze and not re.search(r"(?i)lijst|taak|taken|herinner|boodschap", t) and (g := WIJZIG_DEZE.fullmatch(t)):
+        if g["schrap"]:
+            return True, "", "", ""
+        if g["b"] or g["c"]:
+            rest = re.sub(r"(?i)^(?:het|ze|dat)\s+(?:moet|wordt|is)\b|^maak er|\bvan$|\b(?:moet|wordt|is)\b", " ¦ ", g["b"] or g["c"], count=2)
+        else:
+            rest = t[g.start("a"):]
+            rest = re.sub(rf"(?i)^{_DEZE}\b(?!\s+{_WAT})", " ¦ ", rest)
+        schrap = False
+    else:
+        return None
+    veld = ""
+    if not schrap and (g := WIJZIG_VELD.search(rest)):
+        veld, rest = g[1].casefold(), rest[:g.start()] + " " + rest[g.end():]
+    veld = {"locatie": "adres", "plaats": "adres", "naam": "titel", "omschrijving": "titel"}.get(veld, veld)
+    if schrap:
+        return True, rest, "", ""
+    if "¦" in rest:
+        bron, _, doel = rest.partition("¦")
+        doel = doel.replace("¦", " ")
+        if not veld and (g := re.match(r"(?i)\s*(?:van\s+.*?\s)?(?:naar|in)\s+(.*)", doel)):
+            doel = g[1]
+    else:
+        g = re.search(r"(?i)\s+(?:naar|zodat (?:ze|het))\s+", rest)
+        if not g and veld:
+            g = re.search(r"(?i)\s+(?:in|wordt|tot|op)\s+|\s*:\s*", rest)
+        if not g:  # "zet de afspraak met Janssens op vrijdag", "verplaats de afspraak een uur later"
+            g = VERSCHUIF.search(rest) or re.search(rf"(?i)\b{_AFSPRAAK}\b.*?(?=\s(?:op|om)\s)", rest) or re.search(rf"(?i)\b{_AFSPRAAK}\b.*?(?=\sin\s)", rest)
+            bron, doel = (rest[:g.start()], rest[g.start():]) if g and g.re is VERSCHUIF else (rest[:g.end()], rest[g.end():]) if g and re.search(r"(?i)\bzet", t) else (rest, "")
+        else:
+            bron, doel = rest[:g.start()], rest[g.end():]
+    doel = re.sub(r"(?i)^\W*(?:(?:naar|wordt|moet|zijn|worden|het|toch)\s+)+|\s+(?:zijn|worden|aan|beginnen|plaatsvinden|starten|verplaatsen|verzetten|wijzigen|veranderen|verschuiven|aanpassen)$", "", doel.strip()).strip(" ,.;")
+    return False, bron, veld, doel
+
+
+def pas_toe(w, veld, doel, nu):
+    """Verwerkt het nieuwe in w. Geeft waar als het begrepen is."""
+    if not doel:
+        return False
+    if veld == "titel":
+        w["titel"] = maak_titel(doel) or w["titel"]
+        return True
+    if veld == "adres":
+        w["plaats"] = "" if GEEN_ADRES.fullmatch(doel) else netjes_adres(doel)
+        return True
+    if veld == "agenda":
+        a = kies_toestelagenda(doel)
+        w["agenda"] = a["sleutel"] if a else w["agenda"]
+        return bool(a)
+    if g := VERSCHUIF.search(doel):
+        n, basis = g["n"].casefold(), datetime.fromisoformat(f"{w['dag']} {w['uur'] or '00:00'}")
+        if n.replace(" ", "") == "halfuur":
+            stap = timedelta(minutes=30)
+        elif "kwartier" in n:
+            stap = timedelta(minutes=15)
+        else:
+            delen = n.split()
+            aantal = getal(delen[0]) if len(delen) > 1 else 1
+            soort = delen[-1]
+            stap = aantal * (timedelta(minutes=1) if soort == "minuten" else timedelta(hours=1) if soort in ("uur", "uren")
+                             else timedelta(days=1) if soort.startswith("dag") else timedelta(weeks=1))
+        if w["heledag"] and stap < timedelta(days=1):
+            return False
+        basis += stap if g["kant"].casefold() == "later" else -stap
+        w.update(dag=basis.date(), uur="" if w["heledag"] else basis.strftime("%H:%M"))
+        return True
+    if g := re.fullmatch(rf"(?i)\W*(?:om |rond )?({GETAL})(?:\s+({_DELEN}))?\W*", doel):
+        doel = f"om {g[1]} uur {g[2] if g.lastindex and g.lastindex > 1 and g[2] else ''}"
+    if re.fullmatch(r"(?i)\W*(?:de )?volgende week\W*", doel):
+        w["dag"] += timedelta(weeks=1)
+        return True
+    heledag = w["heledag"]
+    begrepen = vul_afspraak(w, ontleed_afspraak(doel), nu, titel=False)
+    if heledag and not w["heledag"] and w["duur"] >= 1440:
+        w["duur"] = 0  # van een hele dag naar een uur: de gewone duur
+    if not begrepen and (a := kies_toestelagenda(doel, los=False)):
+        w["agenda"], begrepen = a["sleutel"], True
+    return begrepen
+
+
+def zoek_eigen(bron, nu, binnen=None):
+    """Welke van je gemaakte afspraken past bij deze woorden? Geeft (gevonden, had_criteria, een_andere)."""
+    with db_slot:
+        rijen = [dict(r) for r in db.execute(
+            "SELECT n.* FROM nieuweafspraken n JOIN agendakeuzes k ON k.sleutel = n.sleutel WHERE n.staat IN ('wacht', 'bezig', 'bewaard') "
+            "AND n.einde > ? AND n.id NOT IN (SELECT oud FROM afspraakwijzigingen) ORDER BY n.begin", (nu.isoformat(" ", "minutes"),))]
+    if binnen is not None:
+        rijen = [r for r in rijen if r["id"] in binnen]
+    bron = re.sub(r"(?i)\b(\w+)afspraak\b", r"\1", bron)  # "de tandartsafspraak"
+    bron = re.sub(rf"(?i)\b(?:{_AFSPRAAK}|laatste|die|deze|dat|dit|volgende(?! week)|eerstvolgende|agenda|van|uit|op(?= \w+dag))\b", lambda g: g[0] if g[0].casefold() in ("van", "uit") else " ", bron)
+    d = ontleed_afspraak(bron)
+    w = {"titel": "", "dag": None, "uur": "", "duur": 0, "heledag": False, "plaats": "", "adres_af": False, "agenda": ""}
+    if d["dag"] or d["klok"]:
+        vul_afspraak(w, d, nu)
+    dag, uur = w["dag"] if d["dag"] else None, w["uur"] if d["klok"] else ""
+    woorden = [x for x in zoekwoorden(" ".join([d["titel"], d["plaats"], d["stad"]])) if len(x) > 1 and x not in ("van", "uit", "afspraak")]
+
+    def past(a):
+        namen = re.findall(r"\w+", f"{a['titel']} {a['plaats']}".casefold())
+        return ((not dag or a["begin"][:10] <= str(dag) <= a["einde"][:10]) and (not uur or a["begin"][11:] == uur or not d["deel"] and w["uur"] and a["begin"][11:] == anders(uur))
+                and all(any(x in n or difflib.SequenceMatcher(None, x, n).ratio() >= .78 for n in namen) for x in woorden))
+
+    criteria = bool(dag or uur or woorden)
+    gevonden = [r for r in rijen if past(r)]
+    ander = criteria and not gevonden and binnen is None and any(past(a) for a in zoek_afspraken(nu.date(), nu.date() + timedelta(days=370)))
+    return gevonden, criteria, ander
+
+
+def anders(uur):
+    """"3 uur" kan 03:00 of 15:00 zijn."""
+    return f"{(int(uur[:2]) + 12) % 24:02}{uur[2:]}"
+
+
+def noem_bewaarde(r):
+    return f"{r['titel']}, {noem_dag(date.fromisoformat(r['begin'][:10]))}" + ("" if r["heledag"] else f" om {r['begin'][11:]}")
+
+
+def neem_afspraak(r):
+    """Een bewaarde afspraak als begin van een gesprekje."""
+    begin, einde = datetime.fromisoformat(r["begin"]), datetime.fromisoformat(r["einde"])
+    return {"titel": r["titel"], "dag": begin.date(), "uur": "" if r["heledag"] else begin.strftime("%H:%M"),
+            "duur": round((einde - begin).total_seconds() / 60), "heledag": bool(r["heledag"]), "plaats": r["plaats"], "adres_af": True,
+            "agenda": r["sleutel"], "herhaalt": False, "oud": r}
+
+
+def wijziging_past(tekst):
+    """Vraagt deze zin om een bewaarde afspraak te wijzigen of te schrappen?"""
+    if dit_gesprek() in wacht_verslag:
+        return False
+    deze = afspraak_van_antwoord()
+    delen = ontleed_wijziging(tekst, deze is not None)
+    if not delen or delen[0] or ontleed_wijziging(tekst, False):
+        return delen is not None
+    # "Het moet om 3 uur zijn" gaat over de afspraak, "het is koud" niet: er moet iets bruikbaars in staan.
+    return pas_toe(neem_afspraak(deze), delen[2], delen[3], datetime.now())
+
+
+def begin_wijziging(tekst):
+    # De AI herkent ook "verplaats het oudercontact naar maandag": zonder het woord afspraak.
+    delen = (ontleed_wijziging(tekst, True) or ontleed_wijziging(re.sub(rf"(?i)\b({_WIJZIG}|{_SCHRAP})\b", r"\1 de afspraak", tekst, count=1), False)
+             or (bool(re.search(rf"(?i)\b{_SCHRAP}\b|niet door", tekst)), "", "", ""))
+    schrap, bron, veld, doel = delen
+    nu, bezig = datetime.now(), afspraak_bezig.get(dit_gesprek())
+    gevonden, criteria, ander = zoek_eigen(bron, nu)
+    if bezig and not bezig.get("keuze") and not criteria and not schrap:
+        # Midden in een gesprekje over een afspraak: het gaat over die.
+        bezig["tijd"] = nu
+        begrepen = pas_toe(bezig, veld, doel, nu) if bezig["dag"] and bezig["titel"] else False
+        return bewaar_bericht("assistent", ("" if begrepen else "Dat begreep ik niet. ") + volgende_vraag(bezig, nu), "agenda")
+    if not criteria and (deze := afspraak_van_antwoord()):
+        gevonden = [deze]
+    elif not criteria and re.search(r"(?i)\b(?:eerst)?volgende\b", bron):
+        gevonden = gevonden[:1]
+    elif not criteria and re.search(r"(?i)\blaatste\b", bron):
+        gevonden = sorted(gevonden, key=lambda r: r["id"])[-1:]
+    if bezig and schrap and not criteria:
+        return stop_afspraak(bezig)
+    afspraak_bezig.pop(dit_gesprek(), None)
+    if not gevonden:
+        tekst = NIET_ZELF if ander else ("Ik vind geen afspraak die daarbij past. " if criteria else "Ik heb geen komende afspraken die je met mij maakte. ") + \
+            "Ik kan voorlopig alleen afspraken wijzigen of schrappen die je met mij maakte."
+        return bewaar_bericht("assistent", tekst, "agenda")
+    w = {"tijd": nu, "vraagt": "welke", "schrap": schrap, "veld": veld, "doel": doel, "keuze": [r["id"] for r in gevonden]}
+    if len(gevonden) == 1:
+        return neem_bewaarde(w, gevonden[0], nu)
+    afspraak_bezig[dit_gesprek()] = w
+    bewaar_bericht("assistent", vraag_welke(gevonden), "agenda")
+
+
+def stop_afspraak(w):
+    afspraak_bezig.pop(dit_gesprek(), None)
+    bewaar_bericht("assistent", "Goed, ik wijzig niets." if w.get("oud") or w.get("keuze") else "Goed, ik bewaar geen afspraak.", "agenda")
+
+
+def wijzig_verder(w, t, nu):
+    """Wat er anders moet, als de afspraak al gekend is: "om 3 uur", "het adres is ...". Geeft waar als het begrepen is."""
+    delen = ontleed_wijziging(t, True)
+    if delen and not delen[0] and delen[3]:
+        return pas_toe(w, delen[2], delen[3], nu)
+    t = re.sub(r"(?i)^\W*(?:(?:nee|neen|maar|ja|naar|toch)\b\W*)+", "", t)
+    g = WIJZIG_VELD.search(t)
+    return pas_toe(w, {"locatie": "adres", "plaats": "adres", "naam": "titel"}.get(g[1].casefold(), g[1].casefold()), re.sub(r"(?i)^\W*(?:is|naar|in|wordt|moet)\s+", "", t[g.end():]), nu) if g else pas_toe(w, "", t, nu)
+
+
+def vraag_welke(rijen):
+    return "Welke afspraak bedoel je?\n" + "\n".join(f"- {noem_bewaarde(r)}" for r in rijen[:5]) + ("\nEr zijn er nog meer. Zeg de naam of de dag." if len(rijen) > 5 else "")
+
+
+def neem_bewaarde(w, r, nu):
+    """De afspraak is gekend: vraag wat er anders moet, of lees de wijziging voor."""
+    nieuw = {**neem_afspraak(r), "tijd": nu, "vraagt": "", "schrap": w["schrap"]}
+    afspraak_bezig[dit_gesprek()] = nieuw
+    if w["schrap"]:
+        nieuw["vraagt"] = "schrap"
+        return bewaar_bericht("assistent", f"Schrappen: {noem_bewaarde(r)}. Klopt dat? Zeg ja of nee.", "agenda")
+    begrepen = pas_toe(nieuw, w["veld"], w["doel"], nu)
+    bewaar_bericht("assistent", ("Dat begreep ik niet. " if w["doel"] and not begrepen else "") + volgende_vraag(nieuw, nu), "agenda")
+
+
+def wijziging_verder(w, t, nu):
+    """Een antwoord op "welke?" of op "schrappen?". Geeft False als het gewone gesprekje verder kan."""
+    if w["vraagt"] == "welke":
+        rijen, criteria, _ = zoek_eigen(t, nu, w["keuze"])
+        for i, woorden in enumerate(("eerste", "tweede", "derde", "vierde", "vijfde")):
+            if i < len(w["keuze"]) and re.fullmatch(rf"(?i)\W*(?:de |die )?{woorden}(?: afspraak)?\W*", t):
+                rijen, criteria = zoek_eigen("", nu, [w["keuze"][i]])[0], True
+        if len(rijen) == 1:
+            neem_bewaarde(w, rijen[0], nu)
+        else:
+            rijen = rijen or zoek_eigen("", nu, w["keuze"])[0]
+            bewaar_bericht("assistent", ("Dat begreep ik niet. " if not criteria else "") + vraag_welke(rijen), "agenda")
+        return True
+    if w["vraagt"] == "schrap":
+        if JA.fullmatch(t):
+            schrap_afspraak(w["oud"])
+        else:
+            afspraak_bezig.pop(dit_gesprek(), None)
+            bewaar_bericht("assistent", "Goed, ik schrap niets.", "agenda")
+        return True
+    return False
+
+
+def zelfde_afspraak(w):
+    r = w["oud"]
+    return (w["titel"], w["plaats"], w["agenda"], *afspraak_tijden(w)) == (r["titel"], r["plaats"], r["sleutel"], r["begin"], r["einde"])
+
+
+def zet_antwoord(tekst):
+    """Bewaart mijn antwoord en geeft het nummer, zodat de app er het resultaat in kan zetten."""
+    bewaar_bericht("assistent", tekst, "agenda")
+    return db.execute("SELECT MAX(id) AS id FROM berichten").fetchone()["id"]
+
+
+def staat_nu(r):
+    """Hoe het nu met de afspraak staat, of '' als ze intussen al gewijzigd is."""
+    n = db.execute("SELECT staat FROM nieuweafspraken WHERE id = ? AND id NOT IN (SELECT oud FROM afspraakwijzigingen)", (r["id"],)).fetchone()
+    return n["staat"] if n and n["staat"] in ("wacht", "bezig", "bewaard") else ""
+
+
+app_haalt_weg = set()  # wat de app op dit moment uit de agenda haalt
+NU_BEZIG = "De app schrijft deze afspraak net op. Probeer het zo dadelijk nog eens."
+AL_ANDERS = "Die afspraak is intussen al gewijzigd of geschrapt. Ik heb niets gedaan."
+
+
+def schrap_afspraak(r):
+    controleer_stop(vast=True)
+    with db_slot:
+        staat = staat_nu(r)
+        if staat == "bezig":  # het gesprekje blijft open
+            return bewaar_bericht("assistent", "De app schrijft deze afspraak net op. Zeg zo dadelijk nog eens ja.", "agenda")
+        afspraak_bezig.pop(dit_gesprek(), None)
+        if not staat:
+            return bewaar_bericht("assistent", AL_ANDERS, "agenda")
+        if staat == "wacht" and (v := db.execute("SELECT oud FROM afspraakwijzigingen WHERE nieuw = ?", (r["id"],)).fetchone()):
+            # Een wijziging die nog niet geschreven is: laat ze vallen en schrap wat er al in de agenda staat.
+            with db:
+                db.execute("DELETE FROM afspraakwijzigingen WHERE nieuw = ?", (r["id"],))
+                db.execute("UPDATE nieuweafspraken SET staat = 'geschrapt' WHERE id = ?", (r["id"],))
+            r = {**r, "id": v["oud"]}
+            staat = db.execute("SELECT staat FROM nieuweafspraken WHERE id = ?", (r["id"],)).fetchone()["staat"].replace("geschrapt", "wacht")
+        bericht = zet_antwoord(f"{r['titel']} is geschrapt." if staat == "wacht" else
+                               f"Ik haal {r['titel']} uit je agenda. Dat gebeurt zodra de app op je telefoon verbinding heeft, meestal binnen een kwartier.")
+        with db:
+            db.execute("UPDATE nieuweafspraken SET staat = ?, bericht = ? WHERE id = ?", ("geschrapt" if staat == "wacht" else "weg", bericht, r["id"]))
+            db.execute("INSERT INTO afspraakwijzigingen (oud, nieuw, tijd) VALUES (?, 0, ?)", (r["id"], datetime.now().isoformat(" ", "seconds")))
+
+
+def bewaar_wijziging(w, tekst=""):
+    """Zet de nieuwe afspraak klaar. De oude gaat pas weg als de nieuwe er staat (zie app_klaar)."""
+    controleer_stop(vast=True)
+    begin, einde = afspraak_tijden(w)
+    nu = datetime.now().isoformat(" ", "seconds")
+    with db_slot:
+        staat = staat_nu(w["oud"])
+        if staat == "bezig":  # het gesprekje blijft open
+            return bewaar_bericht("assistent", "De app schrijft deze afspraak net op. Zeg zo dadelijk nog eens ja.", "agenda")
+        afspraak_bezig.pop(dit_gesprek(), None)
+        if not staat:
+            return bewaar_bericht("assistent", AL_ANDERS, "agenda")
+        bericht = zet_antwoord((tekst or "Ik pas de afspraak aan.") + " Dat gebeurt zodra de app op je telefoon verbinding heeft, meestal binnen een kwartier.")
+        with db:
+            nieuw = db.execute("INSERT INTO nieuweafspraken (titel, plaats, begin, einde, heledag, sleutel, bericht, gemaakt) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                               (w["titel"], w["plaats"], begin, einde, 1 if w["heledag"] else 0, w["agenda"], bericht, nu)).lastrowid
+            if not db.execute("UPDATE afspraakwijzigingen SET nieuw = ?, tijd = ? WHERE nieuw = ? AND ? = 'wacht'", (nieuw, nu, w["oud"]["id"], staat)).rowcount:
+                db.execute("INSERT INTO afspraakwijzigingen (oud, nieuw, tijd) VALUES (?, ?, ?)", (w["oud"]["id"], nieuw, nu))
+            # Anders was de vorige wijziging nog niet geschreven: dan vervangt deze meteen wat er al in de agenda staat.
+            if staat == "wacht":  # stond nog nergens
+                db.execute("UPDATE nieuweafspraken SET staat = 'geschrapt' WHERE id = ?", (w["oud"]["id"],))
+
+
+def draai_wijziging_terug(r):
+    """"Maak ongedaan" na een wijziging of een schrapping. Geeft de tekst, '*' als het antwoord er al staat, of None als r geen wijziging is."""
+    with db_slot:
+        v = db.execute("SELECT * FROM afspraakwijzigingen WHERE nieuw = ? OR oud = ? AND nieuw = 0 ORDER BY nieuw", (r["id"], r["id"])).fetchone()
+        if not v:
+            return None
+        oud = dict(db.execute("SELECT * FROM nieuweafspraken WHERE id = ?", (v["oud"],)).fetchone())
+        if r["staat"] == "bezig" or r["id"] in app_haalt_weg:
+            return NU_BEZIG
+        if r["staat"] == "wacht" or v["nieuw"] == 0 and r["staat"] == "weg":
+            nooit = oud["staat"] == "geschrapt"
+            with db:
+                db.execute("DELETE FROM afspraakwijzigingen WHERE oud = ?", (oud["id"],))
+                if v["nieuw"]:
+                    db.execute("UPDATE nieuweafspraken SET staat = 'geschrapt' WHERE id = ?", (v["nieuw"],))
+                db.execute("UPDATE nieuweafspraken SET staat = ? WHERE id = ?", ("wacht" if nooit else "bewaard", oud["id"]))
+            return f"↩ {noem_bewaarde(oud)} blijft zoals ze was."
+        if v["nieuw"] == 0 and r["staat"] == "geschrapt":  # is al uit de agenda, dus opnieuw maken
+            bericht = zet_antwoord(f"Ik zet {oud['titel']} terug in je agenda, zodra de app verbinding heeft.")
+            with db:
+                db.execute("INSERT INTO nieuweafspraken (titel, plaats, begin, einde, heledag, sleutel, bericht, gemaakt) SELECT titel, plaats, begin, einde, heledag, sleutel, ?, ? "
+                           "FROM nieuweafspraken WHERE id = ?", (bericht, datetime.now().isoformat(" ", "seconds"), oud["id"]))
+            return "*"
+    if r["staat"] == "bewaard":
+        bewaar_wijziging({**neem_afspraak(oud), "oud": r}, "Ik zet de afspraak terug zoals ze was.")
+        return "*"
+    return None
+
+
+def verborgen_afspraken():
+    """Wat je net wijzigde of schrapte, staat nog een tijdje in de agendalink. Dat tonen we niet meer."""
+    grens = (datetime.now() - AFSPRAAK_TOON).isoformat(" ", "seconds")
+    with db_slot:
+        return {(r["titel"], r["plaats"], r["begin"], r["einde"]) for r in db.execute(
+            "SELECT o.* FROM afspraakwijzigingen v JOIN nieuweafspraken o ON o.id = v.oud LEFT JOIN nieuweafspraken n ON n.id = v.nieuw "
+            "WHERE v.tijd > ? AND (v.nieuw = 0 OR n.staat != 'mislukt')", (grens,))}
 
 
 # ---------------------------------------------------------------- 7. Spraak
@@ -6841,7 +7272,7 @@ nav .let-op { color: var(--fout); }
   </div>
   <p class="zacht" id="i-klaar" hidden>Je eigen sleutel van Tavily is ingesteld.</p>
   <h2>Spraakcommando's</h2>
-  <p>Kies een zin en zeg wat ik dan moet doen. Ik voer het meteen uit, ook na "Hallo Lara". Altijd al mogelijk: "nieuw gesprek", "nieuwe afspraak" en "nieuw verslag".</p>
+  <p>Kies een zin en zeg wat ik dan moet doen. Ik voer het meteen uit, ook na "Hallo Lara". Altijd al mogelijk: "nieuw gesprek", "nieuwe afspraak", "wijzig mijn afspraak", "schrap mijn afspraak" en "nieuw verslag".</p>
   <div id="co-lijst"></div>
   <form id="co-form" autocomplete="off">
     <label for="co-zin">Als ik zeg</label>
@@ -6856,7 +7287,7 @@ nav .let-op { color: var(--fout); }
   <h2>Afspraken bewaren</h2>
   <p id="ta-leeg">Ik kan nog niet in je agenda schrijven. Open op je telefoon de Android-app, ga naar Instellingen van de app en zet "Afspraken in mijn agenda zetten" aan. Een extra aanmelding bij Google of Outlook is niet nodig.</p>
   <div id="ta-er" hidden>
-    <p>In deze agenda's op je telefoon mag ik een afspraak zetten, telkens pas nadat je ja zegt. Geef ze een naam die je vlot uitspreekt.</p>
+    <p>In deze agenda's op je telefoon mag ik een afspraak zetten, telkens pas nadat je ja zegt. Wat je met mij maakte, kun je ook met je stem wijzigen of schrappen. Geef ze een naam die je vlot uitspreekt.</p>
     <div id="ta-lijst"></div>
     <p id="ta-uitslag" role="status"></p>
     <p class="zacht" id="ta-wacht" hidden></p>
