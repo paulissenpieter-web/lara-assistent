@@ -67,7 +67,7 @@ from zoneinfo import ZoneInfo
 
 # ---------------------------------------------------------------- 1. Instellingen
 
-UITGAVE = 18  # het updateprogramma leest deze regel
+UITGAVE = 20  # het updateprogramma leest deze regel
 MAP = Path(__file__).resolve().parent
 DATABASE = Path(os.environ.get("ASSISTENT_DB", MAP / "assistent.db"))
 CLOUD_BESTAND = Path(os.environ.get("ASSISTENT_CLOUD", MAP / "cloud.json"))
@@ -93,7 +93,7 @@ MAX_ACTIES = 30
 # ---------------------------------------------------------------- 2. Database
 
 db_slot = threading.RLock()
-HOME = 1  # het vaste gesprek van de homepagina; hier komen ook de herinneringen
+HOME = 1  # het gesprek dat nu op Home staat; hier komen ook de herinneringen
 MAX_NAAM = 60
 STANDAARD_NAAM = "Lara Croft"  # aan te passen bij Instellingen
 # In welk gesprek de vraag loopt die nu beantwoord wordt. Elke vraag heeft een eigen thread,
@@ -314,8 +314,6 @@ def hernoem_gesprek(gesprek, naam):
     naam = maak_schoon(naam, MAX_NAAM)
     if not naam:
         return "Geef een naam in."
-    if gesprek == HOME:
-        return "Home houdt zijn naam."
     with db_slot, db:
         db.execute("UPDATE gesprekken SET naam = ? WHERE id = ?", (naam, gesprek))
     return ""
@@ -323,40 +321,45 @@ def hernoem_gesprek(gesprek, naam):
 
 def verwijder_gesprek(gesprek):
     if gesprek == HOME:
-        return "Home kun je niet verwijderen."
+        return "Dit gesprek staat nu op Home. Begin eerst een nieuw gesprek."
     with db_slot, db:
         db.execute("DELETE FROM berichten WHERE gesprek = ?", (gesprek,))
         db.execute("DELETE FROM gesprekken WHERE id = ?", (gesprek,))
     return ""
 
 
-def zet_apart():
-    """Verplaatst het laatste stuk van Home naar een eigen gesprek. Geeft het nummer, of 0.
+def begin_nieuw_gesprek():
+    """Maakt Home leeg. Wat er stond, verhuist naar een bewaard gesprek. Geeft het nummer daarvan, of 0 als er niets te bewaren was.
 
-    Het laatste stuk begint na de laatste pauze van een halfuur. Herinneringen blijven op Home."""
+    Home blijft altijd gesprek 1, zodat elk toestel en de app gewoon naar Home kunnen blijven sturen.
+    Herinneringen die je nog niet gezien hebt, blijven op Home."""
     with db_slot, db:
-        rijen = db.execute("SELECT id, rol, tekst, tijd FROM berichten WHERE gesprek = ? AND rol != 'herinnering' "
-                           "ORDER BY id DESC LIMIT 100", (HOME,)).fetchall()
-        stuk = rijen[:1]
-        for rij in rijen[1:]:
-            if datetime.fromisoformat(stuk[-1]["tijd"]) - datetime.fromisoformat(rij["tijd"]) > timedelta(minutes=30):
-                break
-            stuk.append(rij)
-        eerste = next((r["tekst"] for r in reversed(stuk) if r["rol"] == "ik"), "")
+        gezien = int(lees_instelling("herinnering_gezien", "0"))
+        eerste = db.execute("SELECT tekst FROM berichten WHERE gesprek = ? AND rol = 'ik' ORDER BY id LIMIT 1", (HOME,)).fetchone()
         if not eerste:
+            db.execute("DELETE FROM berichten WHERE gesprek = ? AND rol = 'assistent' AND bron != 'storing'", (HOME,))
             return 0
-        nieuw = db.execute("INSERT INTO gesprekken (naam) VALUES (?)", (naam_uit(eerste),)).lastrowid
-        db.executemany("UPDATE berichten SET gesprek = ? WHERE id = ?", [(nieuw, r["id"]) for r in stuk])
+        naam = db.execute("SELECT naam FROM gesprekken WHERE id = ?", (HOME,)).fetchone()["naam"]
+        nieuw = db.execute("INSERT INTO gesprekken (naam) VALUES (?)", (naam if naam != "Home" else naam_uit(eerste["tekst"]),)).lastrowid
+        db.execute("UPDATE berichten SET gesprek = ? WHERE gesprek = ? AND NOT ((rol = 'herinnering' OR bron = 'storing') AND id > ?)",
+                   (nieuw, HOME, gezien))
+        db.execute("UPDATE gesprekken SET naam = 'Home' WHERE id = ?", (HOME,))
     return nieuw
 
 
-def zet_op_home(gesprek):
-    """Maakt zet_apart ongedaan: de berichten gaan terug naar Home, op hun oude plaats."""
+def open_op_home(gesprek):
+    """Zet een bewaard gesprek terug op Home om verder te gaan. Wat er nu staat, wordt bewaard. Geeft een foutmelding of ''."""
     if gesprek == HOME:
-        return
+        return ""
     with db_slot, db:
+        rij = db.execute("SELECT naam FROM gesprekken WHERE id = ?", (gesprek,)).fetchone()
+        if not rij:
+            return "Dit gesprek is verwijderd."
+        begin_nieuw_gesprek()
         db.execute("UPDATE berichten SET gesprek = ? WHERE gesprek = ?", (HOME, gesprek))
+        db.execute("UPDATE gesprekken SET naam = ? WHERE id = ?", (rij["naam"], HOME))
         db.execute("DELETE FROM gesprekken WHERE id = ?", (gesprek,))
+    return ""
 
 
 def zoek_gesprekken(tekst):
@@ -5332,14 +5335,14 @@ class Pagina(BaseHTTPRequestHandler):
                 return self.stuur(200, {"fout": hernoem_gesprek(int(gegevens["id"]), gegevens["naam"]), **stand(gegevens)})
             elif self.path == "/api/gesprek-weg":
                 return self.stuur(200, {"fout": verwijder_gesprek(int(gegevens["id"])), **stand(gegevens)})
-            elif self.path == "/api/gesprek-apart":
-                gesprek = 0 if bezig_in == HOME else zet_apart()
-                return self.stuur(200, {"gesprek": gesprek, "fout": "" if gesprek else "Er is nu niets om apart te zetten.",
-                                        **stand({**gegevens, "bekijk": gesprek or HOME})})
-            elif self.path == "/api/gesprek-op-home":
-                if bezig_in == int(gegevens["id"]):
-                    return self.stuur(200, {"fout": "Wacht even tot ik geantwoord heb.", **stand(gegevens)})
-                zet_op_home(int(gegevens["id"]))
+            elif self.path in ("/api/gesprek-nieuw", "/api/gesprek-open"):
+                if bezig_in == HOME:
+                    fout = "Wacht even tot ik geantwoord heb."
+                elif self.path == "/api/gesprek-open":
+                    fout = open_op_home(int(gegevens["id"]))
+                else:
+                    fout = "" if begin_nieuw_gesprek() else "Dit is al een nieuw gesprek."
+                return self.stuur(200, {"fout": fout, **stand(gegevens)})
             elif self.path == "/api/gesprek-zoek":
                 return self.stuur(200, {"gevonden": zoek_gesprekken(gegevens["tekst"])})
             elif self.path == "/api/herinnering-gezien":
@@ -5668,7 +5671,7 @@ li { display: flex; align-items: center; border-bottom: 1px solid var(--rand); }
 li label { flex: 1; min-width: 0; display: flex; gap: 12px; align-items: center; padding: 12px 8px; cursor: pointer; overflow-wrap: anywhere; }
 li input { width: 20px; height: 20px; flex: none; accent-color: var(--accent); }
 li small { color: var(--zacht); font-size: .9rem; }
-li.af span { text-decoration: line-through; color: var(--zacht); }
+li.gedaan span { text-decoration: line-through; color: var(--zacht); }
 li button { border: 0; background: none; color: var(--zacht); width: 44px; height: 44px; font-size: 1.2rem; }
 .leeg { padding: 8px 20px; }
 #wis { margin: 12px 20px 16px; padding: 10px; border: 1px solid var(--rand); border-radius: 12px; background: none; }
@@ -5713,12 +5716,12 @@ h2 { font-size: .95rem; margin: 18px 0 4px; }
   --vlak: #ffe6a3; --kaart: #fffaf0; --tekst: #3a2140; --zacht: #6d5367; --rand: #e6c878; --accent: #0b665d; --op-accent: #ffffff; --fout: #a32a16; --vlam: #e8553d; }
 
 /* --- Schermen --- */
-body { grid-template: "nav gesprekken chat" minmax(0, 1fr) / 108px 280px minmax(0, 1fr); }
+body { grid-template: "nav gesprekken" minmax(0, 1fr) / 108px minmax(0, 1fr); }
 body[data-tab=home] { grid-template: "nav home" minmax(0, 1fr) / 108px minmax(0, 1fr); }
 body:not([data-tab=home], [data-tab=chat]) { grid-template: "nav chat zij" minmax(0, 1fr) / 108px minmax(0, 1fr) 380px; }
 #home { grid-area: home; }
 body[data-tab=home] > section:not(#home), body:not([data-tab=home]) #home { display: none; }
-body[data-tab=chat] #agenda { display: none; }
+body[data-tab=chat] :is(#agenda, #chat), body:not([data-tab=chat]) #gesprekken { display: none; }
 nav { flex-direction: column; gap: 4px; padding: 10px 6px; border: 0; border-right: 1px solid var(--rand); overflow-y: auto; }
 nav button, nav [data-naar=meer] { position: relative; flex: none; display: grid; justify-items: center; align-content: center; gap: 3px; min-height: 56px;
   padding: 6px 2px; font-size: .74rem; line-height: 1.2; border: 0; border-radius: var(--rond); color: var(--zacht); }
@@ -5733,24 +5736,21 @@ nav svg { width: 23px; height: 23px; }
 .link { border: 0; background: none; padding: 6px 0; color: var(--accent); font-size: .85rem; font-weight: 600; text-align: left; }
 
 /* --- Gesprekken --- */
-#gesprekken { grid-area: gesprekken; background: var(--kaart); border-right: 1px solid var(--rand); }
-body:not([data-tab=chat]) #gesprekken { grid-area: chat; z-index: 2; border-right: 0; }
-body:not([data-tab=chat], .open) #gesprekken { display: none; }
-#g-boven { display: grid; gap: 8px; padding: 14px 14px 10px; }
+#gesprekken { grid-area: gesprekken; } #gesprekken > * { width: 100%; max-width: 720px; margin: 0 auto; }
+#g-boven { display: grid; gap: 8px; padding: 18px 14px 10px; }
 #nieuw { padding: 11px 14px; border: 0; border-radius: var(--rond); background: var(--accent); color: var(--op-accent); font-weight: 600; }
 #zoek { width: 100%; padding: 9px 12px; border: 1px solid var(--rand); border-radius: var(--rond); background: var(--vlak); }
 #gesprekken ul { padding: 0 8px 12px; } #gesprekken li { border: 0; }
-#gesprekken li button { flex: 1; min-width: 0; width: auto; height: auto; min-height: 48px; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 8px; align-items: center;
+#gesprekken li .open { flex: 1; min-width: 0; width: auto; height: auto; min-height: 48px; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 8px; align-items: center;
   padding: 8px 10px; border-radius: var(--rond); text-align: left; font-size: .95rem; color: var(--tekst); }
 #gesprekken li span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #gesprekken li small { font-size: .78rem; } #gesprekken li small + small { grid-column: 1 / -1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#gesprekken li button[aria-current=true] { background: color-mix(in srgb, var(--accent) 13%, transparent); font-weight: 600; }
+#gesprekken li .open:hover { background: color-mix(in srgb, var(--accent) 6%, transparent); }
+#gesprekken li .knop { width: auto; height: auto; margin: 0; padding: 8px 10px; font-size: .85rem; } #gesprekken li form { flex: 1; padding: 6px 0; } #gesprekken li form button { flex: none; width: auto; padding: 0 14px; font-size: .95rem; color: var(--op-accent); }
+#gesprekken li .open[aria-current=true] { background: color-mix(in srgb, var(--accent) 13%, transparent); font-weight: 600; }
 #chatkop { display: flex; align-items: center; gap: 2px; min-height: 56px; padding: 4px 10px 4px 20px; border-bottom: 1px solid var(--rand); }
 #chatkop h1 { flex: 1; min-width: 0; padding: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-body[data-tab=chat] #g-open { display: none; }
-#naamform { flex: 1; padding: 0; } #naamform input { padding: 8px 12px; } #naamform button { padding: 0 14px; }
 #chatkop .knop { margin: 0; padding: 7px 11px; font-size: .85rem; }
-#apart-balk { display: flex; flex-wrap: wrap; gap: 0 14px; align-items: center; padding: 8px 20px; font-size: .9rem; background: color-mix(in srgb, var(--accent) 11%, transparent); }
 #ouder { align-self: center; margin: 0; padding: 7px 12px; font-size: .85rem; }
 .b { border-radius: var(--rond); }
 
@@ -5758,7 +5758,7 @@ body[data-tab=chat] #g-open { display: none; }
 #home { position: relative; overflow: hidden; }
 [data-stijl=gloed] #home { background: radial-gradient(ellipse 60% 55% at 50% 42%, #14284a, transparent); }
 #h-kop { position: absolute; z-index: 1; inset: 0 0 auto 0; display: flex; justify-content: space-between; align-items: start; padding: 20px 16px 0 28px; pointer-events: none; }
-#h-kop button { pointer-events: auto; } #h-knoppen { display: flex; }
+#h-kop button { pointer-events: auto; } #h-knoppen { display: flex; align-items: center; } #h-nieuw { margin: 0 4px 0 0; padding: 8px 12px; font-size: .9rem; background: var(--kaart); }
 #h-uur { display: block; font-size: 3.4rem; line-height: 1; font-weight: 300; font-variant-numeric: tabular-nums; }
 #h-datum { color: var(--zacht); }
 [data-stijl=gloed] #h-uur { font-weight: 200; letter-spacing: .04em; color: var(--accent); }
@@ -5767,16 +5767,18 @@ body[data-tab=chat] #g-open { display: none; }
 #podium { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; align-items: center; }
 #figuur { flex: 1; min-height: 0; width: 100%; display: block; }
 #bijschrift { margin: 0; padding: 4px 24px 14px; min-height: 2.6em; text-align: center; text-wrap: balance; font-size: 1.05rem; color: var(--zacht); }
-#zweef { position: absolute; inset: 100px 28px 12px; display: flex; flex-direction: column; justify-content: flex-end; gap: 12px; pointer-events: none; }
-.kaartje { pointer-events: auto; position: relative; flex: none; max-width: min(360px, 31%); padding: 11px 15px; border-radius: var(--rond); background: var(--kaart); border: 1px solid var(--rand);
-  overflow-wrap: anywhere; box-shadow: 0 6px 18px rgb(0 0 0 / .1); animation: kom .7s cubic-bezier(.2, .8, .3, 1); transition: opacity .9s, transform .9s ease-in; }
+/* De berichten schuiven bovenaan uit beeld. Terugscrollen haalt ze terug, en ook wat ouder is. */
+#zweef { position: absolute; inset: 92px 14px 0 14px; display: flex; flex-direction: column; gap: 12px; overflow: hidden auto; overflow-anchor: none; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--rand) transparent;
+  padding: 34px 14px 12px 14px; mask-image: linear-gradient(transparent, #000 34px); transition: opacity .35s, transform .35s ease-in; }
+#zweef > :first-child { margin-top: auto; } #zweef.uit { opacity: 0; transform: translateY(-60px); }
+#zweef:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+#h-nieuwste { position: absolute; z-index: 1; left: 50%; bottom: 10px; translate: -50% 0; margin: 0; padding: 8px 14px; font-size: .88rem; background: var(--kaart); color: var(--accent); font-weight: 600; box-shadow: 0 4px 14px rgb(0 0 0 / .18); }
+.kaartje { position: relative; flex: none; max-width: min(360px, 31%); padding: 11px 15px; border-radius: var(--rond); background: var(--kaart); border: 1px solid var(--rand);
+  overflow-wrap: anywhere; box-shadow: 0 6px 18px rgb(0 0 0 / .1); }
+.kaartje.nieuw { animation: kom .7s cubic-bezier(.2, .8, .3, 1); }
 .kaartje.ik { align-self: flex-end; background: var(--accent); border-color: transparent; color: var(--op-accent); }
-.kaartje.assistent, .kaartje.fout { align-self: flex-start; padding-right: 40px; }
-.kaartje.weg { opacity: 0; transform: translateY(-70px); }
-.kaartje .tekst { white-space: pre-wrap; max-height: 11lh; overflow: hidden; }
-.kaartje .tekst.lang { mask-image: linear-gradient(#000 75%, transparent); }
-.kaartje .rij { display: flex; flex-wrap: wrap; gap: 0 16px; }
-.kaartje > .icoon { position: absolute; top: 0; right: 0; width: 40px; height: 40px; font-size: 1.2rem; }
+.kaartje:not(.ik) { align-self: flex-start; } .kaartje.fout { color: var(--fout); }
+.kaartje .tekst { white-space: pre-wrap; }
 @keyframes kom { from { opacity: 0; transform: translateY(50px); } }
 #onder { width: 100%; max-width: 780px; margin: 0 auto; }
 #vast { display: grid; gap: 8px; padding: 0 20px; max-height: 34dvh; overflow-y: auto; }
@@ -5802,24 +5804,21 @@ body[data-tab=chat] #g-open { display: none; }
 
 @media (max-width: 760px) {
   body, body[data-tab=home], body:not([data-tab=home], [data-tab=chat]) { grid-template: "inhoud" minmax(0, 1fr) "nav" auto / minmax(0, 1fr); }
-  #home, #gesprekken, body:not([data-tab=chat]) #gesprekken { grid-area: inhoud; border: 0; }
-  body:not([data-tab=chat]) #chat, body[data-tab=chat]:not(.open) #gesprekken { display: none; }
-  body[data-tab=chat] #gesprekken { z-index: 2; }
-  body[data-tab=chat] #g-open { display: grid; }
+  #home, #gesprekken { grid-area: inhoud; border: 0; } #chat { display: none; }
+  :root:not([data-stijl=rustig]) #h-nieuw span { display: none; }  /* anders zit de knop op het figuurtje */
   nav { flex-direction: row; gap: 0; padding: 4px 4px max(4px, env(safe-area-inset-bottom)); border: 0; border-top: 1px solid var(--rand); }
   nav button { flex: 1 1 auto; min-height: 50px; font-size: .69rem; } nav [data-naar=meer] { flex: 0 1 44px; margin: 0; }
-  #chatkop { padding-left: 6px; } #chatkop h1 { display: block; }
   #h-kop { padding: 16px 8px 0 20px; } #h-uur { font-size: 2.7rem; }
   #podium { padding-top: 76px; }
   /* Verschijnen er berichten, dan schuift de assistent op om plaats te maken. */
-  #zweef { position: static; flex: 0 1 0; min-height: 0; overflow: hidden; padding: 0 16px 10px; transition: flex-grow .6s ease; }
+  #zweef { position: relative; inset: auto; flex: 0 1 0; min-height: 0; padding: 0 12px 0 16px; transition: flex-grow .6s ease, opacity .35s, transform .35s ease-in; } .praat #zweef { padding-top: 26px; padding-bottom: 10px; mask-image: linear-gradient(transparent, #000 26px); }
   [data-stijl=rustig] .praat #podium { padding-top: 58px !important; }
   .praat #zweef { flex-grow: 2.4; } .praat #podium { padding-top: 14px; } .praat #h-datum { display: none; } .praat #bijschrift { min-height: 0; padding-bottom: 8px; }
-  .kaartje { max-width: 88%; box-shadow: none; } .kaartje .tekst { max-height: 6lh; }
+  .kaartje { max-width: 88%; box-shadow: none; }
   #dag, #vast { padding-left: 8px; padding-right: 8px; } #dag button { padding: 6px 10px; }
   form { padding-left: 12px; padding-right: 12px; }
 }
-@media (max-width: 760px) and (max-height: 520px) { nav, #home #spraakrij, #dag { display: none; } #h-datum { display: none; } #podium, .praat #podium { padding-top: 8px; } #h-kop { padding-top: 8px; } #h-uur { font-size: 1.6rem; } .kaartje .tekst { max-height: 3lh; } }
+@media (max-width: 760px) and (max-height: 520px) { nav, #home #spraakrij, #dag { display: none; } #h-datum { display: none; } #podium, .praat #podium { padding-top: 8px; } #h-kop { padding-top: 8px; } #h-uur { font-size: 1.6rem; } }
 /* Een telefoon die dwars staat, bijvoorbeeld als vast scherm. */
 @media (min-width: 761px) and (max-height: 520px) {
   nav { padding: 4px 6px; gap: 0; } nav button, nav [data-naar=meer] { min-height: 44px; } nav button span { display: none; }
@@ -5827,10 +5826,10 @@ body[data-tab=chat] #g-open { display: none; }
   #bijschrift { min-height: 0; padding-bottom: 8px; } #formulier { padding-top: 6px; } #home #spraakrij { display: none; }
   /* Klok links, assistent in het midden, berichten rechts. */
   #midden { flex-direction: row; } .praat #podium { padding-left: 190px; } .praat #dag { display: none; }
-  #zweef { position: static; flex: 0 0 0; overflow: hidden; } .praat #zweef { flex-basis: 48%; margin-top: 54px; padding: 0 20px 8px 0; }
-  .kaartje { max-width: 100%; box-shadow: none; } .kaartje .tekst { max-height: 4lh; } #vast { max-height: 74px; }
+  #zweef { position: relative; inset: auto; flex: 0 0 0; padding: 0; } .praat #zweef { flex-basis: 48%; margin-top: 54px; padding: 24px 16px 8px 0; } #h-nieuwste { left: 76%; }
+  .kaartje { max-width: 100%; box-shadow: none; } #vast { max-height: 74px; }
 }
-@media (prefers-reduced-motion: reduce) { .kaartje, #zweef { animation: none; transition: none; } }
+@media (prefers-reduced-motion: reduce) { .kaartje.nieuw, #zweef { animation: none; transition: none; } }
 /* --- Agenda per dag, week en maand --- */
 body[data-tab=agenda]:not([data-tab=home], [data-tab=chat]) { grid-template: "nav zij" minmax(0, 1fr) / 108px minmax(0, 1fr); }
 body[data-tab=agenda] #chat, body[data-tab=agenda] #gesprekken { display: none; }
@@ -5934,7 +5933,7 @@ nav .let-op { color: var(--fout); }
 <body data-tab="home">
 <nav>
 <button type="button" data-naar="home" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 11 12 4l8 7v8a1 1 0 0 1-1 1h-4v-6H9v6H5a1 1 0 0 1-1-1z"/></svg><span>Home</span><b class="tel" hidden></b></button>
-<button type="button" data-naar="chat" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v11H10l-4 4v-4H4z"/></svg><span>Chat</span><b class="tel" hidden></b></button>
+<button type="button" data-naar="chat" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v11H10l-4 4v-4H4z"/></svg><span>Gesprekken</span><b class="tel" hidden></b></button>
 <button type="button" data-naar="agenda" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="5" width="16" height="15" rx="2"/><path d="M4 10h16M8 3v4M16 3v4"/></svg><span>Agenda</span><b class="tel" hidden></b></button>
 <button type="button" data-naar="taken" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 7 2 2 3-4M4 16l2 2 3-4M13 7h7M13 16h7"/></svg><span>Taken</span><b class="tel" hidden></b></button>
 <button type="button" data-naar="verslagen" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h9l4 4v14H6z"/><path d="M9.5 11h6M9.5 15h6"/></svg><span>Verslagen</span><b class="tel" hidden></b></button>
@@ -5944,13 +5943,15 @@ nav .let-op { color: var(--fout); }
   <div id="h-kop">
     <div><time id="h-uur"></time><span id="h-datum"></span></div>
     <div id="h-knoppen">
+      <button type="button" class="knop" id="h-nieuw" title="Begin een nieuw gesprek" aria-label="Nieuw gesprek" hidden>+<span> Nieuw</span></button>
       <button type="button" class="icoon" id="h-stijl" aria-label="Andere stijl" title="Andere stijl"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v17M12 8h6M12 12h8M12 16h6"/></svg></button>
       <button type="button" class="icoon" id="h-oog"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3"/><path id="oog-streep" d="M4 4l16 16"/></svg></button>
     </div>
   </div>
   <div id="midden">
     <div id="podium"><canvas id="figuur" aria-hidden="true"></canvas><p id="bijschrift"></p></div>
-    <div id="zweef" aria-live="polite"></div>
+    <div id="zweef" role="log" aria-label="Berichten" tabindex="0"></div>
+    <button type="button" class="knop" id="h-nieuwste" hidden>↓ Nieuwste</button>
   </div>
   <div id="onder">
     <div id="vast" role="status"></div>
@@ -5969,14 +5970,9 @@ nav .let-op { color: var(--fout); }
 </section>
 <section id="chat">
   <div id="chatkop">
-    <button type="button" class="icoon" id="g-open" aria-label="Alle gesprekken" title="Alle gesprekken"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/></svg></button>
-    <h1 id="chatnaam">Home</h1>
-    <form id="naamform" hidden><input id="naam" aria-label="Naam van dit gesprek" maxlength="60" required autocomplete="off"><button>Bewaar</button></form>
-    <button type="button" class="knop" id="g-apart" title="Zet het laatste stuk van Home in een eigen gesprek" hidden>Eigen gesprek maken</button>
-    <button type="button" class="icoon" id="g-naam" aria-label="Naam wijzigen" title="Naam wijzigen" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 20 1-4L16 5l3 3L8 19z"/></svg></button>
-    <button type="button" class="icoon" id="g-weg" aria-label="Gesprek verwijderen" title="Gesprek verwijderen" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg></button>
+    <h1 id="chatnaam">Gesprek</h1>
+    <button type="button" class="knop" id="c-nieuw">Nieuw gesprek</button>
   </div>
-  <div id="apart-balk" hidden>Dit stuk van Home heeft nu een eigen gesprek.<button type="button" class="link" id="apart-terug">Ongedaan maken</button></div>
   <div id="berichten" aria-live="polite"><button type="button" class="knop" id="ouder" hidden>Eerdere berichten tonen</button></div>
   <div id="plek-chat"><div id="invoerblok">
   <form id="formulier">
@@ -6192,7 +6188,7 @@ nav .let-op { color: var(--fout); }
 <script>
 const $ = id => document.getElementById(id);
 const HOME = 1;
-let huidig = Number(localStorage.getItem("gesprek") ?? HOME), aantal = 60, ouderGevraagd = false;
+let aantal = 60, ouderGevraagd = false;
 const ouderKnop = $("ouder");
 let onderweg = null, vorigeChat = "", vorigeLijst = "", vorigeAgenda = "", vorigeTaken = "", laatsteMelding = null, nummer = 0, offline = false;
 
@@ -6252,7 +6248,7 @@ function toonTaken(s) {
   if (sleutel === vorigeTaken) return;
   vorigeTaken = sleutel;
   $("taaklijst").replaceChildren(...s.taken.map(t => {
-    const li = maak("li", t.klaar ? "af" : ""), label = maak("label"), vak = maak("input"), info = maak("div");
+    const li = maak("li", t.klaar ? "gedaan" : ""), label = maak("label"), vak = maak("input"), info = maak("div");
     vak.type = "checkbox"; vak.checked = !!t.klaar;
     vak.onchange = () => { vorigeTaken = ""; doe("/api/taak-vink", {id: t.id, klaar: vak.checked}); };
     info.append(maak("span", "", t.titel));
@@ -6367,17 +6363,16 @@ function toon(s) {
   toonTaken(s);
   toonHome(s);
   toonStop();
-  if (s.gesprekken?.length && huidig && !s.gesprekken.some(g => g.id === huidig)) return kiesGesprek(HOME);  // elders verwijderd
   if (s.gesprekken) toonGesprekken(s);
-  if (s.bekijk === huidig || offline) toonChat(s);
+  toonChat(s); toonBerichten(s);
   toonLijst(s);
 }
 function toonChat(s) {
-  const chat = s.bekijk === huidig ? s.berichten.map(b => [b.rol, b.tekst, b.bron, b.melding, b.terug && b.id, b.bronnen]) : [], hier = onderweg?.gesprek === huidig;
+  const chat = s.berichten.map(b => [b.rol, b.tekst, b.bron, b.melding, b.terug && b.id, b.bronnen]), hier = !!onderweg;
   if (hier && !(s.bezig && chat.some(([r, t], i) => r === "ik" && t === onderweg.tekst && i === chat.length - 1))) chat.push(["ik", onderweg.tekst]);
   if (hier || s.bezig) chat.push(hier && onderweg.deel ? ["assistent", onderweg.deel + " …"] : ["wacht", "Even denken…"]);
   if (offline) chat.push([geenVerbinding() === GEEN_VERBINDING ? "fout" : "wacht", geenVerbinding()]);
-  if (!chat.length && huidig !== HOME) chat.push(["assistent", "Waarover gaat dit gesprek? Je agenda, taken, boodschappen en mijn geheugen ken ik hier ook."]);
+  if (mislukt) chat.push(["fout", mislukt]);
   if (!chat.length) chat.push(["assistent", `Hallo, ik ben ${s.naam || "je assistent"}! Vraag me iets over je agenda, laat me je ergens aan herinneren, zeg wat er op je boodschappenlijst moet, of vertel me iets dat ik moet onthouden.`]);
   const chatSleutel = JSON.stringify(chat);
   if (chatSleutel !== vorigeChat) {
@@ -6418,7 +6413,7 @@ function toonLijst(s) {
   if (lijstSleutel === vorigeLijst) return;
   vorigeLijst = lijstSleutel;
   $("producten").replaceChildren(...s.lijst.map(p => {
-    const li = maak("li", p.afgevinkt ? "af" : ""), label = maak("label"), vak = maak("input");
+    const li = maak("li", p.afgevinkt ? "gedaan" : ""), label = maak("label"), vak = maak("input");
     vak.type = "checkbox"; vak.checked = !!p.afgevinkt;
     vak.onchange = () => doe("/api/vink", {id: p.id, afgevinkt: vak.checked});
     label.append(vak, maak("span", "", p.product));
@@ -6438,17 +6433,14 @@ let laatsteFout = "", laatste = {lijst: [], berichten: [], afspraken: [], herinn
 async function haal(pad, gegevens) {
   const mijn = ++nummer;
   try {
-    const r = await fetch(gegevens ? pad : `${pad}?bekijk=${huidig}&aantal=${aantal}`,
-      gegevens && {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({...gegevens, bekijk: huidig, aantal})});
+    const r = await fetch(gegevens ? pad : `${pad}?bekijk=${HOME}&aantal=${aantal}`,
+      gegevens && {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({...gegevens, bekijk: HOME, aantal})});
     if (r.status === 401) { location.reload(); return false; }
     if (!r.ok) throw new Error(r.status);
     const s = await r.json();
     offline = false;
     if ("fout" in s) laatsteFout = s.fout;
-    if (gegevens?.gesprek === 0 && huidig === 0 && s.gesprek) { zetHuidig(s.gesprek); vorigeChat = ""; }  // het nieuwe gesprek bestaat nu
     if (mijn === nummer || pad === "/api/bericht") laatste = s;
-    // Intussen van gesprek gewisseld? Haal dan meteen het juiste op.
-    if (laatste.bekijk !== huidig && !s.aanmelden) setTimeout(() => haal("/api/stand").then(() => toon(laatste)));
     return s;
   } catch { offline = true; return false; }
 }
@@ -6495,36 +6487,20 @@ async function volgTekst(mijn, opDeel) {
     if (s.klaar || onderweg !== mijn) return;
     if (!s.tekst) continue;
     mijn.deel = s.tekst;
-    if (mijn.gesprek === HOME) {
-      if (!mijn.kaart) { mijn.kaart = kaartje("assistent", s.tekst, "", true); mijn.kaart.querySelector(".rij")?.remove(); }
-      mijn.kaart.querySelector(".tekst").textContent = s.tekst + " …";
-    }
-    toonChat(laatste); opDeel?.(s.tekst);
+    toonChat(laatste); toonBerichten(laatste); opDeel?.(s.tekst);
     await new Promise(k => setTimeout(k, 150));
   }
 }
 async function verstuurNu(tekst, gesprek, opDeel) {
   const nummer = Math.random().toString(36).slice(2) + Date.now(), vraag = onderweg = {tekst, gesprek, nummer}; $("invoer").value = "";
-  let mijn = null;
-  if (gesprek === HOME) {
-    [...$("zweef").children].forEach(laatGaan);
-    mijn = kaartje("ik", tekst);
-  }
+  mislukt = ""; volgt = true;
   toon(laatste);
   volgTekst(vraag, opDeel);
   const s = await haal("/api/bericht", {tekst, gesprek, nummer, model: $("model").value}), gelukt = s && !s.fout && s.antwoord;
-  onderweg = null; vraag.kaart?.remove();
+  onderweg = null;
   if (gelukt) s.antwoord.nummer = nummer;
   if (!gelukt && doel() === gesprek && !$("invoer").value) $("invoer").value = tekst;
-  if (mijn) {
-    if (gelukt) {
-      const a = s.antwoord, vraagt = a.rol === "fout" || a.tekst.includes("⚠") || /\?\s*$/.test(a.tekst);
-      const k = kaartje(a.rol, a.tekst, voetVan(a.bron, a.melding), vraagt);
-      if (a.bronnen?.length) k.querySelector(".tekst").after(bronLinks(a.bronnen));
-      if (a.terug) k.querySelector(".rij").prepend(terugKnop(a.id, s => { laatGaan(k); kaartje("assistent", s.antwoord.tekst); }));
-      verdwijnNa(mijn, 5000);
-    } else { laatGaan(mijn); kaartje("fout", s ? s.fout : "Dat is niet aangekomen. Je tekst staat nog klaar om opnieuw te sturen.", "", true); }
-  }
+  if (!gelukt) mislukt = s ? s.fout : "Dat is niet aangekomen. Je tekst staat nog klaar om opnieuw te sturen.";
   toon(laatste);
   return gelukt;
 }
@@ -6653,7 +6629,7 @@ async function luister(appBegon = false) {
   zetFase("denkt");
   const zweeg = spraak.zweeg, sinds = () => (performance.now() - zweeg) / 1000, tijden = zweeg ? {opschrijven: sinds()} : {};
   const lezer = $("s-voorlezen").checked ? maakLezer(nog, () => { if (zweeg) tijden.eerste_woord = sinds(); }) : null;
-  const antwoord = await verstuur(uitslag.tekst, gesprek, app ? null : lezer?.deel), gelukt = !!antwoord;
+  const antwoord = await verstuur(uitslag.tekst, gesprek, lezer?.deel), gelukt = !!antwoord;
   if (zweeg) tijden.antwoord = sinds();
   const meld = () => gelukt && zweeg && fetch("/api/meting", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({nummer: antwoord.nummer, ...tijden})}).catch(() => {});
   if (!nog()) return meld();
@@ -6753,45 +6729,64 @@ function toonStemmen() {
 function inZinnen(tekst) { return spreekbaar(tekst).split(/\n+|(?<=[.!?])\s+/).filter(z => /[\p{L}\p{N}]/u.test(z)); }
 // Leest een heel antwoord voor. Geeft "" of wat er misging.
 function leesVoor(tekst, nog, opBegin) { return maakLezer(nog, opBegin, false).rond(tekst); }
+// Hoeveel tekens van een groeiend antwoord al voorgelezen mogen worden. Liefst hele zinnen. Is de stem uitgesproken
+// en komt de tekst vlot binnen (kort), dan mag het ook een zinsdeel zijn. Het laatste woord is misschien nog niet af.
+function spreekKlaar(tekst, kort) {
+  const zin = tekst.match(/^[^]*(?:[.!?](?=\s)|\n)/)?.[0];
+  if (zin?.trim() || !kort) return zin?.length || 0;
+  const deel = tekst.match(/^[^]{12,}[,;:](?=\s)/)?.[0]
+    || tekst.match(/^\s*(?:\S+\s+){4,}(?=(?:en|of|maar|want|omdat|zodat|terwijl|als|zoals|waar\p{L}*|dat|die|om|met|voor|van|naar|bij|in|op|tot)\s)/iu)?.[0];
+  return deel?.length || 0;
+}
+const VLOT = 8;  // tekens per seconde; komt de tekst trager, dan zouden losse zinsdelen haperen
 // Een lezer kan al beginnen terwijl het antwoord nog geschreven wordt: deel() geeft wat er al is, rond() het hele antwoord.
 function maakLezer(nog, opBegin, toonFase = true) {
-  const rij = [];
-  let gelezen = 0, bezig = null, begonnen = false, stem;
+  const rij = [];  // wat nog voorgelezen moet worden
+  let alles = "", gezegd = "", eerste = null, bezig = null, probleem = "", begonnen = false, stem;
   const begin = () => { if (!begonnen) { begonnen = true; opBegin?.(); } };
+  const vulAan = () => {
+    const rest = alles.slice(gezegd.length), duur = eerste ? (performance.now() - eerste.tijd) / 1000 : 0;
+    const klaar = rest.slice(0, spreekKlaar(rest, duur > .3 && (alles.length - eerste.lengte) / duur > VLOT));
+    rij.push(...inZinnen(klaar)); gezegd += klaar;
+  };
   const lees = async () => {
-    if (stem === undefined) {
+    if (!app && stem === undefined) {
       if (!("speechSynthesis" in window)) return "Deze browser kan niet voorlezen.";
       if (!speechSynthesis.getVoices().length) await new Promise(k => { speechSynthesis.addEventListener("voiceschanged", k, {once: true}); setTimeout(k, 1500); });
       stem = kiesStem() || null;
       if (!stem && !/Android/.test(navigator.userAgent)) return "Voorlezen lukt nog niet: installeer een Nederlandse stem in Windows (Instellingen, Tijd en taal, Spraak) en herstart de browser.";
     }
-    // Per zin voorlezen, want browsers breken lange stukken af.
-    for (; gelezen < rij.length; gelezen++) {
-      if (!nog()) return "";
-      const fout = await leesZin(rij[gelezen], stem, begin);
+    while (rij.length && nog()) {
+      // In de browser per zin, want browsers breken lange stukken af. De app krijgt alles wat er al is.
+      const fout = app ? await leesInApp(rij.splice(0).join("\n"), begin) : await leesZin(rij.shift(), stem, begin);
       if (fout) return fout;
+      if (!rij.length) vulAan();
     }
     return "";
   };
+  const ga = () => bezig ||= lees().then(fout => { bezig = null; return probleem = fout; });
   const start = () => { if (toonFase && nog()) zetFase("leest", "Iets fout? Tik op Stop, of op de microfoon om iets anders te zeggen."); };
   return {
     deel(tekst) {
-      // De laatste zin is misschien nog niet af, dus die wacht.
-      const heel = tekst.match(/^[^]*(?:[.!?](?=\s)|\n)/)?.[0], zinnen = heel ? inZinnen(heel) : [];
-      if (zinnen.length <= rij.length || !nog()) return;
-      rij.push(...zinnen.slice(rij.length));
-      if (!bezig) { start(); bezig = lees().then(fout => { bezig = null; return fout; }); }
+      if (probleem || !nog() || !tekst.startsWith(gezegd)) return;
+      alles = tekst; eerste ||= {tijd: performance.now(), lengte: tekst.length};
+      if (bezig) return;  // na de vorige zin kijkt lees() zelf wat er al bij kwam
+      vulAan();
+      if (rij.length) { start(); ga(); }
     },
     async rond(tekst) {
+      tekst = tekst.trim();
+      if (probleem || !nog()) return probleem;
       start();
-      if (app) return new Promise(k => { appGelezen = k; opStart = begin; app.leesVoor(spreekbaar(tekst)); });
-      const fout = await bezig, zinnen = inZinnen(tekst);
-      if (fout || !nog()) return fout || "";
-      if (rij.some((z, i) => z !== zinnen[i])) gelezen = 0;  // het werd toch een ander antwoord
-      rij.splice(0, rij.length, ...zinnen);
-      return lees();
+      if (!tekst.startsWith(gezegd.trim())) { rij.length = 0; alles = gezegd; await bezig; gezegd = ""; }  // het werd toch een ander antwoord
+      rij.push(...inZinnen(tekst.slice(gezegd.trim().length)));
+      alles = gezegd = tekst;
+      return ga();
     },
   };
+}
+function leesInApp(tekst, begin) {
+  return new Promise(klaar => { appGelezen = klaar; opStart = begin; app.leesVoor(tekst); });
 }
 function leesZin(zin, stem, begin) {
   return new Promise(klaar => {
@@ -6892,7 +6887,7 @@ zetKlaar();
 $("wis").onclick = () => doe("/api/wis-afgevinkt", {});
 function kies(tab) {
   wissel(() => { document.body.dataset.tab = tab; });
-  document.body.classList.remove("open");
+  if (hernoemt) { hernoemt = 0; vorigeGesprekken = ""; $("g-items").replaceChildren(); toonGesprekken(laatste); }
   document.querySelectorAll("nav button").forEach(x => x.setAttribute("aria-pressed", x.dataset.naar === tab));
   if (tab !== "verslagen") stilte = 1800;
   $("invoer").placeholder = tab === "home" ? "Vraag of zeg iets" : "Bv. herinner me morgen om 9 uur aan de garage";
@@ -6900,6 +6895,7 @@ function kies(tab) {
   if (tab === "meer") { toonVoorbeelden(); toonStemmen(); toonSnelheid(); }
   if (tab === "verslagen") haalVerslagen();
   if (tab === "agenda") toonBeeld();
+  if (tab === "home") naarNieuwste(false);
   draai();
 }
 document.querySelectorAll("nav button").forEach(k => k.onclick = () => kies(k.dataset.naar));
@@ -6990,7 +6986,7 @@ async function ververs() {
   if (laatste.aanmelden) return location.reload();
   if (!offline) weekBackup();
   // Nieuwe versie van de assistent? Herlaad, maar niet terwijl je iets typt.
-  if (laatste.versie && laatste.versie !== "@VERSIE@" && !onderweg && !spraak.fase && !$("invoer").value && !$("k-link").value && !$("g-tekst").value && !$("w-oud").value && !$("w-nieuw").value && !$("zoek").value && !$("v-tekst").value && !document.activeElement?.closest("#v-lijst, #n-form, #i-form") && $("naamform").hidden && !$("a-nieuw")?.value && !Object.values(concept).some(t => t)) return location.reload();
+  if (laatste.versie && laatste.versie !== "@VERSIE@" && !onderweg && !spraak.fase && !$("invoer").value && !$("k-link").value && !$("g-tekst").value && !$("w-oud").value && !$("w-nieuw").value && !$("zoek").value && !$("v-tekst").value && !document.activeElement?.closest("#v-lijst, #n-form, #i-form") && !hernoemt && !$("a-nieuw")?.value) return location.reload();
   setTimeout(ververs, 3000);
 }
 // --- De assistent op Home ---
@@ -7144,40 +7140,82 @@ function toonVoorbeelden() {
 new ResizeObserver(() => { if (document.body.dataset.tab === "home") teken($("figuur"), stijl, figuur, verf); }).observe($("figuur"));
 document.addEventListener("visibilitychange", draai);
 
-// --- Zwevende berichten ---
-function kaartje(rol, tekst, voet, blijft) {
-  const e = maak("div", "kaartje " + rol), inhoud = maak("div", "tekst", tekst);
-  e.append(inhoud);
+// --- Berichten op Home ---
+// Elk bericht houdt zijn eigen kaartje. Zo beweegt alleen wat nieuw is, en blijft staan waar je aan het lezen bent.
+const kaartjes = new Map();
+let mislukt = "", volgt = true, zelfGescrold = 0, ouderBezig = false, vorigeKaarten = null, verborgenTot = null;
+function vulKaartje(e, b) {
+  e.className = "kaartje " + b.rol;
+  e.replaceChildren(maak("div", "tekst", b.tekst));
+  if (b.bronnen?.length) e.append(bronLinks(b.bronnen));
+  const voet = voetVan(b.bron, b.melding);
   if (voet) e.append(maak("small", "voet", voet));
-  if (rol !== "ik") {
-    const dicht = maak("button", "icoon", "×"), rij = maak("div", "rij");
-    dicht.type = "button"; dicht.setAttribute("aria-label", "Sluiten"); dicht.onclick = () => laatGaan(e);
-    e.append(dicht);
-    if (rol === "assistent") {
-      const lees = maak("button", "link", "Lees verder in Chat"), apart = maak("button", "link", "Eigen gesprek maken");
-      lees.type = apart.type = "button";
-      lees.onclick = () => { kiesGesprek(HOME); kies("chat"); laatGaan(e); };
-      apart.onclick = zetApart;
-      lees.hidden = true; rij.append(lees, apart); e.append(rij);
-    }
-    e.onpointerenter = () => e.vast = true; e.onpointerleave = () => e.vast = false;
+  if (b.knop) e.append(terugKnop(b.id));
+}
+function toonBerichten(s) {
+  if (!s.gesprekken) return;
+  // Wie details verbergt, ziet op Home alleen wat er daarna nog gezegd wordt.
+  if (!verborgen) verborgenTot = null; else if (verborgenTot === null) verborgenTot = s.berichten.at(-1)?.id || 0;
+  const wacht = new Set(s.herinneringen.map(h => h.id));  // die staan onderaan, tot je op Gezien tikt
+  const rij = s.berichten.filter(b => !wacht.has(b.id) && b.id > (verborgenTot ?? 0)).map((b, i, alle) => ({...b, sleutel: b.id, knop: !!b.terug && i >= alle.length - 8}));
+  const laatst = rij.at(-1);
+  if (onderweg && !(s.bezig && laatst?.rol === "ik" && laatst.tekst === onderweg.tekst)) rij.push({sleutel: "vraag", rol: "ik", tekst: onderweg.tekst});
+  if (onderweg?.deel) rij.push({sleutel: "deel", rol: "assistent", tekst: onderweg.deel + " …"});
+  if (mislukt) rij.push({sleutel: "mislukt", rol: "fout", tekst: mislukt});
+  $("h-nieuw").hidden = !s.berichten.some(b => b.rol === "ik") && !onderweg;
+  const inhoud = rij.map(b => JSON.stringify([b.rol, b.tekst, b.bron, b.melding, b.knop, b.bronnen])), geheel = JSON.stringify([rij.map(b => b.sleutel), inhoud]);
+  if (geheel === vorigeKaarten) return;
+  const eerste = vorigeKaarten === null, bak = $("zweef"), vanOnder = bak.scrollHeight - bak.scrollTop;
+  vorigeKaarten = geheel;
+  // Je vraag en het antwoord krijgen een nummer zodra ze bewaard zijn. Het kaartje blijft hetzelfde.
+  const nu = new Set(rij.map(b => b.sleutel)), neemOver = (van, b) => {
+    if (b && !nu.has(van) && kaartjes.has(van) && !kaartjes.has(b.sleutel)) { kaartjes.set(b.sleutel, kaartjes.get(van)); kaartjes.delete(van); }
+  };
+  neemOver("vraag", rij.findLast(b => b.rol === "ik")); neemOver("deel", rij.findLast(b => b.rol !== "ik" && b.sleutel !== "mislukt"));
+  const eersteBekende = rij.findIndex(b => kaartjes.has(b.sleutel)), ouder = eersteBekende > 0, onbekend = eersteBekende < 0;
+  for (const [sleutel, e] of kaartjes) if (!nu.has(sleutel)) { e.remove(); kaartjes.delete(sleutel); }
+  let vorige = null, erbij = false;
+  rij.forEach((b, i) => {
+    let e = kaartjes.get(b.sleutel);
+    const nieuw = !e;
+    if (nieuw) kaartjes.set(b.sleutel, e = maak("div"));
+    if (e.inhoud !== inhoud[i]) { vulKaartje(e, b); e.inhoud = inhoud[i]; }
+    // Bij het openen van een gesprek of het terugscrollen staan de berichten er meteen.
+    if (nieuw && !eerste && (onbekend ? rij.length < 3 : i > eersteBekende)) { e.classList.add("nieuw"); erbij = true; }
+    const plek = vorige ? vorige.nextSibling : bak.firstChild;
+    if (plek !== e) bak.insertBefore(e, plek);
+    vorige = e;
+  });
+  $("home").classList.toggle("praat", rij.length > 0);
+  if (ouder && !volgt) bak.scrollTop = bak.scrollHeight - vanOnder;
+  else if (volgt) naarNieuwste(erbij);
+  toonNieuwste();
+}
+// Naar het laatste bericht. Is dat langer dan het scherm, dan begin je bovenaan te lezen.
+function naarNieuwste(glad) {
+  const bak = $("zweef"), e = bak.lastElementChild;
+  if (!e) return;
+  const einde = bak.scrollHeight - bak.clientHeight, top = e.classList.contains("ik") ? einde : Math.min(einde, e.offsetTop - 36);
+  if (top - bak.scrollTop > bak.clientHeight) bak.scrollTop = top - bak.clientHeight;  // van ver: alleen het laatste stuk glijdt
+  bak.scrollTo({top, behavior: glad && !stilstaan.matches ? "smooth" : "instant"});
+}
+function toonNieuwste() { $("h-nieuwste").hidden = volgt || !kaartjes.size; }
+$("h-nieuwste").onclick = () => { volgt = true; naarNieuwste(true); toonNieuwste(); };
+for (const soort of ["wheel", "touchstart", "touchmove", "pointerdown", "keydown"]) $("zweef").addEventListener(soort, () => { zelfGescrold = performance.now(); }, {passive: true});
+$("zweef").addEventListener("scroll", async () => {
+  const bak = $("zweef");
+  // Alleen als jij scrolt, niet als een nieuw bericht de rest omhoog duwt.
+  if (performance.now() - zelfGescrold < 800) {
+    zelfGescrold = performance.now();
+    volgt = bak.scrollHeight - bak.clientHeight - bak.scrollTop < 30;
+    toonNieuwste();
   }
-  $("zweef").append(e); $("home").classList.add("praat");
-  if (inhoud.scrollHeight > inhoud.clientHeight + 4) { inhoud.classList.add("lang"); const l = e.querySelector(".link"); if (l) l.hidden = false; }
-  // Past het niet meer, dan zweeft het oudste weg.
-  const kaarten = [...$("zweef").children].filter(k => !k.classList.contains("weg"));
-  kaarten.slice(0, -4).forEach(laatGaan);
-  if (!blijft && rol !== "ik") verdwijnNa(e, Math.min(90000, 9000 + tekst.length * 65));
-  return e;
-}
-function verdwijnNa(e, tijd) {
-  setTimeout(() => e.vast || spraak.fase === "leest" ? verdwijnNa(e, 3000) : laatGaan(e), tijd);
-}
-function laatGaan(e) {
-  if (e.classList.contains("weg")) return;
-  e.classList.add("weg");
-  setTimeout(() => { e.remove(); if (!$("zweef").children.length) $("home").classList.remove("praat"); }, 950);
-}
+  if (volgt || ouderBezig || !laatste.ouder || verborgen || bak.scrollTop > 300) return;
+  ouderBezig = true; aantal += 60;
+  await haal("/api/stand"); toon(laatste);
+  ouderBezig = false;
+}, {passive: true});
+new ResizeObserver(() => { if (volgt) naarNieuwste(false); }).observe($("zweef"));
 
 // --- Klok, dag en herinneringen ---
 let verborgen = localStorage.getItem("verborgen") === "1", vorigHome = "";
@@ -7210,12 +7248,12 @@ function toonHome(s) {
     const rij = maak("div", "blijf"), ok = maak("button", "knop", "Gezien");
     ok.type = "button"; ok.hidden = i < alle.length - 1;  // een knop voor allemaal
     ok.onclick = () => doe("/api/herinnering-gezien", {id: s.herinneringen[0].id});
-    rij.append(maak("span", "", (verborgen ? "⏰ Je hebt een herinnering" : h.tekst) + (ok.hidden || meer < 1 ? "" : `\n… en nog ${meer}, zie Chat.`)), ok);
+    rij.append(maak("span", "", (verborgen ? "⏰ Je hebt een herinnering" : h.tekst) + (ok.hidden || meer < 1 ? "" : `\n… en nog ${meer}.`)), ok);
     return rij;
   }));
   tel("home", s.herinneringen.length);
 }
-$("h-oog").onclick = () => { verborgen = !verborgen; localStorage.setItem("verborgen", verborgen ? "1" : "0"); toonOog(); toonHome(laatste); };
+$("h-oog").onclick = () => { verborgen = !verborgen; localStorage.setItem("verborgen", verborgen ? "1" : "0"); toonOog(); toonHome(laatste); toonBerichten(laatste); };
 function toonOog() {
   $("h-oog").setAttribute("aria-pressed", verborgen);
   $("h-oog").title = verborgen ? "Details tonen" : "Details verbergen voor wie meekijkt"; $("h-oog").setAttribute("aria-label", $("h-oog").title);
@@ -7225,50 +7263,73 @@ toonOog();
 setInterval(() => toonHome(laatste), 5000);
 
 // --- Gesprekken ---
-let gevonden = null, vorigeGesprekken = "";
-function doel() { return document.body.dataset.tab === "home" ? HOME : huidig; }
-const concept = {};  // wat je in elk gesprek al getypt had
+// Er staat altijd een gesprek op Home. De andere zijn bewaard: tik erop en je gaat er op Home mee verder.
+let gevonden = null, vorigeGesprekken = "", hernoemt = 0;
+function doel() { return HOME; }
 function wissel(actie) {
-  concept[doel()] = $("invoer").value;
   actie();
-  $("invoer").value = concept[doel()] || "";
   toonStop();
-  const home = document.body.dataset.tab === "home", plek = $(home ? "plek-home" : "plek-chat");
+  const plek = $(document.body.dataset.tab === "home" ? "plek-home" : "plek-chat");
   if ($("invoerblok").parentNode !== plek) plek.append($("invoerblok"));
 }
-function zetHuidig(id) { huidig = id; localStorage.setItem("gesprek", id); }
-function kiesGesprek(id) {
-  document.body.classList.remove("open");
-  if (id === huidig) return;
-  wissel(() => zetHuidig(id));
-  aantal = 60; vorigeChat = ""; $("naamform").hidden = true; $("apart-balk").hidden = true;
-  $("berichten").replaceChildren(ouderKnop); ouderKnop.hidden = true;
-  toon(laatste); haal("/api/stand").then(() => toon(laatste));
+async function naarGesprek(pad, gegevens, melding = "") {
+  await stopAlles();
+  aantal = 60; mislukt = ""; volgt = true;
+  const bak = $("zweef"), zichtbaar = document.body.dataset.tab === "home" && kaartjes.size && !stilstaan.matches;
+  if (zichtbaar) { bak.classList.add("uit"); await new Promise(k => setTimeout(k, 330)); }
+  const s = await haal(pad, gegevens);
+  if (s && !s.fout && gegevens.id) verborgenTot = 0;  // dit gesprek vroeg je zelf op
+  kies("home"); zetFase("", s ? s.fout || melding : ""); toon(laatste);
+  bak.classList.remove("uit");
+  if (matchMedia("(pointer: fine)").matches) $("invoer").focus();
 }
+const nieuwGesprek = () => naarGesprek("/api/gesprek-nieuw", {}, "Nieuw gesprek. Het vorige staat bij Gesprekken.");
+for (const id of ["h-nieuw", "c-nieuw", "nieuw"]) $(id).onclick = nieuwGesprek;
 function toonGesprekken(s) {
-  const nu = s.gesprekken.find(g => g.id === huidig);
-  $("chatnaam").textContent = nu ? nu.naam : "Nieuw gesprek";
-  $("chatnaam").hidden = !$("naamform").hidden;
-  $("g-naam").hidden = $("g-weg").hidden = !nu || huidig === HOME || !$("naamform").hidden;
-  $("g-apart").hidden = huidig !== HOME || !s.berichten.some(b => b.rol === "ik");
-  const sleutel = JSON.stringify([s.gesprekken, huidig, gevonden, s.vandaag]);
-  if (sleutel === vorigeGesprekken) return;
+  const home = s.gesprekken.find(g => g.id === HOME), begonnen = s.berichten.some(b => b.rol === "ik"), naamVan = g => g.id !== HOME || g.naam !== "Home" ? g.naam : begonnen ? "Huidig gesprek" : "Nieuw gesprek";
+  $("chatnaam").textContent = home ? naamVan(home) : "Gesprek";
+  $("c-nieuw").hidden = !begonnen;
+  const sleutel = JSON.stringify([s.gesprekken, begonnen, gevonden, s.vandaag, hernoemt]);
+  if (sleutel === vorigeGesprekken || (hernoemt && $("g-items").querySelector("form"))) return;
   vorigeGesprekken = sleutel;
   const lijst = gevonden ? s.gesprekken.filter(g => gevonden.some(v => v.id === g.id)) : s.gesprekken;
   $("g-items").replaceChildren(...lijst.map(g => {
-    const li = maak("li"), k = maak("button"), t = g.tijd && new Date(g.tijd.replace(" ", "T"));
-    k.type = "button"; k.onclick = () => { if (document.body.dataset.tab === "home") kies("chat"); kiesGesprek(g.id); };
-    k.setAttribute("aria-current", g.id === huidig);
-    k.append(maak("span", "", g.naam), maak("small", "", !t ? "" : t.toDateString() === new Date().toDateString() ? t.toLocaleTimeString("nl-BE", {hour: "2-digit", minute: "2-digit"}) : t.toLocaleDateString("nl-BE", {day: "numeric", month: "short"})));
+    const li = maak("li"), t = g.tijd && new Date(g.tijd.replace(" ", "T"));
+    if (g.id === hernoemt) { li.append(naamForm(g, naamVan(g))); return li; }
+    const k = maak("button", "open"), naam = maak("button", "icoon"), weg = maak("button", "icoon", "×");
+    k.type = naam.type = "button"; k.onclick = () => g.id === HOME ? kies("home") : naarGesprek("/api/gesprek-open", {id: g.id});
+    k.setAttribute("aria-current", g.id === HOME);
+    k.append(maak("span", "", naamVan(g)), maak("small", "", !t ? "" : t.toDateString() === new Date().toDateString() ? t.toLocaleTimeString("nl-BE", {hour: "2-digit", minute: "2-digit"}) : t.toLocaleDateString("nl-BE", {day: "numeric", month: "short"})));
     const stuk = gevonden?.find(v => v.id === g.id)?.stuk;
-    if (stuk) k.append(maak("small", "", stuk));
+    if (stuk || g.id === HOME) k.append(maak("small", "", stuk || "Staat nu op Home"));
     li.append(k);
+    if (g.id !== HOME || begonnen) {
+      naam.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 20 1-4L16 5l3 3L8 19z"/></svg>';
+      naam.title = "Naam wijzigen"; naam.setAttribute("aria-label", `Naam van ${naamVan(g)} wijzigen`);
+      naam.onclick = () => { hernoemt = g.id; toonGesprekken(laatste); const veld = $("g-items").querySelector("form input"); veld?.focus(); veld?.select(); };
+      li.append(naam);
+    }
+    if (g.id !== HOME) {
+      weg.type = "button"; weg.title = "Verwijderen"; weg.setAttribute("aria-label", naamVan(g) + " verwijderen");
+      weg.onclick = () => {  // pas na een tweede tik
+        if (weg.dataset.zeker) return doe("/api/gesprek-weg", {id: g.id});
+        weg.dataset.zeker = "1"; weg.className = "knop mis"; weg.textContent = "Verwijderen?";
+        setTimeout(() => { delete weg.dataset.zeker; weg.className = "icoon"; weg.textContent = "×"; }, 4000);
+      };
+      li.append(weg);
+    }
     return li;
   }));
   $("g-niets").hidden = lijst.length > 0;
 }
-$("g-open").onclick = () => document.body.classList.toggle("open");
-$("nieuw").onclick = () => { kiesGesprek(0); $("invoer").focus(); };
+function naamForm(g, naam) {
+  const form = maak("form"), veld = maak("input"), klaar = () => { hernoemt = 0; $("g-items").replaceChildren(); toonGesprekken(laatste); };
+  veld.value = naam; veld.maxLength = 60; veld.required = true; veld.autocomplete = "off"; veld.setAttribute("aria-label", "Naam van dit gesprek");
+  veld.onkeydown = e => { if (e.key === "Escape") klaar(); };
+  form.onsubmit = async e => { e.preventDefault(); await haal("/api/gesprek-naam", {id: g.id, naam: veld.value}); klaar(); };
+  form.append(veld, maak("button", "", "Bewaar"));
+  return form;
+}
 let zoekTimer;
 $("zoek").oninput = () => {
   clearTimeout(zoekTimer);
@@ -7282,29 +7343,6 @@ $("zoek").oninput = () => {
     if (tekst === $("zoek").value.trim()) { gevonden = uit; toonGesprekken(laatste); }
   }, 250);
 };
-$("g-naam").onclick = () => { $("naamform").hidden = false; toonGesprekken(laatste); $("naam").value = $("chatnaam").textContent; $("naam").select(); };
-$("naam").onkeydown = e => { if (e.key === "Escape") { $("naamform").hidden = true; toonGesprekken(laatste); } };
-$("naamform").onsubmit = async e => { e.preventDefault(); $("naamform").hidden = true; await doe("/api/gesprek-naam", {id: huidig, naam: $("naam").value}); };
-{ // Verwijderen pas na een tweede tik.
-  const knop = $("g-weg"), beeld = [...knop.childNodes]; let terug;
-  const herstel = () => { clearTimeout(terug); delete knop.dataset.zeker; knop.className = "icoon"; knop.replaceChildren(...beeld); };
-  knop.onclick = async () => {
-    if (!knop.dataset.zeker) { knop.dataset.zeker = "1"; knop.className = "knop mis"; knop.textContent = "Verwijderen?"; terug = setTimeout(herstel, 4000); return; }
-    herstel();
-    const id = huidig;
-    if (await haal("/api/gesprek-weg", {id})) { delete concept[id]; kiesGesprek(HOME); }
-  };
-}
-$("g-apart").onclick = zetApart;
-async function zetApart() {
-  const s = await haal("/api/gesprek-apart", {});
-  if (!s || !s.gesprek) { zetFase(spraak.fase, s ? s.fout : ""); return toon(laatste); }
-  [...$("zweef").children].forEach(laatGaan);
-  kiesGesprek(s.gesprek); kies("chat");
-  $("apart-balk").hidden = false; vorigeChat = "";
-  toon(laatste);
-}
-$("apart-terug").onclick = async () => { const id = huidig; const s = await haal("/api/gesprek-op-home", {id}); if (s && !s.fout) kiesGesprek(HOME); };
 ouderKnop.onclick = async () => { aantal += 200; ouderGevraagd = true; await haal("/api/stand"); toon(laatste); };
 
 // --- Agenda per dag, week en maand ---
