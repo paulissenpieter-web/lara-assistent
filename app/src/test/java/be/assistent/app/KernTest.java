@@ -211,4 +211,48 @@ public class KernTest {
         assertEquals("1 minuut en 30 seconden", Tekst.duur(90));
         assertEquals("2 uur", Tekst.duur(7200));
     }
+
+    private static Postvak.Bericht wa(String groep, String van, String tekst, long tijd) { return new Postvak.Bericht(Postvak.WHATSAPP, groep, van, tekst, tijd); }
+
+    @Test public void berichtenEenKeerEnOpVolgorde() {
+        Postvak v = new Postvak();
+        long nu = 100_000_000_000L;
+        Postvak.Uur uur = t -> "10:0" + (nu - t) / 60_000;
+        assertEquals("Ik vind geen berichten van de laatste dag.", v.lees("", "", nu, uur).tekst);
+        v.bij(wa("", "Jan Janssens", "Kom je om 3 uur 😀", nu - 5 * 60_000));
+        v.bij(wa("", "Jan Janssens", "Kom je om 3 uur 😀", nu - 5 * 60_000));  // de melding kwam opnieuw
+        v.bij(wa("", "Jan Janssens", "Of om 4?", nu - 4 * 60_000));
+        v.bij(new Postvak.Bericht(Postvak.SMS, "", "Garage", "Je auto is klaar https://x.be/a", nu - 3 * 60_000));
+        v.bij(wa("Familie", "An", "👍", nu - 2 * 60_000));
+        v.bij(wa("", "Oud", "te oud", nu - Postvak.HOUD - 1));
+        Postvak.Uitslag u = v.lees("", "", nu, uur);
+        assertEquals("Je hebt 4 nieuwe berichten.\nWhatsApp van Jan Janssens, om 10:05: Kom je om 3 uur.\nOf om 4?\nSms van Garage, om 10:03: Je auto is klaar een link.\nWhatsApp van An in de groep Familie, om 10:02: alleen een smiley.", u.tekst);
+        assertEquals(4, u.aantal);
+        assertTrue(v.lees("", "", nu, uur).tekst.startsWith("Er zijn geen nieuwe berichten. Dit was het laatste.\nWhatsApp van An"));
+        assertTrue(v.lees("", "Jan", nu, uur).tekst.contains("Of om 4?"));
+        assertTrue(v.lees("", "de familie", nu, uur).tekst.contains("van An"));
+        assertEquals("Ik vind geen berichten van Piet van de laatste dag.", v.lees("", "Piet", nu, uur).tekst);
+        assertFalse(v.lees(Postvak.SMS, "", nu, uur).tekst.contains("An"));
+    }
+
+    @Test public void berichtenVerwijderdGezienEnVeel() {
+        Postvak v = new Postvak();
+        long nu = 100_000_000_000L;
+        v.bij(wa("", "Jan", "geheim", nu - 9));
+        v.bij(wa("", "Jan", "Dit bericht is verwijderd", nu - 9));
+        assertFalse(v.lees("", "", nu, t -> "").tekst.contains("geheim"));
+        v.bij(wa("", "Jan", "nieuw", nu - 8));
+        v.bij(wa("Club", "Jan", "in de groep", nu - 7));
+        v.gezien(Postvak.WHATSAPP, "", "Jan");
+        String t = v.lees("", "", nu, x -> "").tekst;
+        assertTrue(t.startsWith("Je hebt één nieuw bericht."));
+        assertTrue(t.contains("in de groep Club"));
+        for (int i = 0; i < 10; i++) v.bij(wa("", "Piet", "nummer " + i, nu - 6 + i));
+        t = v.lees("", "", nu + 9, x -> "").tekst;
+        assertTrue(t, t.contains("nummer 0") && t.contains("nummer 7") && !t.contains("nummer 8") && t.contains("Er zijn er nog 2"));
+        t = v.lees("", "", nu + 9, x -> "").tekst;
+        assertTrue(t, t.startsWith("Je hebt 2 nieuwe berichten.") && t.contains("nummer 9"));
+        v.leeg();
+        assertEquals(0, v.lees("", "", nu, x -> "").aantal);
+    }
 }

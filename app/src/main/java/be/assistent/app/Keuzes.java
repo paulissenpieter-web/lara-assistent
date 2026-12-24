@@ -91,6 +91,10 @@ final class Keuzes {
     String timers() { return p.getString("timers", "[]"); }
     void zetTimers(String s) { p.edit().putString("timers", s).commit(); }
 
+    // WhatsApp en sms voorlezen
+    boolean berichten() { return p.getBoolean("berichten", false); }
+    void zetBerichten(boolean aan) { p.edit().putBoolean("berichten", aan).apply(); }
+
     boolean zelfBijwerken() { return p.getBoolean("bijwerken", true); }
     void zetZelfBijwerken(boolean aan) { p.edit().putBoolean("bijwerken", aan).apply(); }
     String updateStand() { return p.getString("update_stand", ""); }

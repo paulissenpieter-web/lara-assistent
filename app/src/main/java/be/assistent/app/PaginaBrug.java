@@ -14,7 +14,16 @@ final class PaginaBrug {
     private volatile int beurt;
     private volatile boolean klaar;
 
-    PaginaBrug(HoofdActivity s) { scherm = s; server = new Server(s); spreker = new Spreker(s); }
+    PaginaBrug(HoofdActivity s) {
+        scherm = s;
+        server = new Server(s);
+        spreker = new Spreker(s);
+        // Voor de lippen op Home: "zin" met de tekst, en "woord" met de plaats in die zin.
+        spreker.volger = new Spreker.Volger() {
+            @Override public void zin(String t) { stuur("zin", t, 0); }
+            @Override public void woord(int plaats) { stuur("woord", "", plaats); }
+        };
+    }
 
     private void stuur(String soort, String tekst, double waarde) {
         try {

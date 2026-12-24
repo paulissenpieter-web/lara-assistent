@@ -2,6 +2,7 @@
 <resources>
     <bool name="licht">true</bool>
     <string name="app_naam">Assistent</string>
+    <string name="berichten_naam">Berichten voorlezen</string>
     <string name="snel_bel">Bellen</string>
     <string name="snel_verslag">Nieuw verslag</string>
     <style name="Thema" parent="@android:style/Theme.DeviceDefault.DayNight">

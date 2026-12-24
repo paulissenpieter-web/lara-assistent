@@ -17,7 +17,7 @@ import org.json.JSONObject;
  * Bellen doet de app nooit zelf: ze zet het nummer klaar en jij tikt op bellen.
  */
 final class Opdracht {
-    static final String KAN = "timer navigeer bel locatie";
+    static final String KAN = "timer navigeer bel locatie berichten";
     private final Context c;
     private final Server server;
     private Intent klaar, anders;
@@ -34,6 +34,7 @@ final class Opdracht {
                 case "navigeer": return navigeer(o.getString("adres"));
                 case "bel": return bel(o);
                 case "locatie": return locatie(o);
+                case "berichten": return berichten(o);
                 default: return "";
             }
         } catch (JSONException | IOException e) { return ""; }
@@ -105,6 +106,15 @@ final class Opdracht {
         JSONObject v = new JSONObject();
         if (l != null) v.put("lat", l.getLatitude()).put("lon", l.getLongitude());
         return klaar(o, v, "");
+    }
+
+    /** De assistent krijgt alleen te horen dat er iets voorgelezen is, niet wat of van wie. */
+    private String berichten(JSONObject o) throws JSONException {
+        String via = o.optString("via");
+        Postvak.Uitslag u = Berichten.lees(c, via.equals("whatsapp") ? Postvak.WHATSAPP : via.equals("sms") ? Postvak.SMS : "", o.optString("naam"));
+        String kort = u.aantal == 0 ? "Er was niets om voor te lezen, of ik mocht er niet aan." : u.aantal == 1 ? "Ik las 1 bericht voor op je telefoon." : "Ik las " + u.aantal + " berichten voor op je telefoon.";
+        String antwoord = klaar(o, new JSONObject().put("tekst", kort), kort);
+        return antwoord.contains(kort) ? antwoord.replace(kort, u.tekst) : u.tekst;
     }
 
     private String klaar(JSONObject o, JSONObject v, String anders) throws JSONException {

@@ -11,6 +11,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -21,6 +22,11 @@ final class Spreker {
     private final Keuzes keuzes;
     private volatile boolean gelukt;
     private volatile String laatste = "";
+    private final ConcurrentHashMap<String, String> teksten = new ConcurrentHashMap<>();  // per zin die nog moet klinken, voor wie meevolgt
+
+    /** Volgt het spreken: welke zin begint, en waar in die zin het volgende woord staat. Niet elke stem meldt de woorden. */
+    interface Volger { void zin(String tekst); void woord(int plaats); }
+    volatile Volger volger;
     private volatile String wie = Keuzes.AURORA;
     private volatile boolean spreekt;
     private volatile Runnable naAfloop;
@@ -32,7 +38,16 @@ final class Spreker {
         keuzes = new Keuzes(c);
         tts = new TextToSpeech(c.getApplicationContext(), status -> { gelukt = status == TextToSpeech.SUCCESS; klaar.countDown(); });
         tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
-            @Override public void onStart(String id) { if (begon == 0) begon = System.nanoTime(); }
+            @Override public void onStart(String id) {
+                if (begon == 0) begon = System.nanoTime();
+                Volger v = volger;
+                String t = teksten.get(id);
+                if (v != null && t != null) v.zin(t);
+            }
+            @Override public void onRangeStart(String id, int van, int tot, int frame) {
+                Volger v = volger;
+                if (v != null && teksten.containsKey(id)) v.woord(van);
+            }
             @Override public void onDone(String id) { einde(id); }
             @Override public void onError(String id) { einde(id); }
             @Override public void onError(String id, int code) { einde(id); }
@@ -44,6 +59,7 @@ final class Spreker {
     void wordt(String w) { if (Keuzes.kent(w)) wie = w; }
 
     private void einde(String id) {
+        teksten.remove(id);
         Runnable r;
         synchronized (this) {
             if (!id.equals(laatste)) return;
@@ -106,6 +122,7 @@ final class Spreker {
             synchronized (this) {
                 if (!spreekt) return true;  // intussen onderbroken
                 laatste = "z" + ++zinNr;
+                if (volger != null) teksten.put(laatste, z);
                 if (tts.speak(z, TextToSpeech.QUEUE_ADD, new Bundle(), laatste) == TextToSpeech.SUCCESS) continue;
             }
             stop();
@@ -130,7 +147,7 @@ final class Spreker {
 
     boolean spreekt() { return spreekt; }
     void stop() {
-        synchronized (this) { naAfloop = null; open = spreekt = false; laatste = ""; }
+        synchronized (this) { naAfloop = null; open = spreekt = false; laatste = ""; teksten.clear(); }
         tts.stop();
     }
     void sluit() { stop(); tts.shutdown(); }

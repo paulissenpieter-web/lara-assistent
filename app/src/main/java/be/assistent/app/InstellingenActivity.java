@@ -32,7 +32,7 @@ public class InstellingenActivity extends Activity {
     private EditText adres1, adres2, trigger, trigger2;
     private TextView updateStand, vertrekStand, agendaStand;
     private Button auto;
-    private Switch thuis, vertrek, agenda, contacten;
+    private Switch thuis, vertrek, agenda, contacten, berichten;
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -117,6 +117,18 @@ public class InstellingenActivity extends Activity {
             else requestPermissions(new String[]{Manifest.permission.READ_CONTACTS}, CONTACTEN);
         });
         Scherm.tekst(l, "Zeg \"bel deze klant\" of \"bel\" met een naam. De app zoekt het nummer in je contacten en zet het klaar; jij tikt op bellen. Je contactenlijst blijft op deze telefoon. Alleen de naam die ik vind, komt in je gesprek te staan.", 14);
+
+        Scherm.kop(l, "Berichten");
+        berichten = schakel(l, "Berichten voorlezen", Berichten.aan(this), aan -> {
+            if (!aan) Berichten.zetAan(this, false);
+            else if (Berichten.mag(this)) Berichten.zetAan(this, true);
+            else vraagBerichten();
+        });
+        Scherm.tekst(l, "Zeg \"lees mijn berichten voor\" of \"lees de berichten van\" met een naam. Ik lees dan de nieuwe WhatsApp-berichten en sms'en van de laatste dag. Android geeft de app daarvoor toegang tot al je meldingen; ze gebruikt alleen WhatsApp en sms. Je berichten blijven op deze telefoon en worden niet bewaard.", 14);
+        Scherm.knop(l, "Lukt het aanzetten niet?", () -> new AlertDialog.Builder(this)
+                .setMessage("Is de schakelaar in Android grijs, of staat er \"Beperkte instelling\"? Open dan de app-info, tik rechtsboven op de drie puntjes en kies \"Beperkte instellingen toestaan\". Zet daarna \"Berichten voorlezen\" opnieuw aan.")
+                .setPositiveButton("Open app-info", (d, w) -> startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName()))))
+                .setNegativeButton("Sluiten", null).show());
 
         Scherm.kop(l, "Updates");
         Scherm.tekst(l, "Versie " + BuildConfig.VERSION_NAME, 16);
@@ -262,7 +274,23 @@ public class InstellingenActivity extends Activity {
         }).start();
     }
 
-    @Override protected void onResume() { super.onResume(); toonVertrek(); }
+    // --- Berichten ---
+
+    /** Je kiest dit zelf in een scherm van Android. Kom je terug, dan zien we in onResume of het aanstaat. */
+    private void vraagBerichten() {
+        new Keuzes(this).zetBerichten(true);
+        try {
+            startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS).putExtra(Settings.EXTRA_NOTIFICATION_LISTENER_COMPONENT_NAME, Berichten.wie(this).flattenToString()));
+        } catch (RuntimeException e) { startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)); }
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        toonVertrek();
+        if (berichten == null || !k.berichten()) return;
+        if (Berichten.mag(this)) { berichten.setChecked(true); Berichten.zetAan(this, true); }
+        else berichten.setChecked(false);
+    }
 
     // --- Toestemmingen ---
 

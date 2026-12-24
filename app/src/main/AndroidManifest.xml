@@ -30,6 +30,8 @@
     <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
     <queries>
         <intent><action android:name="android.intent.action.TTS_SERVICE" /></intent>
+        <!-- Weten welke app je sms'en toont. -->
+        <intent><action android:name="android.intent.action.SENDTO" /><data android:scheme="smsto" /></intent>
     </queries>
 
     <application
@@ -57,6 +59,11 @@
             android:showWhenLocked="true" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout" />
 
         <service android:name=".GesprekDienst" android:exported="false" android:foregroundServiceType="microphone" />
+        <!-- WhatsApp en sms voorlezen, alleen als je het aanzet en Android er toestemming voor geeft. -->
+        <service android:name=".Berichten" android:exported="false" android:label="@string/berichten_naam" android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter><action android:name="android.service.notification.NotificationListenerService" /></intent-filter>
+            <meta-data android:name="android.service.notification.disabled_filter_types" android:value="ongoing" />
+        </service>
         <service android:name=".UpdateTaak" android:exported="false" android:permission="android.permission.BIND_JOB_SERVICE" />
 
         <receiver android:name=".AutoOntvanger" android:exported="true">
