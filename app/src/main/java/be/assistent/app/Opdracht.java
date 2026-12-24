@@ -1,0 +1,116 @@
+package be.assistent.app;
+
+import android.app.KeyguardManager;
+import android.content.ActivityNotFoundException;
+import android.content.Context;
+import android.content.Intent;
+import android.location.Location;
+import android.net.Uri;
+import android.provider.Settings;
+import java.io.IOException;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+/**
+ * Wat de assistent bij een antwoord aan deze telefoon kan vragen. Alleen deze vaste lijst; iets anders gebeurt niet.
+ * Bellen doet de app nooit zelf: ze zet het nummer klaar en jij tikt op bellen.
+ */
+final class Opdracht {
+    static final String KAN = "timer navigeer bel locatie";
+    private final Context c;
+    private final Server server;
+    private Intent klaar, anders;
+    private String titel = "";
+
+    Opdracht(Context c, Server server) { this.c = c; this.server = server; }
+
+    /** Doet een opdracht, of zet ze klaar tot start(). Geeft de tekst die het antwoord vervangt, of "". Niet op de hoofddraad. */
+    String doe(JSONObject o) {
+        try {
+            switch (o.optString("soort")) {
+                case "timer": Klok.zet(c, o.getInt("id"), o.getInt("seconden"), o.optString("naam")); return "";
+                case "timer_weg": Klok.stop(c, o.getInt("id")); return "";
+                case "navigeer": return navigeer(o.getString("adres"));
+                case "bel": return bel(o);
+                case "locatie": return locatie(o);
+                default: return "";
+            }
+        } catch (JSONException | IOException e) { return ""; }
+    }
+
+    /** Alle opdrachten van een antwoord. */
+    String doeAlles(JSONArray alle) {
+        String uit = "";
+        for (int i = 0; alle != null && i < alle.length(); i++) {
+            JSONObject o = alle.optJSONObject(i);
+            String t = o == null ? "" : doe(o);
+            if (!t.isEmpty()) uit = t;
+        }
+        return uit;
+    }
+
+    boolean wacht() { return klaar != null; }
+
+    /** Mag er nu een ander scherm open? Vanuit de achtergrond laat Android dat niet toe, tenzij "Weergeven over andere apps" aanstaat. */
+    private boolean magOpenen() {
+        return (App.zichtbaar() || Settings.canDrawOverlays(c)) && !c.getSystemService(KeyguardManager.class).isKeyguardLocked();
+    }
+
+    /** Wat je erbij moet horen als er eerst een tik nodig is. */
+    String hint() { return klaar == null || magOpenen() ? "" : " Tik op de melding op je telefoon."; }
+
+    /** Opent wat klaarstaat: de navigatie of de telefoon. */
+    void start() {
+        Intent i = klaar, tweede = anders;
+        klaar = anders = null;
+        if (i == null) return;
+        if (!magOpenen()) { Meldingen.open(c, titel, i); return; }
+        try { c.startActivity(i); }
+        catch (ActivityNotFoundException e) {
+            try { if (tweede != null) c.startActivity(tweede); } catch (ActivityNotFoundException f) { /* geen kaarten-app */ }
+        }
+    }
+
+    private void zetKlaar(String t, Intent i, Intent uitwijk) {
+        titel = t;
+        klaar = i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        anders = uitwijk == null ? null : uitwijk.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+    }
+
+    private String navigeer(String adres) {
+        if (adres.trim().isEmpty()) return "";
+        zetKlaar("Start de navigatie", new Intent(Intent.ACTION_VIEW, Uri.parse("google.navigation:q=" + Uri.encode(adres) + "&mode=d")),
+                new Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=" + Uri.encode(adres))));
+        return "";
+    }
+
+    private String bel(JSONObject o) throws JSONException, IOException {
+        String nummer = o.optString("nummer"), tekst;
+        if (nummer.isEmpty()) {
+            if (!Contacten.aan(c)) tekst = "Ik mag nog niet in je contacten kijken. Open de instellingen van de app en zet \"Nummers opzoeken om te bellen\" aan.";
+            else {
+                Contacten.Keuze k = Contacten.zoek(Contacten.lijst(c), o.getString("naam"));
+                tekst = k.tekst;
+                nummer = k.nummer;
+            }
+        } else tekst = "";
+        if (Contacten.isNummer(nummer)) zetKlaar("Bel nu", new Intent(Intent.ACTION_DIAL, Uri.fromParts("tel", nummer, null)), null);
+        if (tekst.isEmpty()) return "";
+        return klaar(o, new JSONObject().put("tekst", tekst), tekst);
+    }
+
+    private String locatie(JSONObject o) throws JSONException, IOException {
+        Location l = Vertrek.magLocatie(c) ? Vertrek.meet(c) : null;
+        JSONObject v = new JSONObject();
+        if (l != null) v.put("lat", l.getLatitude()).put("lon", l.getLongitude());
+        return klaar(o, v, "");
+    }
+
+    private String klaar(JSONObject o, JSONObject v, String anders) throws JSONException {
+        try {
+            String t = server.json("/api/opdracht-klaar", v.put("nr", o.getString("nr")), 60_000).optString("tekst");
+            return t.isEmpty() ? anders : t;
+        } catch (IOException e) { return anders; }
+    }
+}

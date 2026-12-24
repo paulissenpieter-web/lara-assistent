@@ -25,20 +25,32 @@ final class Keuzes {
     String naam() { return p.getString("naam", "Lara"); }
     void zetNaam(String n) { if (!n.isEmpty() && n.length() <= 40) p.edit().putString("naam", n).apply(); }
 
-    String trigger() { String t = Tekst.trigger(p.getString("trigger", "")); return t.isEmpty() ? "hallo lara" : t; }
-    void zetTrigger(String t) { p.edit().putString("trigger", t).apply(); }
+    // Aurora is de privémodus: alles wordt op de telefoon verwerkt. Barbara is het gewone gesprek, online.
+    static final String AURORA = "aurora", BARBARA = "barbara";
+    static boolean kent(String wie) { return AURORA.equals(wie) || BARBARA.equals(wie); }
+
+    String naam(String wie) { return p.getString("naam_" + wie, wie.equals(BARBARA) ? "Barbara" : "Aurora"); }
+    void zetNaam(String wie, String n) { if (!n.isEmpty() && n.length() <= 40) p.edit().putString("naam_" + wie, n).apply(); }
+
+    String trigger(String wie) { String t = Tekst.trigger(p.getString("trigger_" + wie, "")); return t.isEmpty() ? "hallo " + wie : t; }
+    void zetTrigger(String wie, String t) { p.edit().putString("trigger_" + wie, t).apply(); }
+    /** Voor een melding: "hallo aurora" of "hallo barbara". */
+    String triggers() { return "\"" + trigger(AURORA) + "\" of \"" + trigger(BARBARA) + "\""; }
 
     boolean thuis() { return p.getBoolean("thuis", false); }
     void zetThuis(boolean aan) { p.edit().putBoolean("thuis", aan).apply(); }
     boolean vlot() { return p.getBoolean("vlot", false); }
     void zetVlot(boolean aan) { p.edit().putBoolean("vlot", aan).apply(); }
+    /** Met wie een gesprek begint als je zelf niet koos. */
+    String belWie() { return vlot() ? BARBARA : AURORA; }
 
     String auto() { return p.getString("auto", ""); }
     String autoNaam() { return p.getString("auto_naam", ""); }
     void zetAuto(String adres, String naam) { p.edit().putString("auto", adres).putString("auto_naam", naam).apply(); }
 
-    String stem() { return p.getString("stem", ""); }
-    void zetStem(String s) { p.edit().putString("stem", s).apply(); }
+    /** Koos je nog geen aparte stem, dan blijft het de stem die je al had. */
+    String stem(String wie) { return p.getString("stem_" + wie, p.getString("stem", "")); }
+    void zetStem(String wie, String s) { p.edit().putString("stem_" + wie, s).apply(); }
 
     // Op tijd vertrekken
     boolean vertrek() { return p.getBoolean("vertrek", false); }
@@ -72,6 +84,12 @@ final class Keuzes {
     /** Welke afspraak van de assistent welk nummer kreeg in de agenda van Android. */
     String gemaakt(String id) { return p.getString("gemaakt_" + id, ""); }
     void zetGemaakt(String id, String nummer) { p.edit().putString("gemaakt_" + id, nummer).commit(); }
+
+    // Bellen en timers
+    boolean contacten() { return p.getBoolean("contacten", false); }
+    void zetContacten(boolean aan) { p.edit().putBoolean("contacten", aan).apply(); }
+    String timers() { return p.getString("timers", "[]"); }
+    void zetTimers(String s) { p.edit().putString("timers", s).commit(); }
 
     boolean zelfBijwerken() { return p.getBoolean("bijwerken", true); }
     void zetZelfBijwerken(boolean aan) { p.edit().putBoolean("bijwerken", aan).apply(); }

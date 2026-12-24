@@ -23,6 +23,8 @@
     <!-- Afspraken die je met je stem maakt in je agenda zetten, alleen als je het aanzet. -->
     <uses-permission android:name="android.permission.READ_CALENDAR" />
     <uses-permission android:name="android.permission.WRITE_CALENDAR" />
+    <!-- Een nummer opzoeken voor "bel deze klant", alleen als je het aanzet. De app belt nooit zelf. -->
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
     <uses-feature android:name="android.hardware.location" android:required="false" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
     <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
@@ -71,6 +73,7 @@
         </receiver>
         <service android:name=".VertrekTaak" android:exported="false" android:permission="android.permission.BIND_JOB_SERVICE" />
         <service android:name=".AgendaTaak" android:exported="false" android:permission="android.permission.BIND_JOB_SERVICE" />
+        <receiver android:name=".KlokOntvanger" android:exported="false" />
         <receiver android:name=".VertrekOntvanger" android:exported="false" />
         <receiver android:name=".InstallatieOntvanger" android:exported="false" />
     </application>

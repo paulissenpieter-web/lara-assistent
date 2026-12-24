@@ -35,6 +35,24 @@ final class Meldingen {
                 .setVisibility(Notification.VISIBILITY_PRIVATE).setPublicVersion(kort).setContentIntent(tik).setAutoCancel(true));
     }
 
+    /** Een ander scherm openen vraagt een tik als de app niet openstaat. */
+    static void open(Context c, String titel, Intent wat) {
+        PendingIntent tik = PendingIntent.getActivity(c, 40, wat, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        toon(c, App.NR_OPEN, new Notification.Builder(c, App.VRAAG).setContentTitle(titel).setContentText("Tik om te openen")
+                .setTimeoutAfter(10 * 60_000L).setContentIntent(tik).setAutoCancel(true));
+    }
+
+    /** Blijft rinkelen tot je stopt, hoogstens een minuut. */
+    static void timer(Context c, int id, String naam, String duur) {
+        PendingIntent stop = Klok.tik(c, Klok.STOP, id);
+        Notification n = new Notification.Builder(c, App.TIMER).setSmallIcon(R.drawable.melding).setContentTitle(naam.isEmpty() ? "Je timer is af" : "Timer " + naam + " is af")
+                .setContentText(duur + (duur.startsWith("1 ") && !duur.contains(" en ") ? " is om" : " zijn om")).setCategory(Notification.CATEGORY_ALARM).setTimeoutAfter(60_000).setAutoCancel(true)
+                .setContentIntent(stop).addAction(new Notification.Action.Builder(null, "Stop", stop).build()).build();
+        n.flags |= Notification.FLAG_INSISTENT;
+        c.getSystemService(NotificationManager.class).notify("timer", id, n);
+    }
+    static void timerWeg(Context c, int id) { c.getSystemService(NotificationManager.class).cancel("timer", id); }
+
     private static void toon(Context c, int nr, Notification.Builder b) {
         c.getSystemService(NotificationManager.class).notify(nr, b.setSmallIcon(R.drawable.melding).build());
     }

@@ -16,7 +16,9 @@ import android.widget.TextView;
 /** Het scherm tijdens het bellen. Het gesprek zelf loopt in GesprekDienst en gaat door als dit scherm weg is. */
 public class BelActivity extends Activity {
     private final Handler klok = new Handler(Looper.getMainLooper());
-    private TextView stand, ik, zij;
+    private TextView naam, stand, ik, zij;
+    private Keuzes keuzes;
+    private String met;
     private boolean begonnen;
     private long gestart;
 
@@ -29,7 +31,10 @@ public class BelActivity extends Activity {
         rol.addView(k);
         Scherm.binnenRanden(rol);
         setContentView(rol);
-        Scherm.tekst(k, new Keuzes(this).naam(), 32).setGravity(Gravity.CENTER);
+        keuzes = new Keuzes(this);
+        kiesWie(getIntent());
+        naam = Scherm.tekst(k, keuzes.naam(met), 32);
+        naam.setGravity(Gravity.CENTER);
         stand = Scherm.tekst(k, "Verbinden…", 18);
         stand.setGravity(Gravity.CENTER);
         ik = Scherm.tekst(k, "", 16);
@@ -41,6 +46,11 @@ public class BelActivity extends Activity {
         ((LinearLayout.LayoutParams) op.getLayoutParams()).topMargin = Scherm.dp(op, 32);
         op.setMinHeight(Scherm.dp(op, 72));
         begonnen = b != null && b.getBoolean("begonnen");
+    }
+
+    private void kiesWie(android.content.Intent i) {
+        String w = i == null ? null : i.getStringExtra("wie");
+        met = Keuzes.kent(w) ? w : keuzes.belWie();
     }
 
     @Override protected void onSaveInstanceState(Bundle b) { super.onSaveInstanceState(b); b.putBoolean("begonnen", begonnen); }
@@ -55,11 +65,11 @@ public class BelActivity extends Activity {
         klok.post(ververs);
     }
 
-    @Override protected void onNewIntent(android.content.Intent i) { super.onNewIntent(i); if (!GesprekDienst.isAanHetBellen()) begonnen = false; }
+    @Override protected void onNewIntent(android.content.Intent i) { super.onNewIntent(i); if (!GesprekDienst.isAanHetBellen()) { kiesWie(i); begonnen = false; } }
 
     private void begin() {
         gestart = System.currentTimeMillis();
-        if (!GesprekDienst.isAanHetBellen()) GesprekDienst.start(this, GesprekDienst.BEL);
+        if (!GesprekDienst.isAanHetBellen()) GesprekDienst.start(this, GesprekDienst.BEL, met);
     }
 
     @Override public void onRequestPermissionsResult(int nr, String[] w, int[] u) {
@@ -71,6 +81,7 @@ public class BelActivity extends Activity {
     private final Runnable ververs = new Runnable() {
         @Override public void run() {
             if (GesprekDienst.isAanHetBellen()) {
+                naam.setText(keuzes.naam(GesprekDienst.wie));
                 stand.setText(GesprekDienst.toestand);
                 ik.setText(GesprekDienst.gezegd);
                 zij.setText(GesprekDienst.antwoord);

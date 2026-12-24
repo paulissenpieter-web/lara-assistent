@@ -172,7 +172,7 @@ public class HoofdActivity extends Activity {
 
     void naarPagina(String json) { runOnUiThread(() -> { if (!isDestroyed() && vertrouwd) web.evaluateJavascript("window.vanApp && vanApp(" + json + ")", null); }); }
     void instellingen() { startActivity(new Intent(this, InstellingenActivity.class)); }
-    void bel() { brug.stopAlles(); startActivity(new Intent(this, BelActivity.class)); }
+    void bel(String wie) { brug.stopAlles(); startActivity(new Intent(this, BelActivity.class).putExtra("wie", wie)); }
 
     private void download(String link, String inhoud, String soort) {
         if (!Adres.hoortBij(link, basis)) return;

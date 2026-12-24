@@ -132,7 +132,7 @@ final class Vertrek {
 
     /** Meet één keer, hoogstens 25 seconden. Null als het niet lukt. */
     @SuppressLint("MissingPermission")
-    private static Location meet(Context c) {
+    static Location meet(Context c) {
         LocationManager m = c.getSystemService(LocationManager.class);
         Location beste = null;
         for (String bron : new String[]{LocationManager.FUSED_PROVIDER, LocationManager.NETWORK_PROVIDER, LocationManager.GPS_PROVIDER}) {

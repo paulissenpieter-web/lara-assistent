@@ -21,6 +21,7 @@ final class Spreker {
     private final Keuzes keuzes;
     private volatile boolean gelukt;
     private volatile String laatste = "";
+    private volatile String wie = Keuzes.AURORA;
     private volatile boolean spreekt;
     private volatile Runnable naAfloop;
     private boolean open;      // er kunnen nog zinnen bijkomen
@@ -38,6 +39,9 @@ final class Spreker {
             @Override public void onStop(String id, boolean onderbroken) { einde(id); }
         });
     }
+
+    /** Met de stem van wie het volgende antwoord klinkt. */
+    void wordt(String w) { if (Keuzes.kent(w)) wie = w; }
 
     private void einde(String id) {
         Runnable r;
@@ -87,7 +91,7 @@ final class Spreker {
         List<Voice> er = stemmen();
         if (er.isEmpty()) return "Er staat nog geen Nederlandse stem op dit toestel. Installeer er een in de instellingen van Android, bij Tekst-naar-spraak.";
         Voice stem = er.get(0);
-        for (Voice s : er) if (s.getName().equals(keuzes.stem())) stem = s;
+        for (Voice s : er) if (s.getName().equals(keuzes.stem(wie))) stem = s;
         stop();
         tts.setVoice(stem);
         tts.setAudioAttributes(new AudioAttributes.Builder()

@@ -2,6 +2,7 @@ package be.assistent.app;
 
 import android.content.Context;
 import android.webkit.CookieManager;
+import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -20,6 +21,9 @@ final class Server {
 
     static final class Antwoord {
         final String tekst; final boolean gestopt, werk;
+        String wie = "", modus = "";  // wie er antwoordt, en met wie je daarna verder praat
+        JSONArray opdrachten;
+        Opdracht opdracht;  // wat er na het voorlezen opengaat
         Antwoord(String tekst, boolean gestopt, boolean werk) { this.tekst = tekst; this.gestopt = gestopt; this.werk = werk; }
         /** Gaat dit antwoord over een afspraak die de app nu moet opslaan of schrappen? */
         boolean overAgenda() { return werk && (tekst.startsWith("Ik zet ze in je agenda") || tekst.startsWith("Ik haal ")); }
@@ -40,6 +44,8 @@ final class Server {
                 if (!s.has("versie")) continue;
                 String naam = s.optString("naam", "");
                 if (!naam.isEmpty()) keuzes.zetNaam(naam);
+                JSONObject namen = s.optJSONObject("namen");
+                for (String wie : new String[]{Keuzes.AURORA, Keuzes.BARBARA}) if (namen != null) keuzes.zetNaam(wie, namen.optString(wie, ""));
                 return basis = a;
             } catch (IOException e) { /* volgende proberen */ }
         }
@@ -81,16 +87,22 @@ final class Server {
         return new Verstaan(r.optString("tekst").trim(), r.optBoolean("klaar"), "cloud".equals(r.optString("via")));
     }
 
-    Antwoord zeg(String tekst, String nummer, boolean vlot) throws IOException {
+    Antwoord zeg(String tekst, String nummer, String wie, boolean vlot) throws IOException {
         try {
-            JSONObject v = new JSONObject().put("tekst", tekst).put("gesprek", HOME).put("nummer", nummer).put("model", vlot ? "cloud" : "auto");
+            JSONObject v = new JSONObject().put("tekst", tekst).put("gesprek", HOME).put("nummer", nummer).put("wie", wie)
+                    .put("model", Keuzes.AURORA.equals(wie) ? "lokaal" : vlot ? "cloud" : "auto")  // voor een assistent van voor versie 24
+                    .put("kan", new JSONArray(List.of(Opdracht.KAN.split(" "))));
             // Geen tweede poging: het bericht kan al aangekomen zijn en iets op de lijst gezet hebben.
             JSONObject r = vraag(basis(), "POST", "/api/bericht", "application/json", v.toString().getBytes(StandardCharsets.UTF_8), 300_000, false, null);
             if (!r.optString("fout").isEmpty()) throw new Fout(r.optString("fout"));
             JSONObject a = r.optJSONObject("antwoord");
             if (a == null) throw new Fout("Ik kreeg geen antwoord.");
             String melding = a.isNull("melding") ? "" : a.optString("melding");
-            return new Antwoord(a.optString("tekst") + (melding.isEmpty() ? "" : "\n" + melding), "gestopt".equals(a.optString("bron")), r.optInt("app_werk") > 0);
+            Antwoord uit = new Antwoord(a.optString("tekst") + (melding.isEmpty() ? "" : "\n" + melding), "gestopt".equals(a.optString("bron")), r.optInt("app_werk") > 0);
+            uit.opdrachten = a.optJSONArray("opdrachten");
+            uit.wie = a.optString("wie");
+            uit.modus = r.optString("modus");
+            return uit;
         } catch (org.json.JSONException e) {
             throw new Fout("Het antwoord was onleesbaar.");
         }

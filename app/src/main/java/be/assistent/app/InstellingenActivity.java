@@ -26,13 +26,13 @@ import java.util.List;
 
 /** Instellingen van dit toestel. Dient ook als eerste scherm en als veilige stand na herhaalde fouten. */
 public class InstellingenActivity extends Activity {
-    private static final int MIC_THUIS = 1, AUTO = 2, ALGEMEEN = 3, LOCATIE = 4, ALTIJD = 5, AGENDA = 6;
+    private static final int MIC_THUIS = 1, AUTO = 2, ALGEMEEN = 3, LOCATIE = 4, ALTIJD = 5, AGENDA = 6, CONTACTEN = 7;
     private Keuzes k;
     private Spreker spreker;
-    private EditText adres1, adres2, trigger;
+    private EditText adres1, adres2, trigger, trigger2;
     private TextView updateStand, vertrekStand, agendaStand;
     private Button auto;
-    private Switch thuis, vertrek, agenda;
+    private Switch thuis, vertrek, agenda, contacten;
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -59,25 +59,33 @@ public class InstellingenActivity extends Activity {
         Scherm.knop(l, eerste ? "Verbinden" : "Adres bewaren", this::bewaarAdres);
         if (eerste) return;
 
+        String aurora = k.naam(Keuzes.AURORA), barbara = k.naam(Keuzes.BARBARA);
         Scherm.kop(l, "Stem");
-        Scherm.knop(l, "Kies en beluister een stem", this::kiesStem);
+        Scherm.tekst(l, "Kies twee verschillende stemmen, dan hoor je meteen wie er antwoordt.", 14);
+        Scherm.knop(l, "Stem van " + aurora + " (privé)", () -> kiesStem(Keuzes.AURORA));
+        Scherm.knop(l, "Stem van " + barbara + " (online)", () -> kiesStem(Keuzes.BARBARA));
 
         Scherm.kop(l, "Bellen");
-        schakel(l, "Vlot bellen via Groq", k.vlot(), aan -> k.zetVlot(aan));
-        Scherm.tekst(l, "Aan: tijdens het bellen gaan je stemopname en je vragen naar Groq (VS), hoogstens 100 opnames per dag. Uit: je vragen gaan zoals gewoonlijk. Of je stem dan nog via Groq omgezet wordt, kies je bij Instellingen van je assistent zelf. Een verslag inspreken na \"nieuw verslag\" blijft altijd op je telefoon, behalve als je alles in één zin zegt.", 14);
+        schakel(l, "Begin met " + barbara, k.vlot(), aan -> k.zetVlot(aan));
+        Scherm.tekst(l, "Uit: bellen begint met " + aurora + ", en je vragen blijven op je telefoon. Aan: bellen begint met " + barbara + ", en je vragen gaan naar Groq (VS). Haar vraag je gewone dingen; je agenda en andere gegevens ziet ze niet. Wisselen kan altijd: zeg tijdens het bellen \"hallo " + aurora + "\" of \"hallo " + barbara + "\". Je stem omzetten naar tekst gebeurt zoals je bij Instellingen van je assistent koos.", 14);
 
-        Scherm.kop(l, "Triggerwoord");
-        Scherm.tekst(l, "Neem twee of meer gewone Nederlandse woorden, zoals \"hallo lara\". Een te kort woord geeft valse starts.", 14);
-        trigger = invoer(l, "hallo lara", k.trigger(), false);
-        Scherm.knop(l, "Triggerwoord bewaren", () -> {
-            String t = Tekst.trigger(trigger.getText().toString());
-            if (t.replace(" ", "").length() < 6) { toon("Kies iets langers, dat geeft minder valse starts."); return; }
-            k.zetTrigger(t); trigger.setText(t);
+        Scherm.kop(l, "Triggerwoorden");
+        Scherm.tekst(l, "Neem telkens twee of meer gewone Nederlandse woorden, zoals \"hallo aurora\". Een te kort woord geeft valse starts.", 14);
+        Scherm.tekst(l, aurora + ", privé op je telefoon", 14);
+        trigger = invoer(l, "hallo aurora", k.trigger(Keuzes.AURORA), false);
+        Scherm.tekst(l, barbara + ", gewoon gesprek online", 14);
+        trigger2 = invoer(l, "hallo barbara", k.trigger(Keuzes.BARBARA), false);
+        Scherm.knop(l, "Triggerwoorden bewaren", () -> {
+            String t = Tekst.trigger(trigger.getText().toString()), t2 = Tekst.trigger(trigger2.getText().toString());
+            if (Math.min(t.replace(" ", "").length(), t2.replace(" ", "").length()) < 6) { toon("Kies iets langers, dat geeft minder valse starts."); return; }
+            if (Tekst.lijktOp(t, t2)) { toon("Die twee lijken te veel op elkaar. Kies woorden die duidelijk anders klinken."); return; }
+            k.zetTrigger(Keuzes.AURORA, t); trigger.setText(t);
+            k.zetTrigger(Keuzes.BARBARA, t2); trigger2.setText(t2);
             GesprekDienst.stopLuisteren();
             toon("Bewaard. Zet het luisteren opnieuw aan.");
         });
         thuis = schakel(l, "Altijd luisteren op dit toestel (thuis)", k.thuis(), aan -> { if (aan) vraagMic(MIC_THUIS); else { k.zetThuis(false); GesprekDienst.stopLuisteren(); } });
-        Scherm.tekst(l, "Bedoeld voor de OnePlus 10 Pro aan de lader. Alles blijft op het toestel tot je het triggerwoord zegt.", 14);
+        Scherm.tekst(l, "Bedoeld voor de OnePlus 10 Pro aan de lader. Alles blijft op het toestel tot je een triggerwoord zegt.", 14);
         Scherm.knop(l, "Vanzelf hervatten na herstart of update", () ->
                 startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()))));
         Scherm.tekst(l, "Zet daar \"Weergeven over andere apps\" aan. Anders krijg je een melding waar je op moet tikken.", 14);
@@ -86,7 +94,7 @@ public class InstellingenActivity extends Activity {
         auto = Scherm.knop(l, "", this::kiesAuto);
         toonAuto();
         Scherm.tekst(l, "Zodra je telefoon met je auto verbindt, krijg je een melding. Eén tik en ik luister tot je uitstapt.", 14);
-        Scherm.knop(l, "Nu luisteren naar het triggerwoord", () -> { if (magMic()) GesprekDienst.start(this, GesprekDienst.LUISTER); else vraagMic(ALGEMEEN); });
+        Scherm.knop(l, "Nu luisteren naar de triggerwoorden", () -> { if (magMic()) GesprekDienst.start(this, GesprekDienst.LUISTER); else vraagMic(ALGEMEEN); });
 
         Scherm.kop(l, "Op tijd vertrekken");
         vertrek = schakel(l, "Waarschuw me op dit toestel", k.vertrek(), aan -> { if (!aan) { Vertrek.zetAan(this, false); toonVertrek(); } else if (!k.vertrek()) vraagLocatie(); });
@@ -101,6 +109,14 @@ public class InstellingenActivity extends Activity {
         });
         Scherm.tekst(l, "Voor de telefoon met je Google- of Outlook-agenda. Zeg \"nieuwe afspraak\" tegen je assistent; na je ja zet de app ze in de agenda die je kiest. De app geeft je assistent alleen de namen van je agenda's door, en wijzigt niets wat ze niet zelf maakte.", 14);
         agendaStand = Scherm.tekst(l, "", 14);
+
+        Scherm.kop(l, "Bellen naar klanten");
+        contacten = schakel(l, "Nummers opzoeken om te bellen", Contacten.aan(this), aan -> {
+            if (!aan) k.zetContacten(false);
+            else if (Contacten.mag(this)) k.zetContacten(true);
+            else requestPermissions(new String[]{Manifest.permission.READ_CONTACTS}, CONTACTEN);
+        });
+        Scherm.tekst(l, "Zeg \"bel deze klant\" of \"bel\" met een naam. De app zoekt het nummer in je contacten en zet het klaar; jij tikt op bellen. Je contactenlijst blijft op deze telefoon. Alleen de naam die ik vind, komt in je gesprek te staan.", 14);
 
         Scherm.kop(l, "Updates");
         Scherm.tekst(l, "Versie " + BuildConfig.VERSION_NAME, 16);
@@ -155,7 +171,7 @@ public class InstellingenActivity extends Activity {
 
     // --- Stem ---
 
-    private void kiesStem() {
+    private void kiesStem(String wie) {
         if (spreker == null) spreker = new Spreker(this);
         new Thread(() -> {
             List<Voice> er = spreker.stemmen();
@@ -171,11 +187,12 @@ public class InstellingenActivity extends Activity {
                 for (int i = 0; i < namen.length; i++) {
                     boolean be = er.get(i).getLocale().getCountry().startsWith("BE");
                     namen[i] = "Stem " + (i + 1) + (be ? " (Vlaams)" : " (Nederlands)");
-                    if (er.get(i).getName().equals(k.stem())) nu = i;
+                    if (er.get(i).getName().equals(k.stem(wie))) nu = i;
                 }
                 new AlertDialog.Builder(this).setTitle("Tik om te beluisteren").setSingleChoiceItems(namen, nu, (d, i) -> {
-                    k.zetStem(er.get(i).getName());
-                    new Thread(() -> spreker.zeg("Hallo, ik ben " + k.naam() + ". Morgen heb je om 9 uur een afspraak.", false, null)).start();
+                    k.zetStem(wie, er.get(i).getName());
+                    spreker.wordt(wie);
+                    new Thread(() -> spreker.zeg("Hallo, ik ben " + k.naam(wie) + ". Morgen heb je om 9 uur een afspraak.", false, null)).start();
                 }).setPositiveButton("Klaar", null).show();
             });
         }).start();
@@ -267,6 +284,9 @@ public class InstellingenActivity extends Activity {
         } else if (nr == AGENDA) {
             if (Agenda.mag(this)) zetAgenda(true);
             else { agenda.setChecked(false); toon("Zonder die toestemming kan ik niets in je agenda zetten."); }
+        } else if (nr == CONTACTEN) {
+            if (Contacten.mag(this)) k.zetContacten(true);
+            else { contacten.setChecked(false); toon("Zonder die toestemming kan ik geen nummers opzoeken."); }
         } else if (nr == AUTO) {
             if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED && magMic()) kiesAuto();
             else toon("Zonder die toestemmingen werkt de auto-modus niet.");

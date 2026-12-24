@@ -13,20 +13,24 @@ import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 
-/** Luistert naar het triggerwoord, volledig op het toestel. Kent enkel dat woord en "iets anders". */
+/** Luistert naar de triggerwoorden, volledig op het toestel. Kent enkel die woorden, enkele begroetingen die erop lijken en "iets anders". */
 final class Trigger implements AutoCloseable {
     private static final double ZEKER = .7;
+    // Zonder deze begroetingen houdt de herkenner "hallo papa" of "hallo Lara" voor het woord dat er het best op lijkt.
+    private static final String[] LIJKT_OP = {"", "lara", "laura", "klara", "papa", "mama", "oma", "opa", "allemaal", "daar"};
     private static final String MODEL_VERSIE = "nl-0.22";
     private final Model model;
     private final Recognizer oor;
-    private final String[] woorden;
+    private final String[][] woorden;
+    private int welk;
     private double gevoed, begin, einde;  // milliseconden sinds het laden; Vosk telt ook door over de zinnen heen
 
-    Trigger(Context c, String zin) throws IOException {
-        woorden = zin.split(" ");
+    Trigger(Context c, String... zinnen) throws IOException {
+        woorden = new String[zinnen.length][];
+        for (int i = 0; i < zinnen.length; i++) woorden[i] = zinnen[i].split(" ");
         model = new Model(pakUit(c).getPath());
         try {
-            oor = new Recognizer(model, Wav.HZ, new JSONArray().put(zin).put("[unk]").toString());
+            oor = new Recognizer(model, Wav.HZ, new JSONArray(woordenlijst(zinnen)).toString());
         } catch (IOException | RuntimeException e) {
             model.close();
             throw e;
@@ -34,7 +38,18 @@ final class Trigger implements AutoCloseable {
         oor.setWords(true);
     }
 
-    /** Waar zodra het triggerwoord in dit stukje afgerond is. */
+    /** Alles wat de herkenner mag horen. */
+    static java.util.List<String> woordenlijst(String... zinnen) {
+        java.util.Set<String> uit = new java.util.LinkedHashSet<>(java.util.List.of(zinnen));
+        for (String z : zinnen) if (z.contains(" ")) for (String l : LIJKT_OP) uit.add((z.substring(0, z.indexOf(' ')) + " " + l).trim());
+        uit.add("[unk]");
+        return new java.util.ArrayList<>(uit);
+    }
+
+    /** Welk triggerwoord je laatst zei: de plaats in de lijst van de constructor. */
+    int welk() { return welk; }
+
+    /** Waar zodra een triggerwoord in dit stukje afgerond is. */
     boolean hoor(short[] s) {
         gevoed += Opname.ms(s);
         return oor.acceptWaveForm(s, s.length) && raak(oor.getResult());
@@ -44,9 +59,13 @@ final class Trigger implements AutoCloseable {
     boolean rondAf() { boolean ja = raak(oor.getFinalResult()); oor.reset(); return ja; }
 
     private boolean raak(String json) {
-        double[] t = plek(json, woorden);
-        if (t == null) return false;
-        begin = t[0]; einde = t[1];
+        double[] laatst = null;
+        for (int i = 0; i < woorden.length; i++) {
+            double[] t = plek(json, woorden[i]);
+            if (t != null && (laatst == null || t[1] > laatst[1])) { laatst = t; welk = i; }
+        }
+        if (laatst == null) return false;
+        begin = laatst[0]; einde = laatst[1];
         return true;
     }
 

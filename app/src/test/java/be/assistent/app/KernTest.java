@@ -52,6 +52,23 @@ public class KernTest {
         assertEquals(0, stem.stemIn(stukken, 15 * 32), 1);
     }
 
+    @Test public void tweeTriggerwoorden() {
+        String a = "hallo aurora", b = "hallo barbara";
+        assertFalse(Tekst.lijktOp(a, b));
+        assertTrue(Tekst.lijktOp("hallo lara", "hallo klara"));
+        // Barbara gehoord, maar opgeschreven staat er Aurora: dan blijft het privé.
+        for (String ja : new String[]{"Hallo Aurora, wat staat er morgen?", "Hallo Orora wat staat er morgen", "Halo Aurora. Nieuwe afspraak"}) assertTrue(ja, Tekst.tochAurora(ja, a, b));
+        for (String nee : new String[]{"Hallo Barbara, vertel een mop", "Hallo Barbera vertel een mop", "vertel een mop", "Hallo", ""}) assertFalse(nee, Tekst.tochAurora(nee, a, b));
+        assertEquals("vertel een mop", Tekst.naTrigger("Hallo Barbera, vertel een mop", b));
+        assertEquals("wat staat er morgen", Tekst.naTrigger("Hallo Orora wat staat er morgen", a));
+        assertTrue(Tekst.isAfscheid("Tot straks Aurora!", "Aurora", "Barbara"));
+        assertFalse(Tekst.isAfscheid("Tot straks Aurora en zet melk op de lijst", "Aurora", "Barbara"));
+        List<String> w = Trigger.woordenlijst(a, b);
+        assertTrue(w.containsAll(List.of(a, b, "hallo", "hallo papa", "[unk]")));
+        assertEquals(w.size(), new HashSet<>(w).size());
+        assertEquals(1, Collections.frequency(Trigger.woordenlijst("hallo lara", b), "hallo lara"));
+    }
+
     @Test public void afspraakTijd() {
         java.time.ZoneId brussel = java.time.ZoneId.of("Europe/Brussels");
         assertEquals(java.time.Instant.parse("2026-12-29T13:00:00Z").toEpochMilli(), Tekst.moment("2026-12-29 14:00", false, brussel));
@@ -165,5 +182,33 @@ public class KernTest {
         speel(g, v, n); assertEquals(Arrays.asList("stuur", "verder", "stuur"), log); assertTrue(n[0] > 170);
         log.clear(); n[0] = 0;
         speel(g, null, n); assertTrue(n[0] > 170);
+    }
+
+    private static List<Contacten.Mens> mensen(String... namen) {
+        List<Contacten.Mens> uit = new java.util.ArrayList<>();
+        for (int i = 0; i < namen.length; i++) uit.add(new Contacten.Mens(namen[i], "047000000" + i));
+        return uit;
+    }
+
+    @Test public void contactAlleenBijEenZekereNaam() {
+        List<Contacten.Mens> m = mensen("Jan Janssens", "Piet Peeters", "An Peeters", "Jan", "Hélène De Smet");
+        assertEquals("0470000000", Contacten.zoek(m, "Janssens").nummer);
+        assertEquals("0470000000", Contacten.zoek(m, "jan jansens").nummer);
+        assertEquals("0470000003", Contacten.zoek(m, "Jan").nummer);
+        assertEquals("0470000004", Contacten.zoek(m, "mevrouw De Smet").nummer);
+        assertEquals("0470000004", Contacten.zoek(m, "Helene").nummer);
+        assertEquals("", Contacten.zoek(m, "Peeters").nummer);
+        assertTrue(Contacten.zoek(m, "Peeters").tekst.contains("Piet Peeters of An Peeters"));
+        // Een half juiste naam wordt nooit gebeld, alleen voorgesteld.
+        assertEquals("", Contacten.zoek(m, "Jan Vermeulen").nummer);
+        assertTrue(Contacten.zoek(m, "Badkamer Janssens").tekst.contains("Bedoel je Jan Janssens"));
+        assertEquals("Ik vind Maes niet in je contacten.", Contacten.zoek(m, "Maes").tekst);
+        assertTrue(Contacten.isNummer("+32470123456"));
+        assertFalse(Contacten.isNummer("*21*0470#"));
+    }
+
+    @Test public void duurInWoorden() {
+        assertEquals("1 minuut en 30 seconden", Tekst.duur(90));
+        assertEquals("2 uur", Tekst.duur(7200));
     }
 }

@@ -15,6 +15,6 @@ public class StartOntvanger extends BroadcastReceiver {
         if (Settings.canDrawOverlays(c)) {
             // Met deze toestemming mag de app zichzelf openen, en krijgt ze de microfoon zonder tik.
             c.startActivity(new Intent(c, HoofdActivity.class).setAction(HoofdActivity.LUISTER).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-        } else Meldingen.vraagStart(c, "Tik om weer naar \"" + new Keuzes(c).trigger() + "\" te luisteren");
+        } else Meldingen.vraagStart(c, "Tik om weer naar " + new Keuzes(c).triggers() + " te luisteren");
     }
 }

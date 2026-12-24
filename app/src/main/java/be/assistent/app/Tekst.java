@@ -47,9 +47,11 @@ final class Tekst {
     }
 
     /** Alleen als de hele zin een afscheid is; "stop de oven om 5 uur" is dat niet. */
-    static boolean isAfscheid(String t) {
+    static boolean isAfscheid(String t, String... namen) {
+        StringBuilder wie = new StringBuilder("lara( croft)?");
+        for (String n : namen) if (!kaal(n).isEmpty()) wie.append("|").append(Pattern.quote(kaal(n)));
         return kaal(t).matches("(ok[eé]? )?(ophangen|hang( maar)? op|je mag ophangen|be[eë]indig( het)? gesprek|stop( maar)?( met luisteren)?"
-                + "|dat was het|dat is alles|tot straks|tot later|dag|daag|doei|slaapwel)( bedankt| dank je| lara( croft)?)*");
+                + "|dat was het|dat is alles|tot straks|tot later|dag|daag|doei|slaapwel)( bedankt| dank je| (" + wie + "))*");
     }
 
     /** "2026-12-29 14:00" als tijdstip voor Android. Een hele dag telt daar in UTC. */
@@ -65,6 +67,19 @@ final class Tekst {
         String zonder = zonderTrigger(tekst, trigger);
         if (!zonder.equals(tekst.trim())) return zonder;
         String[] woorden = zonder.split("\\s+");
+        int beste = (int) begint(woorden, trigger)[1];
+        return beste < 0 ? zonder : String.join(" ", java.util.Arrays.copyOfRange(woorden, beste, woorden.length));
+    }
+
+    /** De luisteraar hoorde Barbara, maar opgeschreven lijkt het meer op Aurora: dan houden we het privé. Omgekeerd niet. */
+    static boolean tochAurora(String tekst, String aurora, String barbara) {
+        String[] woorden = tekst.trim().split("\\s+");
+        double[] a = begint(woorden, aurora);
+        return a[1] > 0 && a[0] < begint(woorden, barbara)[0];
+    }
+
+    /** Hoe ver het begin van de zin van het triggerwoord ligt, en hoeveel woorden dat begin telt (-1: het lijkt er niet op). */
+    private static double[] begint(String[] woorden, String trigger) {
         int n = trigger.split(" ").length, beste = -1;
         double laagst = .34;
         for (int k = Math.max(1, n - 1); k <= Math.min(n + 1, woorden.length); k++) {
@@ -72,8 +87,11 @@ final class Tekst {
             double ver = afstand(begin, trigger) / (double) trigger.length();
             if (ver < laagst) { laagst = ver; beste = k; }
         }
-        return beste < 0 ? zonder : String.join(" ", java.util.Arrays.copyOfRange(woorden, beste, woorden.length));
+        return new double[]{laagst, beste};
     }
+
+    /** Te gelijkaardig om uit elkaar te houden. "hallo aurora" en "hallo barbara" verschillen net genoeg. */
+    static boolean lijktOp(String a, String b) { return afstand(a, b) < 4; }
 
     private static int afstand(String a, String b) {
         int[] rij = new int[b.length() + 1];
@@ -99,5 +117,14 @@ final class Tekst {
         for (int i = 0; i < n; i++) begin.append(i > 0 ? " " : "").append(woorden[i]);
         if (!kaal(begin.toString()).equals(trigger)) return tekst.trim();
         return String.join(" ", java.util.Arrays.copyOfRange(woorden, n, woorden.length)).trim();
+    }
+
+    /** 90 wordt "1 minuut en 30 seconden". */
+    static String duur(int s) {
+        int[] n = {s / 3600, s % 3600 / 60, s % 60};
+        String[] een = {"uur", "minuut", "seconde"}, meer = {"uur", "minuten", "seconden"};
+        StringBuilder uit = new StringBuilder();
+        for (int i = 0; i < 3; i++) if (n[i] > 0) uit.append(uit.length() > 0 ? " en " : "").append(n[i]).append(" ").append(n[i] == 1 ? een[i] : meer[i]);
+        return uit.toString();
     }
 }

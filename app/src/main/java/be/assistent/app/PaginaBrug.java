@@ -23,7 +23,9 @@ final class PaginaBrug {
     }
 
     @JavascriptInterface public String versie() { return BuildConfig.VERSION_NAME; }
-    @JavascriptInterface public void bel() { if (scherm.vertrouwd()) scherm.runOnUiThread(scherm::bel); }
+    @JavascriptInterface public void bel() { if (scherm.vertrouwd()) scherm.runOnUiThread(() -> scherm.bel(null)); }
+    /** Bellen met "aurora" of "barbara". */
+    @JavascriptInterface public void belMet(String wie) { if (scherm.vertrouwd()) scherm.runOnUiThread(() -> scherm.bel(wie)); }
     @JavascriptInterface public void instellingen() { if (scherm.vertrouwd()) scherm.runOnUiThread(scherm::instellingen); }
 
     @JavascriptInterface public void luister() { luister(""); }
@@ -73,8 +75,12 @@ final class PaginaBrug {
         }, "pagina-opname").start();
     }
 
-    @JavascriptInterface public void leesVoor(String tekst) {
+    @JavascriptInterface public void leesVoor(String tekst) { leesVoorAls(Keuzes.AURORA, tekst); }
+
+    /** Met de stem van "aurora" of "barbara". */
+    @JavascriptInterface public void leesVoorAls(String wie, String tekst) {
         if (!scherm.vertrouwd() || tekst == null) return;
+        spreker.wordt(wie);
         new Thread(() -> {
             GesprekDienst.pauze = true;  // anders reageert het triggerwoord op de eigen stem
             stuur("leest", "", 0);
@@ -84,6 +90,30 @@ final class PaginaBrug {
     }
 
     @JavascriptInterface public void stopLezen() { spreker.stop(); GesprekDienst.pauze = false; stuur("gestopt", "", 0); }
+
+    /** Wat deze app kan, zodat de assistent het juiste antwoordt. Een oudere app heeft dit niet. */
+    @JavascriptInterface public String kan() { return Opdracht.KAN; }
+
+    private volatile Opdracht klaargezet;
+
+    /** Een opdracht uit het antwoord dat net aankwam. De pagina krijgt de nieuwe tekst terug, of "". */
+    @JavascriptInterface public void opdracht(String json) {
+        if (!scherm.vertrouwd() || json == null) return;
+        new Thread(() -> {
+            Opdracht o = new Opdracht(scherm, server);
+            String t = "";
+            try { t = o.doe(new JSONObject(json)); } catch (JSONException e) { /* onbekend: niets doen */ }
+            if (o.wacht()) klaargezet = o;
+            stuur("opdracht", t, 0);
+        }, "opdracht").start();
+    }
+
+    /** Na het voorlezen: open de navigatie of de telefoon. */
+    @JavascriptInterface public void startOpdracht() {
+        Opdracht o = klaargezet;
+        klaargezet = null;
+        if (o != null && scherm.vertrouwd()) scherm.runOnUiThread(o::start);
+    }
 
     private volatile long agendaLaatst;
 
