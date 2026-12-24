@@ -74,6 +74,13 @@ final class Microfoon implements Opname.Bron {
         return s == null || s.length == 0 ? null : s;
     }
 
+    /** Android geeft een app zonder zichtbaar scherm soms alleen stilte, zonder foutmelding. */
+    boolean gedempt() {
+        if (!open) return false;
+        android.media.AudioRecordingConfiguration c = rec.getActiveRecordingConfiguration();
+        return c != null && c.isClientSilenced();
+    }
+
     void leeg() { rij.removeIf(s -> s.length > 0); }
     void sluit() { open = false; }
 }

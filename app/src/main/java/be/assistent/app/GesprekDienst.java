@@ -33,6 +33,8 @@ public class GesprekDienst extends Service {
     static final String LUISTER = "be.assistent.LUISTER", AUTO = "be.assistent.AUTO",
             STOP = "be.assistent.STOP";
     private static final int VOORAF_NEE = 160;  // 5 seconden: "nee, karnemelk" wordt pas herkend als je zin af is
+    private static final int DOOF_NA = 15;  // seconden zonder geluid van Android
+    private static final int GROET_NA = 1500;  // milliseconden stilte na de piep
     private static final int VOORAF = 40;  // stukjes van 32 ms, samen 1,3 seconde
 
     private static volatile GesprekDienst huidig;
@@ -43,6 +45,7 @@ public class GesprekDienst extends Service {
     static volatile String wie = Keuzes.AURORA;
 
     private volatile boolean luister, auto, weg;
+    private volatile boolean doof, herstart;
     private Thread werker;
     private final ExecutorService pool = Executors.newCachedThreadPool();
     private Keuzes keuzes;
@@ -53,6 +56,8 @@ public class GesprekDienst extends Service {
     private PowerManager.WakeLock wakker;
 
     static boolean luistert() { GesprekDienst d = huidig; return d != null && d.luister; }
+    /** De dienst draait, maar Android geeft haar geen geluid. */
+    static boolean isDoof() { GesprekDienst d = huidig; return d != null && d.doof; }
     static boolean isBezig() { return !gezegd.isEmpty(); }
 
     /** De pagina, zolang ze op het scherm staat. */
@@ -104,6 +109,7 @@ public class GesprekDienst extends Service {
         }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) { stopSelf(); return START_NOT_STICKY; }
         getSystemService(NotificationManager.class).cancel(App.NR_VRAAG);
+        if (doof) herstart = true;  // nu met een scherm of een tik erbij: open de microfoon opnieuw
         if (wat.equals(LUISTER)) luister = true;
         if (wat.equals(AUTO)) luister = auto = true;
         if (werker == null) {
@@ -144,6 +150,7 @@ public class GesprekDienst extends Service {
 
     private void luisterLus() throws IOException, InterruptedException {
         String aurora = keuzes.trigger(Keuzes.AURORA), barbara = keuzes.trigger(Keuzes.BARBARA), wacht = "Ik wacht op " + keuzes.triggers();
+        doof = herstart = false;
         zet("De triggerwoorden worden geladen…");
         Microfoon mic = null;
         try (Trigger trigger = new Trigger(this, aurora, barbara)) {
@@ -153,10 +160,20 @@ public class GesprekDienst extends Service {
             List<short[]> uiting = new ArrayList<>();
             double stil = 0;
             boolean actief = false;
+            int teller = 0, gedempt = 0;
             zet(wacht);
-            while (luister && !weg) {
+            while (luister && !weg && !herstart) {
                 short[] s = mic.volgende();
                 if (s == null) throw new IOException("De microfoon viel weg.");
+                if (++teller % 31 == 0) {  // elke seconde
+                    gedempt = !pauze && audio.getMode() == AudioManager.MODE_NORMAL && mic.gedempt() ? gedempt + 1 : 0;
+                    if (gedempt == 0 && doof) { doof = false; getSystemService(NotificationManager.class).cancel(App.NR_VRAAG); zet(wacht); }
+                    if (gedempt == DOOF_NA) {
+                        doof = true;
+                        zet("Ik hoor niets. Open de app even.");
+                        Meldingen.vraagStart(this, "Android geeft me geen geluid. Tik om weer naar " + keuzes.triggers() + " te luisteren");
+                    }
+                }
                 if (pauze) { actief = false; uiting.clear(); vooraf.clear(); trigger.opnieuw(); continue; }
                 double luid = Stem.niveau(s, s.length);
                 stem.hoor(luid, Microfoon.MS);
@@ -214,7 +231,18 @@ public class GesprekDienst extends Service {
                 opname = Opname.neem(mic, stem, begin, 6000, Opname.STILTE, () -> luister && !weg, () -> false, null, vroeg());
                 if (opname == null) return;
             }
+            boolean groet = opname == null;  // alleen "hallo Aurora": laat horen dat ze er is
             while (luister && !weg) {
+                if (groet) {
+                    groet = false;
+                    piep(ToneGenerator.TONE_PROP_ACK);
+                    mic.leeg();
+                    zet("Ik luister");
+                    // Praat je na de piep meteen verder, dan zwijgt ze.
+                    opname = Opname.neem(mic, stem, null, GROET_NA, Opname.STILTE, () -> luister && !weg, () -> false, null, vroeg());
+                    if (opname == null) groet(mic);
+                    if (gestopt()) return;
+                }
                 if (opname == null) {
                     piep(ToneGenerator.TONE_PROP_ACK);
                     mic.leeg();
@@ -226,6 +254,7 @@ public class GesprekDienst extends Service {
                 List<short[]> nee = beurt(mic, stem, opname, trigger, inEenAdem);
                 inEenAdem = false;
                 if (einde) return;
+                if (alleenNaam) { alleenNaam = false; groet(mic); }
                 opname = null;
                 if (nee != null) {  // "nee, karnemelk" terwijl ze praatte: dat is je volgende zin
                     zet("Ik luister");
@@ -239,9 +268,19 @@ public class GesprekDienst extends Service {
         }
     }
 
+    /** Zegt dat ze luistert, en wacht tot dat uitgesproken is. Zonder stem blijft het bij de piep. */
+    private void groet(Microfoon mic) throws InterruptedException {
+        spreker.wordt(wie);
+        zet("Ja, ik luister");
+        if (gestopt() || spreker.zeg("Ja, ik luister.", false, null) != null) return;
+        for (double ms = 0; spreker.spreekt() && !gestopt() && ms < 6000; ms += Microfoon.MS) if (mic.volgende() == null) break;
+        spreker.stop();
+        mic.leeg();
+    }
+
     // --- Een beurt: verstaan, vragen, antwoorden ---
 
-    private boolean einde;
+    private boolean einde, alleenNaam;
 
     /** Zeg je "nee" terwijl ze praat, dan geeft dit het begin van je verbetering terug. */
     private List<short[]> beurt(Microfoon mic, Stem stem, List<short[]> opname, Trigger trigger, boolean metTrigger) throws InterruptedException {
@@ -254,7 +293,8 @@ public class GesprekDienst extends Service {
             Future<Server.Verstaan> verstaan = v != null && v.lopend != null ? v.lopend : pool.submit(() -> server.versta(Wav.maak(opname), null));
             wacht(mic, null, verstaan);
             if (gestopt()) return null;
-            String tekst = wiePraat(verstaan.get().tekst.trim(), metTrigger);
+            String gehoord = verstaan.get().tekst.trim(), tekst = wiePraat(gehoord, metTrigger);
+            alleenNaam = tekst.isEmpty() && !gehoord.isEmpty();
             viaCloud = verstaan.get().cloud;
             if (tekst.isEmpty()) { gezegd = ""; return null; }
             gezegd = tekst;

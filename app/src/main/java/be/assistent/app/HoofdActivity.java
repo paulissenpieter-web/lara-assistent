@@ -140,7 +140,7 @@ public class HoofdActivity extends Activity {
         if (k.adressen().isEmpty()) { startActivity(new Intent(this, InstellingenActivity.class)); return; }
         if (!geladenVoor.equals(k.adressen().toString()) || mislukt || basis == null) laad();
         // Thuisluisteraar: nu is de app zichtbaar, dus mag de microfoon aan.
-        if (k.thuis() && !GesprekDienst.luistert() && magOpnemen()) GesprekDienst.start(this, GesprekDienst.LUISTER);
+        if (k.thuis() && (!GesprekDienst.luistert() || GesprekDienst.isDoof()) && magOpnemen()) GesprekDienst.start(this, GesprekDienst.LUISTER);
     }
 
     @Override protected void onPause() { super.onPause(); CookieManager.getInstance().flush(); }

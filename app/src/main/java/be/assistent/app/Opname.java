@@ -43,7 +43,8 @@ final class Opname {
             if (stem.stemMs() >= MIN_STEM) sprak = true;
             if (klaar.getAsBoolean()) return sprak ? stukken : null;
             if (!sprak) {
-                if (stem.tijdMs() > geenStem) return null;
+                // Begin je net op dat moment te praten, dan krijg je nog een seconde.
+                if (stem.tijdMs() > geenStem && (stem.reeksMs() == 0 || stem.tijdMs() > geenStem + 1000)) return null;
                 // Lange stilte vooraf niet meesturen: een halve seconde volstaat.
                 if (stem.stemMs() == 0) while (stukken.size() > 16) stukken.remove(0);
                 continue;
