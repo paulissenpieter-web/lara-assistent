@@ -67,7 +67,7 @@ from zoneinfo import ZoneInfo
 
 # ---------------------------------------------------------------- 1. Instellingen
 
-UITGAVE = 29  # het updateprogramma leest deze regel
+UITGAVE = 30  # het updateprogramma leest deze regel
 MAP = Path(__file__).resolve().parent
 DATABASE = Path(os.environ.get("ASSISTENT_DB", MAP / "assistent.db"))
 CLOUD_BESTAND = Path(os.environ.get("ASSISTENT_CLOUD", MAP / "cloud.json"))
@@ -9523,6 +9523,7 @@ window.vanApp = ({soort, tekst = "", waarde = 0}) => {
   else if (soort === "tekst") { if (!appKlaar) luister(true); rond({tekst}); }
   else if (soort === "zin") gezicht.appZin(tekst);
   else if (soort === "woord") gezicht.woord(waarde);
+  else if (soort === "stil") { if (!appGelezen) gezicht.klaar(); }  // de app sprak zelf, bij hallo of bellen
   else if (soort === "leest") { figuur.spreekt = true; gezicht.appLeest(); opStart?.(); opStart = null; }
   else if (soort === "gelezen") gelezen("");
   else if (soort === "opdracht") appOpdracht?.(tekst);
@@ -10245,10 +10246,12 @@ class Spraak {
     // niet elke lettergreep gaat even ver open: de eerste klinker van een woord het verst, met wat toeval
     for (const r of m.rij) { if (r.k !== woord) { woord = r.k; eerste = true; } r.kr = .84 + Math.random() * .14; if (KLINKER.has(r.v)) { if (eerste) r.kr += .2; eerste = false; } }
     this.nu = {...m, p: 0, aan: performance.now()}; }
-  woord(k) { const s = this.nu, r = s && s.rij.find(r => r.k >= k); if (r) { s.p = r.t; this.nadruk = 1; } }
+  // Sommige stemmen melden alle woorden al bij het begin. Dan zou de mond naar het einde springen en stilvallen,
+  // dus een woord dat onmogelijk al kan klinken, telt niet mee.
+  woord(k) { const s = this.nu, r = s && s.rij.find(r => r.k >= k); if (r && r.t < 600 + 2.2 * (performance.now() - s.aan)) { s.p = r.t; this.nadruk = 1; } }
   klaar() {
     const s = this.nu; if (!s) return; const echt = performance.now() - s.aan;
-    if (s.stem && s.duur > 600 && echt > 400) this.tempo = Math.min(1.8, Math.max(.55, .4 * this.tempo + .6 * s.duur / echt));  // leer hoe snel deze stem praat
+    if (s.stem && !s.weer && s.duur > 600 && echt > 400) this.tempo = Math.min(1.8, Math.max(.55, .4 * this.tempo + .6 * s.duur / echt));  // leer hoe snel deze stem praat
     this.nu = null;
   }
   stap(dt) {
@@ -10397,7 +10400,7 @@ return {Plaat};
 // alleen nog om te knipperen, want de telefoon die dit toont, rekent soms ook aan het antwoord.
 const GEZICHTEN = ["uit", "tekenfilm", "aquarel", "strip", "kat"];
 const gezicht = {
-  keuze: "uit", plaat: null, stem: new Spraak(), timer: 0, vorige: 0, wakker: 0, tekst: "", exact: false, wacht: 0,
+  keuze: "uit", plaat: null, stem: new Spraak(), timer: 0, vorige: 0, wakker: 0, tekst: "", exact: false, wacht: 0, buiten: false,
   async kies(naam) {
     this.keuze = GEZICHTEN.includes(naam) ? naam : "tekenfilm"; localStorage.setItem("gezicht", this.keuze);
     document.querySelector(`#gezichten [value=${this.keuze}]`).checked = true; $("gezicht-fout").textContent = "";
@@ -10429,11 +10432,11 @@ const gezicht = {
   // Wat de stem doet. zeg() bij het begin van een zin, woord() bij elk woord als het toestel dat meldt.
   zeg(zin) { this.stem.zeg(zin); this.stem.nu.stem = true; this.draai(); },
   woord(plek) { this.stem.woord(plek); },
-  klaar() { clearTimeout(this.wacht); if (this.stem.nu) { this.stem.klaar(); localStorage.setItem("gezicht-tempo", this.stem.tempo.toFixed(3)); } },
-  stil() { clearTimeout(this.wacht); this.stem.nu = null; },
+  klaar() { clearTimeout(this.wacht); this.buiten = false; if (this.stem.nu) { this.stem.klaar(); localStorage.setItem("gezicht-tempo", this.stem.tempo.toFixed(3)); } },
+  stil() { clearTimeout(this.wacht); this.buiten = false; this.stem.nu = null; },
   // Een oudere app meldt alleen dat ze begint en klaar is. Dan schatten we, en leren we het tempo per keer bij.
   appLeest() { this.exact = false; clearTimeout(this.wacht); const t = this.tekst; this.wacht = setTimeout(() => { if (!this.exact && figuur.spreekt) { this.zeg(t); this.stem.nu.schat = true; } }, 250); },
-  appZin(zin) { this.exact = true; clearTimeout(this.wacht); this.klaar(); this.zeg(zin); },
+  appZin(zin) { this.exact = true; clearTimeout(this.wacht); this.klaar(); this.buiten = !figuur.spreekt; this.zeg(zin); },  // buiten: de app spreekt zelf, bij hallo of bellen
   draai() {
     if (!this.plaat || document.hidden || document.body.dataset.tab !== "home") return;
     this.wakker = performance.now(); clearTimeout(this.timer); this.vorige = 0; this.timer = setTimeout(() => this.beeld());
@@ -10447,7 +10450,11 @@ const gezicht = {
     // Een lange tussentijd in kleine stappen, anders schieten de lippen door.
     for (; dt > 0; dt -= .034) {
       const s = this.stem.stap(Math.min(dt, .034)), e = this.stem.nu;
-      if (e?.schat && e.p > e.duur && figuur.spreekt) e.p = e.duur * .4;  // de stem is trager dan geschat
+      // Zolang de stem klinkt, blijft de mond bewegen, ook als ze trager is dan geschat of niets meer meldt.
+      if (e && e.p > e.duur + (e.schat ? 0 : 400)) {
+        if (figuur.spreekt || this.buiten && nu - e.aan < 60000) { e.p = e.duur * .4; e.weer = true; }
+        else if (e.p > e.duur + 4000) this.stil();  // het einde werd niet gemeld
+      }
       p.leven.stap(Math.min(dt, .034), {...s, rustig: stilstaan.matches});
     }
     p.teken();
