@@ -70,7 +70,7 @@ from zoneinfo import ZoneInfo
 
 # ---------------------------------------------------------------- 1. Instellingen
 
-UITGAVE = 35  # het updateprogramma leest deze regel
+UITGAVE = 36  # het updateprogramma leest deze regel
 MAP = Path(__file__).resolve().parent
 DATABASE = Path(os.environ.get("ASSISTENT_DB", MAP / "assistent.db"))
 CLOUD_BESTAND = Path(os.environ.get("ASSISTENT_CLOUD", MAP / "cloud.json"))
@@ -273,6 +273,7 @@ def open_database():
         );
         """
     )
+    open_leren(verbinding)
     verbinding.execute("CREATE TABLE IF NOT EXISTS metingen (id INTEGER PRIMARY KEY AUTOINCREMENT, "
                        "tijd TEXT NOT NULL DEFAULT (datetime('now')), nummer TEXT NOT NULL, stappen TEXT NOT NULL)")
     # Bestaande gegevens van een oudere versie blijven behouden.
@@ -645,7 +646,7 @@ def _log_knop(naam, rij_id, waarde):
 # --- Ongedaan maken ---
 # Bij elk antwoord dat iets wijzigde, bewaren we het spoor: per rij hoe ze was en hoe ze werd.
 
-SPOOR_TABELLEN = {"boodschappen": "product", "taken": "titel", "geheugen": "tekst", "verslagen": "titel", "uren": "klant", "logboek": "naam"}  # met de kolom die de naam geeft
+SPOOR_TABELLEN = {"boodschappen": "product", "taken": "titel", "geheugen": "tekst", "verslagen": "titel", "uren": "klant", "logboek": "naam", "kaarten": "naam", "gewoontes": "naam"}  # met de kolom die de naam geeft
 
 
 def maak_foto():
@@ -2872,7 +2873,7 @@ def raakt_eigen(tekst):
     vandaag, gewoon = date.today(), {*DAGEN, *MAANDEN}
     with db_slot:
         klanten = {w for r in db.execute("SELECT DISTINCT klant FROM uren") for w in re.findall(r"\w{4,}", r["klant"].casefold())}
-    if raakt_logboek(tekst):
+    if raakt_logboek(tekst) or raakt_kaart(tekst):
         return True
     if klanten & set(re.findall(r"\w{4,}", tekst.casefold())):
         return True
@@ -3179,6 +3180,7 @@ def verwerk_bericht(tekst, modus="barbara", gesprek=HOME, nummer="", spraak=None
     lopend.modus = modus = modus if door else naar or modus
     meting.stap, begin, toestel = dict(spraak or {}), time.monotonic(), lees_toestel()
     with ai_slot:
+        stop_denken()
         uitwijk, bezig_in = "", gesprek
         with stop_slot:
             beurt.update(nummer=nummer or secrets.token_hex(6), gesprek=gesprek, vast=False, verbinding=None, stroom="", tekst="")
@@ -3188,6 +3190,7 @@ def verwerk_bericht(tekst, modus="barbara", gesprek=HOME, nummer="", spraak=None
                 bewaar_bericht("assistent", "Ja, zeg het maar.", "lokaal", wie=naar)
             else:
                 _verwerk_bericht(rest or "ja", modus)
+                meld_overleg()
             antwoord = next((b for b in reversed(lees_berichten(5)) if b["rol"] in ("assistent", "fout")), None)
             if antwoord and uitwijk and not antwoord["melding"]:
                 antwoord["melding"] = uitwijk
@@ -5330,7 +5333,7 @@ def is_commando(tekst):
         bezig = any(datetime.now() - w["tijd"] < AFSPRAAK_WACHT for w in afspraak_bezig.values())
     if any(datetime.now() - w["tijd"] < BARBARA_WACHT for w in list(wacht_barbara.values())) and (WEL_BARBARA.fullmatch(tekst) or NIET_BARBARA.fullmatch(tekst)):
         return True
-    return bool(NIEUW_GESPREK.fullmatch(tekst) or bezig and (JA.fullmatch(tekst) or AFSPRAAK_WEG.fullmatch(tekst)) or is_hulp(tekst) or zoek_commando(tekst))
+    return bool(NIEUW_GESPREK.fullmatch(tekst) or bezig and (JA.fullmatch(tekst) or AFSPRAAK_WEG.fullmatch(tekst)) or is_overleg(tekst) or is_hulp(tekst) or zoek_commando(tekst))
 
 
 def commando_in_gesprek(tekst, modus):
@@ -5352,7 +5355,7 @@ def commando_in_gesprek(tekst, modus):
     if not bezig and (commando := zoek_commando(tekst)):
         voer_commando_uit(tekst, commando, modus)
         return True
-    if logboek_in_gesprek(tekst) or hulp_in_gesprek(tekst):
+    if leren_in_gesprek(tekst) or logboek_in_gesprek(tekst) or hulp_in_gesprek(tekst):
         return True
     if not afspraak_past(tekst):
         return False
@@ -5370,6 +5373,7 @@ def open_nieuw_gesprek():
         wacht_verbeter.pop(g, None)
         afspraak_bezig.pop(g, None)
         hulp_bezig.pop(g, None)
+        overleg_bezig.pop(g, None)
         wacht_verslag.pop(g, None)
         voorstel_voor.pop(g, None)
         vorige_periode.pop(g, None)
@@ -7832,6 +7836,1151 @@ GEZICHTEN = {
 }
 
 
+# ---------------------------------------------------------------- 6e. Leren wie je bent
+# Vier delen: een tijdlijn van wat er gebeurde, kaarten van mensen, een stille denker die ritmes telt, en een overleg
+# waarin jij zegt wat klopt. Tellen doet gewone code, want een klein model telt slecht. Een vermoeden wordt pas een
+# gewoonte na jouw ja. Alles blijft op de telefoon: antwoorden hebben bron "agenda" en gaan nooit naar een online model.
+
+LEER_VAN = date(2026, 12, 18)  # van voor deze dag leer ik niets
+LEER_BEWAAR = 730  # dagen
+LEER_STIL = 15 * 60  # seconden zonder gebruik voor ik begin te denken
+LEER_ELKE = 1800  # seconden tussen twee keer tellen
+LEER_MODEL_DAG = 20  # zoveel stukjes tekst leest het model hoogstens per dag
+LEER_WARM = 60  # graden; daarboven laat ik de telefoon met rust
+OVERLEG_WACHT = timedelta(minutes=15)
+OVERLEG_VIJF = 5  # na zoveel vragen stop ik vanzelf
+BANDEN = {"klant": "klant", "familie": "familie", "vriend": "vriend of vriendin", "collega": "collega", "school": "school",
+          "kennis": "iemand anders", "geen": "geen persoon"}
+_FAMILIE = (r"(?:schoon|stief|groot|pete|mete|half|klein)?(?:moeder|vader|zus(?:je|ter)?|broer(?:tje)?|ouders|dochter(?:tje)?|zoon(?:tje)?|kind(?:eren)?)|mama|papa|oma|opa|bomma|bompa|"
+            r"nonkel|oom|tante|neef(?:je)?|nicht(?:je)?|peter|meter|man|vrouw|partner|echtgeno(?:ot|te)|familie(?:lid)?")
+BAND_WOORDEN = (("geen", r"(?:geen|niet een) (?:persoon|mens|iemand)|niemand|(?:een )?(?:activiteit|hobby|sport|plaats|plek|zaal|vereniging|club|cursus|les|winkel|ding)"),
+                ("familie", _FAMILIE), ("klant", r"klant(?:en|e)?"), ("school", r"leerling(?:en|e)?|directeur|directrice|directie|leerkracht|klas(?:sen)?|school|ouders? van een leerling"),
+                ("vriend", r"vriend(?:in|en|innen|je)?|maat|maatje|kameraad|lief"), ("collega", r"collega['’]?s?"),
+                ("kennis", r"kennis(?:sen)?|buur(?:man|vrouw|meisje|jongen)?|buren|leverancier|dokter|huisarts|tandarts|kapper|kinesist|boekhouder|garagist|iemand anders|iets anders"))
+RITMES = {"week": "elke {dag}", "2weken": "om de twee weken op {dag}", "maand": "elke {nr} {dag} van de maand"}
+RANG = ("eerste", "tweede", "derde", "vierde", "laatste")
+overleg_bezig = {}  # per gesprek: waar we zijn in het overleg
+overleg_geladen = False
+OVERLEG_NOOT = 'Zeg "verder" als je verder wilt overleggen.'
+leer_gekeken = 0.0
+denkt = False  # leest het model nu iets voor de stille denker?
+
+
+def open_leren(verbinding):
+    verbinding.executescript("""
+        CREATE TABLE IF NOT EXISTS tijdlijn (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, afdruk TEXT NOT NULL UNIQUE, bron TEXT NOT NULL, wat TEXT NOT NULL, wie TEXT NOT NULL,
+            naam TEXT NOT NULL, begin TEXT NOT NULL, einde TEXT NOT NULL DEFAULT '', heledag INTEGER NOT NULL DEFAULT 0,
+            plaats TEXT NOT NULL DEFAULT '', soort TEXT NOT NULL DEFAULT '', agenda TEXT NOT NULL DEFAULT '', minuten INTEGER NOT NULL DEFAULT 0);
+        CREATE INDEX IF NOT EXISTS tijdlijn_begin ON tijdlijn (begin);
+        CREATE TABLE IF NOT EXISTS kaarten (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, naam TEXT NOT NULL, bijnamen TEXT NOT NULL DEFAULT '', band TEXT NOT NULL,
+            rol TEXT NOT NULL DEFAULT '', plaats TEXT NOT NULL DEFAULT '', meedenken INTEGER NOT NULL DEFAULT 1, gemaakt TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS gewoontes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, afdruk TEXT NOT NULL UNIQUE, wie TEXT NOT NULL, naam TEXT NOT NULL, ritme TEXT NOT NULL,
+            dag INTEGER NOT NULL DEFAULT 0, nr INTEGER NOT NULL DEFAULT 0, fase INTEGER NOT NULL DEFAULT 0, school INTEGER NOT NULL DEFAULT 0,
+            begin TEXT NOT NULL DEFAULT '', einde TEXT NOT NULL DEFAULT '', bewijs TEXT NOT NULL DEFAULT '', laatst TEXT NOT NULL DEFAULT '',
+            minuten INTEGER NOT NULL DEFAULT 0, bron TEXT NOT NULL, staat TEXT NOT NULL, sinds TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS leerwerk (id INTEGER PRIMARY KEY AUTOINCREMENT, sleutel TEXT NOT NULL UNIQUE, uitkomst TEXT NOT NULL, tijd TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS vergeten (id INTEGER PRIMARY KEY AUTOINCREMENT, afdruk TEXT NOT NULL UNIQUE);
+    """)
+
+
+def leren_aan():
+    return lees_instelling("leren", "1") == "1"
+
+
+def leer_van():
+    return max(LEER_VAN, date.fromisoformat(lees_instelling("leer_van") or str(LEER_VAN)))
+
+
+def afdruk(*delen):
+    """Een vaste code voor een gebeurtenis. Zo weet ik wat je wiste, zonder te bewaren wat het was."""
+    return hashlib.sha256("|".join(map(str, delen)).encode()).hexdigest()[:20]
+
+
+def _leer_rijen(vraag, *wat):
+    with db_slot:
+        return [dict(r) for r in db.execute(vraag, wat)]
+
+
+# --- Schoolvakanties ---
+# De regels van de Vlaamse overheid (besluit over de organisatie van het schooljaar, artikel 4), dus geen lijst om bij te houden.
+
+def pasen(jaar):
+    a, b, c = jaar % 19, jaar // 100, jaar % 100
+    h = (19 * a + b - b // 4 - (b - (b + 8) // 25 + 1) // 3 + 15) % 30
+    w = (32 + 2 * (b % 4) + 2 * (c // 4) - h - c % 4) % 7
+    m = (a + 11 * h + 22 * w) // 451
+    return date(jaar, (h + w - 7 * m + 114) // 31, (h + w - 7 * m + 114) % 31 + 1)
+
+
+def _maandag(dag, zondag_erna=(6,)):
+    """De maandag van de week van deze dag, of die erna als de dag in het weekend valt."""
+    return dag + timedelta(days=7 - dag.weekday()) if dag.weekday() in zondag_erna else dag - timedelta(days=dag.weekday())
+
+
+def vakanties(jaar):
+    """Alle schoolvakanties die in dit kalenderjaar beginnen, als (eerste dag, laatste dag)."""
+    p = pasen(jaar)
+    april = date(jaar, 4, 1)
+    paas = p + timedelta(days=1) if p.month == 3 else p - timedelta(days=13) if p > date(jaar, 4, 15) else april + timedelta(days=-april.weekday() % 7)
+    krokus, herfst, kerst = p - timedelta(days=48), _maandag(date(jaar, 11, 1)), _maandag(date(jaar, 12, 25), (5, 6))
+    return [(krokus, krokus + timedelta(days=6)), (paas, paas + timedelta(days=13)), (date(jaar, 7, 1), date(jaar, 8, 31)),
+            (herfst, herfst + timedelta(days=6)), (kerst, kerst + timedelta(days=13))]
+
+
+def is_vakantie(dag):
+    return any(a <= dag <= b for jaar in (dag.year - 1, dag.year) for a, b in vakanties(jaar))
+
+
+# --- Kaarten ---
+
+def wie_sleutel(naam):
+    return " ".join(w for w in re.findall(r"\w+", naam.casefold()) if w not in KLEINE_WOORDEN | {"familie", "fam", "klant"}) or naam.casefold().strip()
+
+
+def lees_kaarten():
+    return _leer_rijen("SELECT * FROM kaarten ORDER BY naam COLLATE NOCASE, id")
+
+
+def zoek_kaart(naam):
+    """De kaart van deze persoon. Een klant uit je logboek telt ook."""
+    s = wie_sleutel(naam)
+    for k in lees_kaarten():
+        if s in [wie_sleutel(n) for n in [k["naam"], *k["bijnamen"].split(",")] if n.strip()]:
+            return k
+    if v := zoek_vaste(naam):
+        return {"id": 0, "naam": v["naam"], "bijnamen": "", "band": "klant", "rol": "klant", "plaats": v["plaats"], "meedenken": 1}
+    return None
+
+
+def onderwerp(titel):
+    """Waar of bij wie een afspraak was: (sleutel, naam). "Eten bij Tom" wordt Tom."""
+    naam = klant_van(titel).strip(" .,:;-'\"‘’“”")
+    naam = re.sub(r"(?i)^(?:(?:bezoek(?:je)?|plaatsing|bespreking|onderhoud|bestelling|afhaling|controle)\b[\s:,-]*(?:(?:aan|van|bij)\s+)?)+(?=\w)", "", naam)
+    if k := zoek_kaart(naam):
+        naam = k["naam"]
+    return wie_sleutel(naam), naam
+
+
+def bewaar_kaart(naam, band, rol="", plaats=None, bijnamen=None, nummer=0, meedenken=1):
+    """Geeft een foutmelding of ''."""
+    naam = maak_schoon(naam, 60)
+    if not naam or band not in BANDEN:
+        return "Vul een naam in."
+    if is_prive(lees_cloud() or {}, f"{naam} {rol} {plaats} {bijnamen}"):
+        return "Zet geen wachtwoorden op een kaart."
+    with db_slot, db:
+        oud = next((k for k in lees_kaarten() if k["id"] == nummer or not nummer and wie_sleutel(k["naam"]) == wie_sleutel(naam)), None)
+        if nummer and not oud:
+            return "Die kaart bestaat niet meer."
+        if any(k["id"] != (oud or {}).get("id") and wie_sleutel(k["naam"]) == wie_sleutel(naam) for k in lees_kaarten()):
+            return f"Er is al een kaart van {naam}."
+        rij = (int(meedenken), naam, maak_schoon(oud["bijnamen"] if oud and bijnamen is None else bijnamen or "", 200), band, maak_schoon(rol, 60),
+               maak_schoon(oud["plaats"] if oud and plaats is None else plaats or "", 140))
+        if oud:
+            db.execute("UPDATE kaarten SET meedenken = ?, naam = ?, bijnamen = ?, band = ?, rol = ?, plaats = ? WHERE id = ?", (*rij, oud["id"]))
+        else:
+            db.execute("INSERT INTO kaarten (meedenken, naam, bijnamen, band, rol, plaats, gemaakt) VALUES (?, ?, ?, ?, ?, ?, ?)", (*rij, str(date.today())))
+        # Kreeg iemand een andere naam of een bijnaam, dan horen de oude momenten daar ook bij.
+        for n in {oud["naam"] if oud else naam, naam, *rij[2].split(",")} - {""}:
+            db.execute("UPDATE tijdlijn SET wie = ?, naam = ? WHERE wie = ?", (wie_sleutel(naam), naam, wie_sleutel(n)))
+            db.execute("UPDATE gewoontes SET naam = ? WHERE wie = ? AND naam = ?", (naam, wie_sleutel(n), n))
+            db.execute("UPDATE gewoontes SET wie = ? WHERE wie = ?", (wie_sleutel(naam), wie_sleutel(n)))
+        db.execute("DELETE FROM vergeten WHERE afdruk = ?", (afdruk("wie", wie_sleutel(naam)),))
+    return ""
+
+
+def lees_band(tekst):
+    """"Dat is mijn zus" wordt ("familie", "zus"). Zonder herkenbaar woord: None."""
+    t = tekst.casefold()
+    for band, woorden in BAND_WOORDEN:
+        if g := re.search(rf"\b(?:{woorden})\b", t):
+            return band, re.sub(r"^een ", "", g[0]) if band != "geen" else ""
+    return None
+
+
+def noem_band(k):
+    return BANDEN[k["band"]] if not k["rol"] else k["rol"]
+
+
+# --- Tijdlijn ---
+
+def _ingewist():
+    return {r["afdruk"] for r in _leer_rijen("SELECT afdruk FROM vergeten")}
+
+
+def vul_tijdlijn():
+    """Zet nieuwe gebeurtenissen op de tijdlijn. Mag vaak opgeroepen worden."""
+    nu, van = datetime.now(), leer_van()
+    rond, weg, nieuw, cloud = nu.isoformat(" ", "minutes"), _ingewist(), [], lees_cloud() or {}
+
+    def zet(code, bron, wat, begin, einde="", heledag=0, plaats="", soort="", agenda="", minuten=0, naam=None):
+        wie, naam = onderwerp(wat if naam is None else naam)
+        if code not in weg and afdruk("wie", wie) not in weg and not is_prive(cloud, wat):
+            nieuw.append((code, bron, wat[:200], wie, naam, begin, einde, heledag, plaats, soort, agenda, minuten))
+    afspraken = [a for a in zoek_afspraken(van, nu.date()) if a["einde"] <= rond and a["begin"][:10] >= str(van)]
+    for a in afspraken:
+        zet(afdruk("agenda", a["titel"], a["begin"]), "agenda", a["titel"], a["begin"], a["einde"], a["heledag"], a["plaats"], a["soort"], a["agenda"])
+    for v in lees_verslagen():
+        moment = v["begin"] or v["gemaakt"][:16]
+        if v["titel"] and str(van) <= moment[:10] and moment <= rond:
+            zet(afdruk("verslag", v["id"], v["gemaakt"]), "verslag", v["titel"], moment, v["einde"], 0, v["plaats"], v["soort"], v["agenda"])
+    for u in _leer_rijen("SELECT * FROM uren WHERE dag >= ? AND dag <= ?", str(van), str(nu.date())):
+        zet(afdruk("uren", u["id"], u["dag"], u["minuten"]), "uren", u["wat"] or f"Gewerkt bij {u['klant']}" if u["klant"] else u["wat"] or "Gewerkt",
+            u["dag"], minuten=u["minuten"], soort="Zelfstandig", naam=u["klant"] or "eigen werk")
+    bekend = {r["afdruk"] for r in _leer_rijen("SELECT afdruk FROM tijdlijn WHERE bron = 'taak'")}
+    for t in lees_taken(ook_klaar=True):
+        code = afdruk("taak", t["id"], t["titel"])
+        if t["klaar"] and code not in bekend and max(t["dag"], t.get("toegevoegd_op", "")[:10]) >= str(van):
+            zet(code, "taak", t["titel"], str(nu.date()), soort=t["soort"], naam=t["titel"])  # wanneer precies, weet ik niet: de dag dat ik het zag
+    fout = {r["agenda"] for r in _leer_rijen("SELECT agenda FROM agendastatus WHERE fout != '' OR bijgewerkt = ''")}
+    gelezen = {a["naam"] for a in lees_agendas() if a["id"] not in fout}
+    grens, blijven = max(str(van), str(nu.date() - timedelta(days=14))), {n[0] for n in nieuw if n[1] == "agenda"}
+    with db_slot, db:
+        db.executemany("INSERT OR IGNORE INTO tijdlijn (afdruk, bron, wat, wie, naam, begin, einde, heledag, plaats, soort, agenda, minuten) "
+                       "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", nieuw)
+        # Verplaatste of schrapte je een afspraak achteraf, dan ging ze niet door.
+        for r in db.execute("SELECT id, afdruk, agenda FROM tijdlijn WHERE bron = 'agenda' AND begin >= ?", (grens,)).fetchall():
+            if r["afdruk"] not in blijven and r["agenda"] in gelezen:
+                db.execute("DELETE FROM tijdlijn WHERE id = ?", (r["id"],))
+        db.execute("DELETE FROM tijdlijn WHERE begin < ?", (str(nu.date() - timedelta(days=LEER_BEWAAR)),))
+
+
+# --- Ritmes tellen ---
+
+def verwacht(g, van, tot):
+    """De dagen waarop deze gewoonte verwacht wordt, van en met 'van' tot en met 'tot'."""
+    dag = van + timedelta(days=(g["dag"] - van.weekday()) % 7)
+    while dag <= tot:
+        goed = g["ritme"] == "week" or g["ritme"] == "2weken" and dag.toordinal() // 7 % 2 == g["fase"] or g["ritme"] == "maand" and (
+            (dag + timedelta(days=7)).month != dag.month if g["nr"] == 4 else (dag.day - 1) // 7 == g["nr"])
+        if goed and not (g["school"] and is_vakantie(dag)):
+            yield dag
+        dag += timedelta(days=7)
+
+
+def ritme_van(dagen, tot):
+    """Zoekt een vast ritme in deze dagen. Kijkt naar de laatste tien kansen, niet alleen naar hoe vaak iets voorkwam."""
+    dagen = sorted({d for d in dagen if d <= tot})
+    if len(dagen) < 3:
+        return None
+    dag = max(range(7), key=lambda w: sum(d.weekday() == w for d in dagen))
+    raak = {d for d in dagen if d.weekday() == dag}
+    if len(raak) < 3 or len(raak) / len(dagen) < .7:
+        return None
+    eerste, leeg = min(raak), {"dag": dag, "nr": 0, "fase": 0, "school": 0}
+
+    def keur(g, nodig, minstens):
+        kansen = list(verwacht(g, eerste, tot))[-10:]
+        n = sum(k in raak for k in kansen)
+        if len(kansen) >= minstens and n >= 3 and n / len(kansen) >= nodig and any(k in raak for k in kansen[-2:]):
+            return {**g, "raak": n, "kansen": len(kansen), "laatst": str(max(raak))}
+    if g := keur({**leeg, "ritme": "week"}, .6, 4):
+        vakantie = [k for k in verwacht({**leeg, "ritme": "week"}, eerste, tot) if is_vakantie(k)]
+        if len(vakantie) < 2 or any(k in raak for k in vakantie):
+            return g
+    if not any(is_vakantie(d) for d in raak) and (g := keur({**leeg, "ritme": "week", "school": 1}, .6, 4)):
+        return g
+    for fase in (0, 1):
+        g = keur({**leeg, "ritme": "2weken", "fase": fase}, .6, 4)
+        if g and sum(d.toordinal() // 7 % 2 != fase for d in raak) <= 1:
+            return g
+    for nr in range(5):
+        g = keur({**leeg, "ritme": "maand", "nr": nr}, .7, 3)
+        if g and sum(d in raak for d in verwacht(g, eerste, tot)) / len(raak) >= .7:
+            return g
+    return None
+
+
+def _midden(getallen):
+    g = sorted(getallen)
+    return g[len(g) // 2]
+
+
+def _klok(minuten):
+    minuten = round(minuten / 5) * 5
+    return f"{minuten // 60 % 24:02}:{minuten % 60:02}"
+
+
+def met_hoofdletter(tekst):
+    return tekst[:1].upper() + tekst[1:]
+
+
+def noem_vaak(rijen, naam):
+    """"Koffie met Tom" zegt meer dan "Tom", als het bijna altijd zo in je agenda staat."""
+    titels = [r["wat"] for r in rijen]
+    vaakst = max(set(titels), key=titels.count)
+    return vaakst if titels.count(vaakst) / len(titels) >= .7 and len(vaakst) <= 60 else naam
+
+
+def noem_ritme(g):
+    return RITMES[g["ritme"]].format(dag=DAGEN[g["dag"]], nr=RANG[g["nr"]]) + (" in schoolweken" if g["school"] else "")
+
+
+def noem_klok(uur):
+    return f"{int(uur[:2])} uur" if uur.endswith(":00") else f"{int(uur[:2])}.{uur[3:]} uur"
+
+
+def noem_tijd(g):
+    return f"van {noem_klok(g['begin'])[:-4]} tot {noem_klok(g['einde'])}" if g["begin"] and g["einde"] else f"om {noem_klok(g['begin'])}" if g["begin"] else ""
+
+
+def tel_gewoontes():
+    """Zoekt ritmes op de tijdlijn en werkt de vermoedens bij. Wat jij bevestigde of afwees, blijft staan."""
+    gisteren, weg = date.today() - timedelta(days=1), _ingewist()
+    per = {}
+    for r in _leer_rijen("SELECT * FROM tijdlijn WHERE bron IN ('agenda', 'verslag') AND soort != 'School' ORDER BY begin"):
+        per.setdefault(r["wie"], []).append(r)
+    gezien, vooruit = set(), {}
+    for a in zoek_afspraken(date.today(), date.today() + timedelta(days=70)):
+        vooruit.setdefault(onderwerp(a["titel"])[0], set()).add(date.fromisoformat(a["begin"][:10]))
+    bekend = {g["afdruk"]: g for g in lees_gewoontes()}
+    for wie, rijen in per.items():
+        g = ritme_van([date.fromisoformat(r["begin"][:10]) for r in rijen], gisteren)
+        naam = noem_vaak(rijen, rijen[-1]["naam"])
+        code = afdruk("gewoonte", wie, g and g["ritme"], g and g["dag"], g and g["nr"])
+        if not g or code in weg and code not in bekend:
+            continue
+        gezien.add(code)
+        # Staat het al vooruit in je agenda, dan hoef ik er niets over te vragen.
+        dagen = list(verwacht(g, date.today(), date.today() + timedelta(days=70)))[:2]
+        gepland = len(dagen) == 2 and set(dagen) <= vooruit.get(wie, set())
+        op_dag = [r for r in rijen if date.fromisoformat(r["begin"][:10]).weekday() == g["dag"] and not r["heledag"] and len(r["begin"]) > 10]
+        minuten = lambda t: int(t[11:13]) * 60 + int(t[14:16])
+        begin = _klok(_midden([minuten(r["begin"]) for r in op_dag])) if op_dag else ""
+        met_einde = [r for r in op_dag if len(r["einde"]) > 10 and r["einde"][:10] == r["begin"][:10]]
+        einde = _klok(_midden([minuten(r["einde"]) for r in met_einde])) if met_einde else ""
+        soort = {"week": DAGEN[g["dag"]] + "en", "2weken": "keren", "maand": "keren"}[g["ritme"]]
+        bewijs = f"{g['raak']} van de laatste {g['kansen']} {soort}"
+        oud = bekend.get(code)
+        with db_slot, db:
+            if not oud:
+                db.execute("INSERT INTO gewoontes (afdruk, wie, naam, ritme, dag, nr, fase, school, begin, einde, bewijs, laatst, bron, staat, sinds) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'gezien', ?, ?)",
+                           (code, wie, naam, g["ritme"], g["dag"], g["nr"], g["fase"], g["school"], begin, einde, bewijs, g["laatst"], "gepland" if gepland else "vermoeden", str(date.today())))
+            else:
+                db.execute("UPDATE gewoontes SET bewijs = ?, laatst = ?, naam = ?, school = MAX(school, ?) WHERE id = ?", (bewijs, g["laatst"], naam, g["school"], oud["id"]))
+                if oud["staat"] in ("vermoeden", "gepland"):
+                    db.execute("UPDATE gewoontes SET fase = ?, school = ?, begin = ?, einde = ?, staat = ? WHERE id = ?", (g["fase"], g["school"], begin, einde, "gepland" if gepland else "vermoeden", oud["id"]))
+    with db_slot, db:
+        for g in bekend.values():  # een vermoeden dat niet meer klopt
+            if g["staat"] in ("vermoeden", "gepland") and g["bron"] == "gezien" and g["afdruk"] not in gezien:
+                db.execute("DELETE FROM gewoontes WHERE id = ?", (g["id"],))
+    tel_duur(weg)
+    lees_gewoontes_uit_geheugen(weg)
+
+
+def tel_duur(weg):
+    """Loopt het bij iemand meestal uit? Vergelijkt de geplande tijd met de uren die je noteerde."""
+    dagen = {}
+    for r in _leer_rijen("SELECT * FROM tijdlijn WHERE bron IN ('agenda', 'uren')"):
+        d = dagen.setdefault((r["wie"], r["begin"][:10]), {"naam": r["naam"], "agenda": 0, "uren": 0})
+        if r["bron"] == "uren":
+            d["uren"] += r["minuten"]
+        elif not r["heledag"] and r["einde"]:
+            d["agenda"] += round((datetime.fromisoformat(r["einde"]) - datetime.fromisoformat(r["begin"])).total_seconds() / 60)
+    per = {}
+    for (wie, dag), d in sorted(dagen.items(), key=lambda x: x[0][1]):
+        if d["agenda"] and d["uren"]:
+            per.setdefault(wie, []).append((d["uren"] - d["agenda"], d["naam"], dag))
+    for wie, keren in per.items():
+        keren, code = keren[-8:], afdruk("duur", wie)
+        verschil = round(_midden([k[0] for k in keren]) / 15) * 15
+        zelfde = sum(k[0] * verschil > 0 and abs(k[0]) >= 15 for k in keren)
+        oud = next((g for g in lees_gewoontes() if g["afdruk"] == code), None)
+        if len(keren) < 3 or abs(verschil) < 15 or zelfde / len(keren) < .7 or code in weg:
+            continue
+        bewijs = f"{zelfde} van de laatste {len(keren)} keren"
+        with db_slot, db:
+            if not oud:
+                db.execute("INSERT INTO gewoontes (afdruk, wie, naam, ritme, bewijs, laatst, minuten, bron, staat, sinds) VALUES (?, ?, ?, 'duur', ?, ?, ?, 'gezien', 'vermoeden', ?)",
+                           (code, wie, keren[-1][1], bewijs, keren[-1][2], verschil, str(date.today())))
+            elif oud["staat"] == "vermoeden":
+                db.execute("UPDATE gewoontes SET bewijs = ?, laatst = ?, minuten = ? WHERE id = ?", (bewijs, keren[-1][2], verschil, oud["id"]))
+
+
+def lees_gewoontes():
+    return _leer_rijen("SELECT * FROM gewoontes ORDER BY ritme = 'duur', dag, begin, naam")
+
+
+def noem_gewoonte(g):
+    if g["ritme"] == "duur":
+        return f"{g['naam']}: duurt meestal {noem_werktijd(abs(g['minuten']))} {'langer' if g['minuten'] > 0 else 'korter'} dan gepland"
+    return f"{noem_ritme(g)}: {g['naam']}" + (f", {t}" if (t := noem_tijd(g)) else "")
+
+
+def is_gestopt(g):
+    """Bleef een bevestigde gewoonte de laatste vier keer uit? Alleen als ik ze in je agenda kan zien."""
+    if g["staat"] != "ja" or g["bron"] != "gezien" or g["ritme"] == "duur" or not g["laatst"]:
+        return False
+    na = max(date.fromisoformat(g["laatst"]), date.fromisoformat(g["sinds"]))
+    return len(list(verwacht(g, na + timedelta(days=1), date.today() - timedelta(days=1)))) >= 4
+
+
+# --- Wat je zelf vertelt ---
+
+_DAGEN = "|".join(DAGEN)
+VERTEL_RITME = re.compile(rf"(?i)\b(?:(?P<twee>(?:om de (?:twee|2) weken|(?:elke|iedere|om de) (?:twee|2) weken|tweewekelijks|om de andere week)(?: op)?(?: een)? (?P<d1>{_DAGEN})|(?:elke|iedere|om de) andere (?P<d2>{_DAGEN}))"
+                          rf"|(?P<maand>(?:(?:elke|iedere) |op de |de )(?P<nr>eerste|tweede|derde|vierde|laatste) (?P<d3>{_DAGEN}) van (?:de|elke|iedere) maand)"
+                          rf"|(?:(?:elke|iedere) (?P<d4>{_DAGEN})|op (?P<d5>{_DAGEN})en\b|(?:op )?(?P<d6>{_DAGEN})(?=\b.*\b(?:voortaan|altijd|meestal|gewoonlijk|wekelijks)\b))|(?:voortaan|altijd|meestal|gewoonlijk|wekelijks)\b.*?\bop (?P<d7>{_DAGEN}))(?:avond|middag|namiddag|voormiddag|ochtend|morgen)?\b")
+_VULLING = re.compile(r"(?i)\b(?:ik|we|wij|voortaan|altijd|meestal|gewoonlijk|wekelijks|ook|ga|gaan|ben|zijn|heb|hebben|zit|kom|sta|er|dan|nu|vanaf|in schoolweken|tijdens de schoolweken|(?:avonds|middags|morgens|ochtends|namiddags|voormiddags))\b")
+_TIJD = re.compile(r"(?i)\b(?:van|vanaf|tussen) (?P<a>\d{1,2}(?:[.:u]\d{2})?)(?: uur)? (?:tot|en) (?P<b>\d{1,2}(?:[.:u]\d{2})?)(?: uur|u)?\b|\b(?:om|rond|tegen|vanaf) (?P<c>\d{1,2}(?:[.:u]\d{2})?)(?: uur|u)?\b|\btot (?P<d>\d{1,2}(?:[.:u]\d{2})?)(?: uur|u)?\b")
+GEEN_VERTEL = re.compile(r"(?i)\?|\b(?:moet|herinner|taak|zet|plan|noteer|onthoud|verplaats|schrap|wat|welke?|hoe|wanneer|waarom|wie|niet|geen|nooit|niemand)\b")
+
+
+def _uur(tekst):
+    if not tekst:
+        return ""
+    u, _, m = re.sub(r"[.u]", ":", tekst).partition(":")
+    return f"{int(u):02}:{int(m or 0):02}" if int(u) < 24 and int(m or 0) < 60 else ""
+
+
+def met_cijfers(tekst):
+    """"Vanaf half acht" wordt "vanaf 7:30"."""
+    def kwart(g):
+        uur = getal(g[2].casefold()) - (g[1].casefold() != "kwart over")
+        return f"{uur or 12}:{ {'half': 30, 'kwart over': 15, 'kwart voor': 45}[g[1].casefold()]}"
+    tekst = re.sub(rf"(?i)\b(half|kwart over|kwart voor) {GETAL}\b", kwart, tekst)
+    return re.sub(rf"(?i)\b(van|vanaf|tussen|tot|en|om|rond|tegen) {GETAL}(?=\W|$)", lambda g: f"{g[1]} {getal(g[2].casefold())}", tekst)
+
+
+def lees_tijden(tekst, begin="", einde=""):
+    """Leest "van 8 tot half tien". Geeft (begin, einde, waar het stond in de tekst). Wat er al bekend was, helpt kiezen tussen 7 en 19 uur."""
+    t = _TIJD.search(tekst)
+    if not t:
+        return begin, einde, None
+    minuten = lambda u: int(u[:2]) * 60 + int(u[3:])
+    ochtend, laat = re.search(r"(?i)ochtend|morgens|voormiddag|nacht", tekst), re.search(r"(?i)avond|namiddag|middags", tekst)
+
+    def kies(uur, bekend, na=""):
+        if not uur or uur >= "12:00" or ochtend:
+            return uur
+        later = f"{int(uur[:2]) + 12}{uur[2:]}"
+        if bekend:
+            return min(uur, later, key=lambda u: abs(minuten(u) - minuten(bekend)))
+        return later if laat and uur >= "01:00" or na and uur <= na or not na and "01:00" <= uur < "07:00" else uur
+    b = kies(_uur(t["a"] or t["c"]), begin) or begin
+    return b, kies(_uur(t["b"] or t["d"]), einde, b) or einde, t
+
+
+def ontleed_gewoonte(zin):
+    """"Op donderdag ga ik voortaan zwemmen" wordt een gewoonte, of None als er geen ritme in zit."""
+    zin = met_cijfers(re.sub(r"\s+", " ", zin).strip(" .!"))
+    if GEEN_VERTEL.search(zin) or not (g := VERTEL_RITME.search(zin)):
+        return None
+    d = g.groupdict()
+    dag = DAGEN.index(next(d[k] for k in ("d1", "d2", "d3", "d4", "d5", "d6", "d7") if d[k]).casefold())
+    if g["twee"]:  # welke week, weet ik pas als ik het zie of als je het zegt
+        ritme = "2weken"
+    else:
+        ritme = "maand" if g["maand"] else "week"
+    rest = zin[:g.start()] + " " + zin[g.end():]
+    begin, einde, _ = lees_tijden(zin)
+    if t := _TIJD.search(rest):
+        rest = rest[:t.start()] + " " + rest[t.end():]
+    school = int(bool(re.search(r"(?i)\bschoolweken\b", zin)))
+    wat = re.sub(r"\s+", " ", _VULLING.sub(" ", re.sub(r"(?i)['’]s (?=\w+s\b)", "", rest))).strip(" ,.;-")
+    if p := re.search(r"(?i)\b(?:bij|naar|met) (.+)$", wat):
+        wat = re.sub(r"(?i)\s+(?:mee )?(?:eten|werken|slapen|spelen|helpen|langs|op bezoek|koffie drinken)$", "", p[1])
+    wat = re.sub(r"(?i)^(?:de|het|een|te|om|naar|bij|op) ", "", wat).strip(" ,.;-")
+    if len(wat) < 2 or len(wat.split()) > 6:
+        return None
+    volgende = date.today() + timedelta(days=(dag - date.today().weekday()) % 7)
+    wie, naam = onderwerp(wat)
+    return {"wie": wie, "naam": naam, "ritme": ritme, "dag": dag, "nr": RANG.index(g["nr"].casefold()) if g["maand"] else 0,
+            "fase": volgende.toordinal() // 7 % 2 if ritme == "2weken" else 0, "school": school, "begin": begin, "einde": einde}
+
+
+def bewaar_verteld(g, staat="ja"):
+    code = afdruk("gewoonte", g["wie"], g["ritme"], g["dag"], g["nr"])
+    with db_slot, db:
+        db.execute("DELETE FROM vergeten WHERE afdruk = ?", (code,))
+        if oud := db.execute("SELECT * FROM gewoontes WHERE afdruk = ?", (code,)).fetchone():
+            db.execute("UPDATE gewoontes SET staat = ?, begin = ?, einde = ?, school = ?, fase = ?, sinds = ? WHERE id = ?",
+                       (staat, g["begin"] or oud["begin"], g["einde"] or oud["einde"], g["school"], g["fase"], str(date.today()), oud["id"]))
+        else:
+            db.execute("INSERT INTO gewoontes (afdruk, wie, naam, ritme, dag, nr, fase, school, begin, einde, bewijs, bron, staat, sinds) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'zelf verteld', 'verteld', ?, ?)",
+                       (code, g["wie"], g["naam"], g["ritme"], g["dag"], g["nr"], g["fase"], g["school"], g["begin"], g["einde"], staat, str(date.today())))
+
+
+def lees_gewoontes_uit_geheugen(weg):
+    """Een feit als "ik ga elke zondag naar Tom" is ook een gewoonte. Dat leg ik eerst voor."""
+    bekend = {g["afdruk"] for g in lees_gewoontes()}
+    for f in _leer_rijen("SELECT tekst FROM geheugen WHERE toegevoegd_op >= ?", str(leer_van())):
+        if (g := ontleed_gewoonte(f["tekst"])) and afdruk("gewoonte", g["wie"], g["ritme"], g["dag"], g["nr"]) not in bekend | weg:
+            bewaar_verteld(g, "vermoeden")
+
+
+PERSOON = re.compile(r"(?P<naam>[A-ZÀ-Ý][\w'’-]*(?: (?:(?:van|de|den|der|ten|ter|Van|De) )*[A-ZÀ-Ý][\w'’-]*){0,2}) is (?:mijn|m['’]n|een|onze|ook een)(?: \w+)?? (?P<rol>[\w ]{3,30}?)(?: van (?:mij|ons))?")
+PERSOON_OM = re.compile(r"(?i:mijn|m['’]n|onze) (?P<rol>\w{3,20}) heet (?P<naam>[A-ZÀ-Ý][\w'’-]*(?: [A-ZÀ-Ý][\w'’-]*)?)")
+
+GEEN_NAAM = {"dat", "dit", "het", "er", "hij", "zij", "ze", "wie", "wat", "vandaag", "morgen", "gisteren", *DAGEN}
+
+
+def ontleed_persoon(t):
+    """"Els is mijn zus" wordt (Els, familie, zus)."""
+    g = PERSOON.fullmatch(t) or PERSOON_OM.fullmatch(t)
+    if not g or welke_modus(g["naam"], False) or g["naam"].casefold() in GEEN_NAAM:
+        return None
+    rol = g["rol"].casefold().split()[-1]  # "beste vriend" is een vriend
+    band = next(((b, rol) for b, woorden in BAND_WOORDEN if rol != "school" and re.fullmatch(rf"(?:{woorden})", rol)), None)
+    return (g["naam"], *band) if band and band[0] != "geen" else None
+
+
+# --- Lezen met het model ---
+# Het model beslist niets. Het zegt alleen of een naam een mens is, en welke namen er in een notitie staan. Dat bepaalt welke vraag ik je stel.
+
+LEER_NAAM = ('Is dit een mens, een bedrijf of een activiteit? Het komt uit een agenda. Bij twijfel: mens.\n'
+             '"Janssens" -> {"soort":"mens"}\n"Garage Maes" -> {"soort":"bedrijf"}\n"Zwemmen" -> {"soort":"activiteit"}\n"Tom en Lien" -> {"soort":"mens"}\n"Vergadering ouderraad" -> {"soort":"activiteit"}')
+LEER_NAMEN = ('Welke mensen staan er met hun naam in deze notitie? Neem de naam letterlijk over. Geen bedrijven, plaatsen of producten. Staat er niemand in, geef dan een lege lijst.\n'
+              '"Els belt nog over de tegels, sleutel bij Karel." -> {"namen":["Els","Karel"]}\n"Kraan vervangen in Gent." -> {"namen":[]}')
+
+
+ZEKER_NAAM = re.compile(r"(?:De|Den|Van|Vande\w*|Mevrouw|Meneer|Mr|Mevr|Dhr)\b\.? [A-ZÀ-Ý]")  # hier vraag ik het altijd, ook als het model aan een activiteit denkt
+
+
+def denk_met_model(uitleg, zin, schema):
+    """Een klein stukje werk voor het model. Geeft None als jij intussen iets vraagt of als het niet lukt."""
+    global warm_verbinding, na_stop, denkt
+    if ai_slot.locked() or not warm_slot.acquire(blocking=False):
+        return None
+    try:
+        denkt = True
+        adres = urllib.parse.urlsplit(OLLAMA_URL)
+        verbinding = http.client.HTTPConnection(adres.hostname, adres.port or 80, timeout=AI_WACHTTIJD)
+        try:
+            verbinding.connect()
+            warm_verbinding = verbinding
+            if ai_slot.locked():
+                return None
+            verbinding.request("POST", "/api/chat", json.dumps({
+                "model": MODEL, "think": False, "stream": False, "keep_alive": blijf_geladen(), "messages": met_kop("", uitleg, zin),
+                "format": schema, "options": {"temperature": 0, "num_ctx": 6144, "num_predict": 120, **met_draden()}}).encode(), {"Content-Type": "application/json"})
+            antwoord = verbinding.getresponse()
+            inhoud = antwoord.read()
+            if antwoord.status != 200:
+                return None
+            zet_warm()
+            return json.loads(json.loads(inhoud)["message"]["content"])
+        finally:
+            warm_verbinding = None
+            verbinding.close()
+    except (ValueError, KeyError, TypeError, AttributeError, ConnectionRefusedError):
+        return None
+    except (OSError, http.client.HTTPException):
+        na_stop = True  # Ollama kan na een afgebroken vraag even blijven hangen
+        return None
+    finally:
+        denkt = False
+        warm_slot.release()
+
+
+def stop_denken():
+    """Jij vraagt iets: het stille denken wacht wel. Het vooraf laden van het model gaat gewoon door."""
+    if denkt:
+        stop_opwarmen()
+
+
+def _leerwerk():
+    return {r["sleutel"]: json.loads(r["uitkomst"]) for r in _leer_rijen("SELECT sleutel, uitkomst FROM leerwerk")}
+
+
+def lees_een_stukje():
+    """Laat het model een naam of notitie lezen. Geeft False als er niets meer te lezen is."""
+    vandaag = str(date.today())
+    if len(_leer_rijen("SELECT id FROM leerwerk WHERE tijd = ?", vandaag)) >= LEER_MODEL_DAG or lees_toestel().get("graden", 0) >= LEER_WARM or MODEL not in lees_modellen():
+        return False
+    gedaan = _leerwerk()
+    werk = None
+    for n in onbekende_namen(gedaan):
+        if "naam:" + n["wie"] not in gedaan and n["van"] != "notitie":
+            werk = "naam:" + n["wie"], LEER_NAAM, n["naam"], "soort", {"type": "string", "enum": ["mens", "bedrijf", "activiteit"]}
+            break
+    else:
+        cloud = lees_cloud() or {}
+        for v in lees_verslagen():
+            sleutel = "verslag:" + afdruk(v["id"], v["tekst"])
+            if v["gemaakt"][:10] >= str(leer_van()) and sleutel not in gedaan and not is_prive(cloud, v["tekst"]):
+                werk = sleutel, LEER_NAMEN, v["tekst"][:600], "namen", {"type": "array", "items": {"type": "string"}, "maxItems": 5}
+                break
+    if not werk:
+        return False
+    sleutel, uitleg, zin, veld, vorm = werk
+    uit = denk_met_model(uitleg, f'"{zin}"', {"type": "object", "properties": {veld: vorm}, "required": [veld]})
+    if not isinstance(uit, dict) or veld not in uit:
+        return False
+    if veld == "namen":  # alleen wat letterlijk in je tekst staat, met een hoofdletter
+        uit = [n for n in uit["namen"] if isinstance(n, str) and re.match(r"[A-ZÀ-Ý]\w", n) and len(n) <= 40 and re.search(rf"(?<!\w){re.escape(n)}(?!\w)", zin)]
+        v = next(v for v in lees_verslagen() if "verslag:" + afdruk(v["id"], v["tekst"]) == sleutel)
+        uit = [{"naam": n, "bij": klant_van(v["titel"]) if v["titel"] else ""} for n in uit]
+    else:
+        uit = uit["soort"]
+    with db_slot, db:
+        db.execute("INSERT OR REPLACE INTO leerwerk (sleutel, uitkomst, tijd) VALUES (?, ?, ?)", (sleutel, json.dumps(uit, ensure_ascii=False), vandaag))
+    return True
+
+
+def onbekende_namen(gedaan=None):
+    """Namen uit je agenda en notities waarvan ik nog niet weet wie het is. Wie het vaakst voorkomt, eerst."""
+    gedaan, weg, vandaag, uit = _leerwerk() if gedaan is None else gedaan, _ingewist(), date.today(), {}
+    momenten = [(r["naam"], r["soort"], r["plaats"]) for r in _leer_rijen("SELECT * FROM tijdlijn WHERE bron IN ('agenda', 'verslag') AND heledag = 0")]
+    momenten += [(onderwerp(a["titel"])[1], a["soort"], a["plaats"]) for a in zoek_afspraken(vandaag, vandaag + timedelta(days=60)) if not a["heledag"]]
+    for naam, soort, plaats in momenten:
+        if soort != "School" and re.search(r"[^\W\d_]{2}", naam):
+            n = uit.setdefault(wie_sleutel(naam), {"wie": wie_sleutel(naam), "naam": naam, "soort": soort, "plaats": "", "keren": 0, "van": "agenda", "bij": ""})
+            n["keren"] += 1
+            n["plaats"] = n["plaats"] or plaats
+    for sleutel, namen in gedaan.items():
+        for n in namen if sleutel.startswith("verslag:") else ():
+            uit.setdefault(wie_sleutel(n["naam"]), {"wie": wie_sleutel(n["naam"]), "naam": n["naam"], "soort": "", "plaats": "", "keren": 0, "van": "notitie", "bij": n["bij"]})
+    for n in uit.values():
+        n["wat"] = gedaan.get("naam:" + n["wie"], "")
+    return sorted((n for n in uit.values() if afdruk("wie", n["wie"]) not in weg and not zoek_kaart(n["naam"]) and (n["wat"] != "activiteit" or ZEKER_NAAM.match(n["naam"]))),
+                  key=lambda n: -n["keren"])
+
+
+# --- Stil denken ---
+
+def denk_na(altijd=False):
+    """Vult de tijdlijn en telt. Vraagt geen model en duurt hoogstens een paar tellen."""
+    global leer_gekeken
+    if not leren_aan() or not altijd and time.monotonic() - leer_gekeken < LEER_ELKE and leer_gekeken:
+        return
+    with db_slot:  # een slot voor alles, anders kunnen twee taken op elkaar blijven wachten
+        vul_tijdlijn()
+        tel_gewoontes()
+        leer_gekeken = time.monotonic()
+        zet_instelling("leer_gedacht", datetime.now().isoformat(" ", "minutes"))
+
+
+def is_stil():
+    with drukte_slot:
+        return not drukte["lopend"] and time.monotonic() - drukte["laatst"] > LEER_STIL
+
+
+def denk_lus():
+    while True:
+        time.sleep(60)
+        try:
+            if leren_aan() and is_stil():
+                denk_na()
+                while is_stil() and leren_aan() and lees_een_stukje():
+                    time.sleep(5)
+        except Exception as fout:  # deze lus mag nooit stoppen
+            print(f"Leren: {type(fout).__name__}", flush=True)
+
+
+# --- Overleggen ---
+
+_START = r"(?:(?:kom )?(?:laat ons|laten we|kunnen we|kun je|kan je|wil je|wil ik|zullen we|we gaan|ik wil|tijd om|we moeten|start|begin|doe) )?(?:(?:eens|even|nu|graag|een|het|met|je|jou|mij|me|kort|samen|wat) )*"
+OVERLEG_START = re.compile(rf"(?i)(?:{_START}(?:te )?(?:overleg(?:gen)?|vooruit ?denken|vooruit te denken)(?: (?:met je|met jou|samen|starten|houden|doen|beginnen))?|denk (?:eens |even )?(?:met me )?vooruit"
+                           r"|(?:heb|had) je (?:nog |ook |al )*(?:vragen|een vraag)(?: voor (?:mij|me))?|(?:stel|geef)(?: (?:me|mij|maar))* (?:je|jouw|de) (?:open )?vragen|wat (?:heb je|is je)(?: over (?:mij|me))?(?: (?:al|zoal|allemaal))* (?:gemerkt|opgevallen|geleerd|bijgeleerd)(?: over (?:mij|me))?)")
+KENNIS_START = re.compile(rf"(?i)(?:{_START}(?:een )?(?:kennis ?making(?: (?:starten|doen|houden|beginnen))?|kennis ?maken)|vraag (?:me |mij )?(?:eens |maar )?wie (?:mijn )?(?:klanten|mensen|ze) zijn)")
+OVERLEG_KLAAR = re.compile(r"(?i)\W*(?:(?:klaar|stop(?: maar)?|genoeg|dat was het|dat is alles|dat was alles|einde(?: overleg)?|voor vandaag genoeg|laat maar|nee dank je|nee bedankt|niets|nee niets|we stoppen|ik ben klaar|tot later|bedankt|dank je)\b\W*)+")
+OVERLEG_LATER = re.compile(r"(?i)\W*(?:later|sla (?:maar )?over|overslaan|volgende(?: vraag)?|weet ik (?:het )?niet|ik weet het niet|geen idee|(?:amai )?geen flauw (?:benul|idee)|vraag (?:het |dat |dit )?(?:later|een andere keer)|niet nu|nu niet)\b.*")
+OVERLEG_NOOIT = re.compile(r"(?i)\W*(?:vraag (?:me |mij )?(?:dit|dat|het|daar|hier)(?: (?:niet|nooit) meer|over (?:niets|niet) meer)|(?:niet|nooit) meer vragen|dat gaat je niets? aan|dat hoef je niet te weten).*")
+OVERLEG_JA = re.compile(r"(?i)\W*(?:ja|jawel|jazeker|jep|yes|klopt|inderdaad|juist|zeker|tuurlijk|natuurlijk|uiteraard|absoluut|altijd|meestal|bijna altijd|vaak wel|(?:dat|het) (?:klopt|is (?:zo|juist|waar|een (?:vaste )?gewoonte))|ik denk (?:het|van) wel|(?:dat |ik )?denk ik wel)\b(?! niet\b)")
+OVERLEG_NEE = re.compile(r"(?i)\W*(?:nee|neen|niet echt|helemaal niet|toch niet|ik denk (?:het|van) niet|(?:dat|het) (?:klopt niet|is niet (?:zo|juist|waar)|was (?:toeval|eenmalig)|is geen (?:vaste )?gewoonte))\b")
+OVERLEG_GESTOPT = re.compile(r"(?i)\W*(?:nee\W+)?(?:(?:dat|het|ik|we|daar|dit) .{0,25})?(?:niet meer|gestopt|voorbij|afgelopen)\b.*")
+OVERLEG_UITLEG = re.compile(r"(?i)\W*(?:(?:waarom|hoezo)(?: (?:vraag|wil|moet|denk) je\b.*)?|hoe (?:bedoel|weet|kom) je\b.*|(?:ik )?(?:begrijp|snap) (?:het|je|dat|de vraag)(?: \w+)* niet|wat (?:bedoel je|is dat|zeg je)\b.*|(?:welke|wie is|wat is) [\w'’-]+|leg (?:dat |het )?(?:eens )?uit|wanneer (?:was|is) dat|waar (?:gaat|staat|heb je) (?:dat|het)\b.*)\W*")
+OVERLEG_SOMS = re.compile(r"(?i)\W*(?:soms|af en toe|niet altijd|meestal niet|alleen|enkel|niet elke|onregelmatig|het hangt ervan af|dat wisselt|toevallig)\b.*")
+OVERLEG_VERDER = re.compile(r"(?i)\W*(?:verder|ga (?:maar )?(?:verder|door)|nog(?: meer)?|doe maar|volgende)\W*")
+OVERLEG_TERUG = re.compile(r"(?i)\W*(?:klaar|(?:ga (?:maar )?)?(?:verder|door)(?: met (?:het |ons )?overleg(?:gen)?)?|terug naar (?:het |ons )?overleg)\W*")
+DAT_IS = re.compile(r"(?i)\W*(?:ja\W+|nee\W+)?(?:dat|die|hij|zij|ze) (?:is|zijn) (?:een|mijn|m['’]n|geen|onze) ")
+GEWOONTES_TOON = re.compile(r"(?i)(?:(?:toon|geef|noem|lees|wat zijn|welke zijn)(?: me| mij)? (?:al )?mijn (?:vaste )?gewoontes?|welke (?:vaste )?gewoontes? (?:heb ik|ken je|kent u|weet je)(?: .{0,20})?)(?: voor)?")
+GEWOONTE_WEG = re.compile(r"(?i)(?:vergeet|wis|verwijder|schrap)(?: maar)? (?:de |mijn )?gewoonte(?: (?:van|met|bij|om|over))?(?: te)? (?P<wat>.{2,60})")
+EIGEN_ROL = re.compile(r"(?i)(?:(?:ja|nee|neen)\W+)?(?:(?:dat|die|hij|zij|ze|het) (?:is|zijn) )?(?:mijn|m['’]n|onze|de|een) (?!vraag|agenda|lijst|taak)([^\W\d_]{4,20})(?: van (?:mij|ons))?")
+AANLOOP = re.compile(r"(?i)^\W*(?:(?:goh|euh+|uh+|uhm|mm+|ah|oh|hm+|wel|nou|tja|awel|bwa|allee|zeg|dus)\b\W+)+")
+ANDERE_VRAAG = re.compile(r"(?i)\W*(?:wat|wanneer|hoe|hoeveel|waar|waarom|welke?|wie|zet|plan|maak|bel|stuur|noteer|herinner|onthoud|zoek|open|start|toon|lees|navigeer|nieuwe?|voeg|heb ik|moet)\b")
+WIE_IS = re.compile(r"(?i)(?:wie is|ken je|wat weet je (?:allemaal )?(?:over|van)) (?P<wie>[^?]{2,40})")
+WIE_ROL = re.compile(r"(?i)(?:hoe (?:heet|heten)|wie (?:is|zijn)|wat is de naam van|weet je hoe) (?:mijn|m['’]n|onze) (?P<rol>\w{3,20})(?: heet)?")
+
+
+def _overleg_om(w, van):
+    """Zet de tijd om naar tekst of terug, ook in het overleg dat eronder openstaat."""
+    return w and {**w, "tijd": van(w["tijd"]), "eerder": _overleg_om(w.get("eerder"), van)}
+
+
+def laad_overleg():
+    """Start de assistent midden in een overleg opnieuw, dan gaat het gewoon verder."""
+    global overleg_geladen
+    if not overleg_geladen:
+        overleg_geladen = True
+        for g, w in json.loads(lees_instelling("overleg_staat") or "{}").items():
+            overleg_bezig[int(g)] = _overleg_om(w, datetime.fromisoformat)
+
+
+def bewaar_overleg():
+    nu = datetime.now()
+    zet_instelling("overleg_staat", json.dumps({g: _overleg_om(w, lambda t: t.isoformat()) for g, w in list(overleg_bezig.items()) if nu - w["tijd"] < OVERLEG_WACHT}, ensure_ascii=False))
+
+
+def leer_vragen(alleen_namen=False):
+    """Alles wat ik je wil vragen, het belangrijkste eerst. Wat je naar later verschoof, komt morgen terug."""
+    later, vandaag, uit = json.loads(lees_instelling("leer_later") or "{}"), str(date.today()), []
+    if not alleen_namen:
+        stil = {wie_sleutel(k["naam"]) for k in lees_kaarten() if not k["meedenken"]}
+        for g in lees_gewoontes():
+            if g["wie"] in stil:
+                continue
+            if is_gestopt(g):
+                uit.append({"soort": "gestopt", "id": "g%d" % g["id"], "g": g})
+            elif g["staat"] == "vermoeden":
+                uit.append({"soort": "gewoonte", "id": "g%d" % g["id"], "g": g})
+        uit.sort(key=lambda v: v["soort"] != "gestopt")
+    uit += [{"soort": "naam", "id": "n" + n["wie"], "n": n} for n in onbekende_namen()]
+    return [v for v in uit if later.get(v["id"], "") != vandaag]
+
+
+def stel_vraag(v):
+    if v["soort"] == "naam":
+        n = v["n"]
+        if n["van"] == "notitie":
+            return f"In je notitie{' bij ' + n['bij'] if n['bij'] else ''} staat {n['naam']}. Wie is dat?"
+        if n["soort"] == "Zelfstandig" and not v.get("open"):
+            return f"{n['naam']} staat {'' if n['keren'] == 1 else str(n['keren']) + ' keer '}in je agenda voor je zelfstandig werk. Is dat een klant?"
+        if n["wat"] and n["wat"] != "activiteit":
+            return f"{n['naam']} staat in je agenda. Wie is dat voor jou? Bijvoorbeeld familie, een vriend, een klant of een collega."
+        return f"Wie of wat is {n['naam']}? Bijvoorbeeld familie, een vriend, een klant, een collega, of geen persoon."
+    g = v["g"]
+    if v["soort"] == "gestopt":
+        return f"{met_hoofdletter(noem_ritme(g))} had je meestal {g['naam']}, maar dat zag ik al vier keer niet meer. Is dat gestopt?"
+    if g["ritme"] == "duur":
+        return f"Bij {g['naam']} noteer je meestal {noem_werktijd(abs(g['minuten']))} {'meer' if g['minuten'] > 0 else 'minder'} dan je plant, {g['bewijs']}. Zal ik daar voortaan rekening mee houden?"
+    if g["bron"] == "verteld":
+        return f"In mijn geheugen staat dat je {noem_ritme(g)} {g['naam']} hebt{', ' + noem_tijd(g) if noem_tijd(g) else ''}. Is dat een vaste gewoonte?"
+    k = zoek_kaart(g["naam"])
+    bij = f"Je was {g['bewijs']} bij {g['naam']}" if k and k["band"] != "geen" else f"{g['naam']} stond {g['bewijs']} in je agenda"
+    keer = {"week": "", "2weken": f", {noem_ritme(g)}", "maand": f", {noem_ritme(g)}"}[g["ritme"]]
+    return f"{bij}{keer}{', meestal ' + noem_tijd(g) if noem_tijd(g) else ''}{', en enkel in schoolweken' if g['school'] else ''}. Is dat een vaste gewoonte?"
+
+
+def zet_later(v):
+    vandaag = str(date.today())
+    later = {k: d for k, d in json.loads(lees_instelling("leer_later") or "{}").items() if d == vandaag}
+    zet_instelling("leer_later", json.dumps({**later, v["id"]: vandaag}))
+
+
+def leg_uit(v):
+    """"Waarom vraag je dat?" of "wie bedoel je?": waar ik het gezien heb."""
+    wie, vandaag = v["n"]["wie"] if v["soort"] == "naam" else v["g"]["wie"], date.today()
+    keren = [f"{r['wat']} op {noem_dag(date.fromisoformat(r['begin'][:10]))}" for r in reversed(_leer_rijen("SELECT * FROM tijdlijn WHERE wie = ? ORDER BY begin DESC LIMIT 3", wie))]
+    if len(keren) < 3:
+        keren += [f"{a['titel']} op {noem_dag(date.fromisoformat(a['begin'][:10]))}" for a in zoek_afspraken(vandaag, vandaag + timedelta(days=60)) if onderwerp(a["titel"])[0] == wie][:1]
+    uit = f"Ik zag dit: {'; '.join(keren)}." if keren else "Het staat in een notitie of in mijn geheugen."
+    return uit + (" Als ik weet wie het is, begrijp ik je agenda beter. Wie is het voor jou?" if v["soort"] == "naam" else
+                  " Is het gestopt?" if v["soort"] == "gestopt" else " Als het vast is, kan ik er later rekening mee houden. Is het een vaste gewoonte?")
+
+
+def verwerk_antwoord(w, tekst):
+    """Jouw antwoord op de open vraag. Geeft (uitleg, is de vraag klaar), of None als dit geen antwoord is."""
+    v = w["vraag"]
+    t = kale_opdracht(tekst).strip(" .!")
+    if OVERLEG_NOOIT.fullmatch(tekst):
+        with db_slot, db:
+            if v["soort"] == "naam":
+                db.execute("INSERT OR IGNORE INTO vergeten (afdruk) VALUES (?)", (afdruk("wie", v["n"]["wie"]),))
+            else:
+                db.execute("UPDATE gewoontes SET staat = 'nooit' WHERE id = ?", (v["g"]["id"],))
+        return "Goed, dat vraag ik niet meer.", True
+    if OVERLEG_UITLEG.fullmatch(tekst) and len(t.split()) <= 7:
+        return leg_uit(v), False
+    if OVERLEG_LATER.fullmatch(tekst) or v["soort"] == "naam" and re.match(r"(?i)\W*(?:die |dat )?(?:ken ik niet|zegt me niets)", tekst):
+        zet_later(v)
+        return "Goed, een andere keer.", True
+    ja, nee = OVERLEG_JA.match(tekst) or JA.fullmatch(tekst), OVERLEG_NEE.match(tekst) or NEE.fullmatch(tekst)
+    if v["soort"] == "naam":
+        n, open_ = v["n"], v.get("open") or v["n"]["soort"] != "Zelfstandig" or v["n"]["van"] == "notitie"
+        if not w.get("vertaald") and ANDERE_VRAAG.match(tekst) or tekst.rstrip().endswith("?") or is_hulp(tekst) or logboek_past(tekst):
+            return None
+        band = lees_band(re.sub(r"(?i)^\W*(?:nee|neen)\b\W*(?:geen klant\b)?|\bgeen klant\b", "", tekst)) if len(t.split()) <= 14 else None
+        if not band and (g := EIGEN_ROL.fullmatch(t)):  # "de aannemer", "mijn schilder"
+            band = "kennis", g[1].casefold()
+        if band and band[0] != "geen" and (g := re.search(rf"(?i)\b{re.escape(band[1])} van (mijn|m['’]n|onze|de|een) \w+", tekst)):
+            # "de man van mijn zus" is familie, "de papa van een leerling" niet
+            band = band[0] if g[1].casefold() not in ("de", "een") else "school" if "leerling" in g[0].casefold() else "kennis", g[0].casefold()
+        if w.get("vertaald") and (not band or band[1] == "school") and 1 < len(t.split()) <= 8:
+            band = "kennis", t[:1].lower() + t[1:]  # het model zegt dat dit een persoon is: dan bewaar ik jouw woorden
+        if not band and ja and not open_:
+            band = "klant", "klant"
+        if band:
+            bewaar_kaart(n["naam"], *band, plaats=n["plaats"] if band[0] != "geen" and lijkt_adres(n["plaats"]) else "")
+            return (f"Goed, {n['naam']} is geen persoon." if band[0] == "geen" else f"Genoteerd: {n['naam']}, {band[1]}."), True
+        if nee and not open_:
+            v["open"] = True
+            return "", False
+        if (ja or nee) and open_:
+            return f"Wie is {n['naam']} dan? Zeg bijvoorbeeld: een vriend, mijn zus, een klant, of geen persoon.", False
+        return None
+    g = v["g"]
+    if v["soort"] == "gestopt" and OVERLEG_GESTOPT.fullmatch(tekst) and not re.search(r"(?i)\bniet (?:gestopt|voorbij|afgelopen)\b", tekst):
+        ja = True
+    if v["soort"] == "gestopt" and (ja or nee):
+        with db_slot, db:
+            db.execute("UPDATE gewoontes SET staat = ?, sinds = ? WHERE id = ?", ("voorbij" if ja else "ja", str(date.today()), g["id"]))
+        return ("Goed, dan reken ik er niet meer op." if ja else "Goed, dan blijft het staan."), True
+    if OVERLEG_GESTOPT.fullmatch(tekst) or re.search(r"(?i)\bdus\b.*\bniet meer\b", tekst):
+        staat, uitleg = "voorbij", "Goed, dat is gestopt."
+    elif OVERLEG_SOMS.fullmatch(tekst):
+        staat, uitleg = "soms", "Goed, dan reken ik er niet vast op."
+    elif ja:
+        staat, uitleg = "ja", "Goed, daar hou ik rekening mee."
+    elif nee:
+        staat, uitleg = "nee", "Goed, dan is het geen gewoonte."
+    else:
+        return None
+    begin, einde, uren = lees_tijden(met_cijfers(tekst), g["begin"], g["einde"]) if staat == "ja" and g["ritme"] != "duur" else (g["begin"], g["einde"], None)
+    with db_slot, db:
+        db.execute("UPDATE gewoontes SET staat = ?, begin = ?, einde = ?, sinds = ? WHERE id = ?", (staat, begin, einde, str(date.today()), g["id"]))
+    if w.get("vertaald") and staat in ("ja", "soms", "nee"):  # uit vrije woorden afgeleid: dan zeg ik wat ik begreep
+        uitleg = {"ja": "Ik begrijp dat het vast is, dus daar hou ik rekening mee.", "soms": "Ik begrijp dat het wisselt, dus ik reken er niet vast op.", "nee": "Ik begrijp dat het geen vaste gewoonte is."}[staat]
+    if uren:
+        uitleg = f"Aangepast en bewaard: {noem_gewoonte({**g, 'begin': begin, 'einde': einde})}."
+    return uitleg, True
+
+
+def volgende_leervraag(w):
+    """De volgende vraag, of de afronding."""
+    if w["gesteld"] >= OVERLEG_VIJF and leer_vragen(w["namen"]):
+        w.update(vraag=None, gesteld=0, stap="verder")
+        return f"Dat waren er {OVERLEG_VIJF}. Ik heb er nog {len(leer_vragen(w['namen']))}. Zal ik verdergaan?"
+    if vragen := leer_vragen(w["namen"]):
+        w.update(vraag=vragen[0], gesteld=w["gesteld"] + 1, stap="vraag")
+        return stel_vraag(vragen[0])
+    w.update(vraag=None, stap="vertel")
+    return ("Dat waren al mijn vragen. " if w["begonnen"] else "") + 'Is er iets nieuws dat ik moet weten? Zeg bijvoorbeeld "op donderdag ga ik voortaan zwemmen" of "Els is mijn zus". Of zeg "klaar".'
+
+
+def begin_overleg(namen):
+    w = {"tijd": datetime.now(), "vraag": None, "gesteld": 0, "namen": namen, "stap": "", "begonnen": False}
+    overleg_bezig[dit_gesprek()] = w
+    if not leren_aan():
+        overleg_bezig.pop(dit_gesprek(), None)
+        return 'Leren staat uit. Zet het aan op het scherm Verslagen, bij "Wat ik over je weet".'
+    n = len(leer_vragen(namen))
+    if n:
+        kop = f"Ik heb {'een vraag' if n == 1 else f'{n} vragen'} voor je." + (' Zeg "klaar" als je wilt stoppen.' if n > 1 else "")
+    else:
+        aantal = _leer_rijen("SELECT COUNT(*) AS n FROM tijdlijn")[0]["n"]
+        kop = ("Ik ken iedereen in je agenda. " if namen else "Ik heb nu geen vragen. ") + f"Ik leer sinds {noem_dag(leer_van())} en ken {aantal} {'moment' if aantal == 1 else 'momenten'}."
+        if not namen and date.today() - leer_van() < timedelta(days=35):
+            kop += " Een vast ritme herken ik pas na een vijftal weken."
+    uit = kop + "\n\n" + volgende_leervraag(w)
+    w["begonnen"] = bool(n)
+    return uit
+
+
+def leg_voor(w, t):
+    """Vertelde je iets nieuws? Een gewoonte herhaal ik eerst, een persoon bewaar ik meteen."""
+    if p := ontleed_persoon(t):
+        bewaar_kaart(*p)
+        return f"Genoteerd: {p[0]}, {p[2]}."
+    if g := ontleed_gewoonte(t):
+        w.update(stap="bevestig", nieuw=g)
+        tijd = f", {noem_tijd(g)}" if noem_tijd(g) else ""
+        week = f" De eerstvolgende keer is {noem_dag(next(verwacht(g, date.today(), date.today() + timedelta(days=40))))}." if g["ritme"] == "2weken" and not g["school"] else ""
+        return f"{met_hoofdletter(noem_ritme(g))}: {g['naam']}{tijd}.{week} Klopt dat?"
+    return ""
+
+
+def antwoord_overleg(tekst, vertaald=False):
+    """Geeft het antwoord als deze zin bij het leren hoort, anders None."""
+    gesprek, w = dit_gesprek(), overleg_bezig.get(dit_gesprek())
+    if w:
+        tekst = AANLOOP.sub("", tekst) or tekst
+    t = kale_opdracht(tekst).strip(" .!?")
+    if OVERLEG_START.fullmatch(t) or KENNIS_START.fullmatch(t):
+        return begin_overleg(bool(KENNIS_START.fullmatch(t)))
+    if GEWOONTES_TOON.fullmatch(t):
+        vast = [g for g in lees_gewoontes() if g["staat"] in ("ja", "gepland")]
+        return "Je vaste gewoontes:\n" + "\n".join(f"- {met_hoofdletter(noem_gewoonte(g))}" for g in vast) if vast else 'Ik ken nog geen vaste gewoontes. Zeg "laten we overleggen" om er samen over te praten.'
+    if g := GEWOONTE_WEG.fullmatch(t):
+        wie = onderwerp(g["wat"])[0]
+        raak = [x for x in lees_gewoontes() if wie and (wie == x["wie"] or wie in x["wie"].split())]
+        if raak:
+            for x in raak:
+                wis_gewoonte(x["id"])
+            return "Vergeten: " + "; ".join(noem_gewoonte(x) for x in raak) + "."
+        return f"Ik ken geen gewoonte met {g['wat']}."
+    if g := WIE_ROL.fullmatch(t):
+        rol = re.sub(r"(?:en|s)$", "", g["rol"].casefold())
+        namen = [k["naam"] for k in lees_kaarten() if k["rol"] and re.sub(r"(?:en|s)$", "", k["rol"].casefold().split()[-1]) == rol]
+        return f"{' en '.join(filter(None, [', '.join(namen[:-1]), namen[-1]]))}." if namen else None
+    if (g := WIE_IS.fullmatch(t)) and (k := zoek_kaart(g["wie"])) and k["id"] and k["band"] != "geen":
+        laatst = _leer_rijen("SELECT begin FROM tijdlijn WHERE wie = ? AND bron IN ('agenda', 'verslag') ORDER BY begin DESC LIMIT 1", wie_sleutel(k["naam"]))
+        return f"{k['naam']}: {noem_band(k)}." + (f" Adres: {k['plaats']}." if k["plaats"] else "") + (f" Laatste keer: {noem_dag(date.fromisoformat(laatst[0]['begin'][:10]))}." if laatst else "") + geheugen_bij_agenda(t)
+    # Een los antwoord telt alleen vlak na mijn eigen vraag. Ging het intussen over iets anders, dan is "ja" niet voor mij.
+    laatste = next((b for b in reversed(lees_berichten(6)) if b["rol"] == "assistent"), None)
+    if w:
+        w["vertaald"] = vertaald
+    open_ = w and datetime.now() - w["tijd"] < OVERLEG_WACHT and laatste and laatste["tekst"] == w.get("tekst")
+    if w and not open_ and datetime.now() - w["tijd"] < OVERLEG_WACHT and (OVERLEG_TERUG.fullmatch(tekst) or OVERLEG_JA.match(tekst) and laatste and laatste["tekst"].endswith(OVERLEG_NOOT)):  # je vroeg iets anders tussendoor
+        w["tijd"] = datetime.now()
+        if re.match(r"(?i)\W*klaar", tekst):
+            open_ = True
+        elif w["stap"] == "vraag":
+            return stel_vraag(w["vraag"])
+        elif w["stap"] in ("vertel", "verder"):
+            return volgende_leervraag(w)
+    if w and not open_ and datetime.now() - w["tijd"] < OVERLEG_WACHT and w["stap"] == "vraag" and w["vraag"]["soort"] == "naam" and DAT_IS.match(tekst):
+        open_ = True  # "ja, dat is een klant" kan alleen over mijn vraag gaan
+    if not open_:
+        if w and (datetime.now() - w["tijd"] >= OVERLEG_WACHT or w["stap"] == "bevestig"):
+            overleg_bezig.pop(gesprek, None)
+            w = None
+        # Ook buiten een overleg mag je iets vertellen, maar dan moet het duidelijk over jezelf gaan.
+        zelf = re.match(r"(?i)(?:ik|we|wij|elke|iedere|op|voortaan|om de)\b", t) and re.search(r"(?i)\b(?:ik|we|wij)\b", t)
+        if not (zelf or ontleed_persoon(t)) or tekst.rstrip().endswith("?") or not leren_aan():
+            return None
+        w = {"tijd": datetime.now(), "vraag": None, "gesteld": 0, "namen": False, "stap": "", "begonnen": False, "los": True, "eerder": w and w.get("eerder", w)}
+        if uit := leg_voor(w, t):
+            if w["stap"] == "bevestig":
+                overleg_bezig[gesprek] = w
+            return uit
+        return None
+    w["tijd"] = datetime.now()
+    if w["stap"] == "bevestig":
+        goed = JA.fullmatch(tekst) or re.match(r"(?i)\W*(?:ja|klopt|inderdaad)\b", tekst)
+        if not goed and not NEE.fullmatch(tekst):
+            if ontleed_gewoonte(t):  # je zegt het opnieuw, maar anders
+                return leg_voor(w, t)
+            if not OVERLEG_KLAAR.fullmatch(tekst):
+                return None if vertaald or andere_opdracht(tekst) else ONDUIDELIJK
+        if goed:
+            n = w["nieuw"]
+            n["begin"], n["einde"], uren = lees_tijden(met_cijfers(tekst), n["begin"], n["einde"])
+            bewaar_verteld(n)
+        uit = (f"Goed, bewaard: {noem_gewoonte(n)}." if uren else "Goed, dat onthoud ik als gewoonte.") if goed else "Goed, dan bewaar ik het niet."
+        if w.get("los"):
+            overleg_bezig.pop(gesprek, None)
+            if w["eerder"]:  # het overleg van daarnet staat nog open
+                overleg_bezig[gesprek] = {**w["eerder"], "tijd": datetime.now(), "tekst": ""}
+            return uit
+        w["stap"] = "vertel"
+        return uit + " Nog iets?"
+    if OVERLEG_KLAAR.fullmatch(tekst) or w["stap"] in ("vertel", "verder") and NEE.fullmatch(tekst):
+        overleg_bezig.pop(gesprek, None)
+        rest = len(leer_vragen(w["namen"]))
+        return "Goed, tot het volgende overleg." + (f" De andere {rest} vragen bewaar ik." if rest > 1 else " De laatste vraag bewaar ik." if rest else "")
+    if w["stap"] == "verder":
+        return volgende_leervraag(w) if OVERLEG_JA.match(tekst) or JA.fullmatch(tekst) or OVERLEG_VERDER.fullmatch(tekst) else None if vertaald or andere_opdracht(tekst) else ONDUIDELIJK
+    if w["stap"] == "vraag" and OVERLEG_TERUG.fullmatch(tekst):  # "verder", terwijl mijn vraag er nog staat
+        return stel_vraag(w["vraag"])
+    if w["stap"] == "vraag" and (uit := verwerk_antwoord(w, tekst)):
+        uitleg, klaar = uit
+        return f"{uitleg} {volgende_leervraag(w)}" if klaar else uitleg or stel_vraag(w["vraag"])
+    if uit := leg_voor(w, t):
+        if w["stap"] == "bevestig":
+            return uit
+        return f"{uit} " + (stel_vraag(w["vraag"]) if w["stap"] == "vraag" else "Nog iets?")
+    return None if vertaald or andere_opdracht(tekst) else ONDUIDELIJK
+
+
+# Begrijp ik je antwoord niet met vaste regels, dan leest het lokale model het, samen met mijn vraag.
+ONDUIDELIJK = "?"
+_LEER_KOP = "Jij stelde de gebruiker een vraag. De gebruiker antwoordt in gewone spreektaal. Wat bedoelt de gebruiker? Kies ander alleen als het een nieuwe vraag of opdracht is, of als het niets met jouw vraag te maken heeft.\n"
+# Per soort vraag: de keuzes, en voorbeelden.
+LEER_ANTWOORD = {
+    "gewoonte": (("ja", "nee", "soms", "gestopt", "later", "klaar", "uitleg", "ander"), _LEER_KOP + (
+        "ja: het is vast, meestal of elke keer. soms: het wisselt. nee: het is geen gewoonte. gestopt: vroeger wel, nu niet meer. later: wil nu niet antwoorden. klaar: wil stoppen met overleggen. uitleg: begrijpt jouw vraag niet.\n"
+        '"dat doen we al lang zo" -> {"bedoeling":"ja"}\n"we doen ons best om dat elke keer te halen" -> {"bedoeling":"ja"}\n"het gebeurt wel eens" -> {"bedoeling":"soms"}\n"dat was die ene keer maar" -> {"bedoeling":"nee"}\n'
+        '"de club bestaat niet meer, dus dat valt weg" -> {"bedoeling":"gestopt"}\n"daar moet ik eens over denken" -> {"bedoeling":"later"}\n"speel eens muziek" -> {"bedoeling":"ander"}\n"ik ben moe" -> {"bedoeling":"ander"}')),
+    "naam": (("persoon", "later", "klaar", "uitleg", "ander"), _LEER_KOP + (
+        "persoon: zegt wie of wat het is. Zet dat kort in zin, met woorden van de gebruiker. later: weet het niet of wil nu niet antwoorden. klaar: wil stoppen met overleggen. uitleg: begrijpt jouw vraag niet.\n"
+        '"daar speel ik voetbal mee, een maat dus" -> {"bedoeling":"persoon","zin":"een maat"}\n"iemand van de sportclub" -> {"bedoeling":"persoon","zin":"iemand van de sportclub"}\n"speel eens muziek" -> {"bedoeling":"ander","zin":""}')),
+    "vertel": (("gewoonte", "klaar", "ander"), _LEER_KOP + (
+        "gewoonte: vertelt iets wat elke week of maand terugkomt. Zet het in zin, zo: elke [dag] [uur] [wat]. klaar: er is niets meer.\n"
+        '"de kinderen hebben muziekles, dat is iedere vrijdag om vijf uur" -> {"bedoeling":"gewoonte","zin":"elke vrijdag om vijf uur muziekles"}\n"zaterdags gaan we langs bij Jef" -> {"bedoeling":"gewoonte","zin":"elke zaterdag bij Jef"}\n'
+        '"ik denk dat we rond zijn" -> {"bedoeling":"klaar","zin":""}\n"dat was het zowat" -> {"bedoeling":"klaar","zin":""}\n"speel eens muziek" -> {"bedoeling":"ander","zin":""}')),
+    "ja of nee": (("ja", "nee", "klaar", "ander"), _LEER_KOP + '"dat mag je zo laten" -> {"bedoeling":"ja"}\n"dat heb je verkeerd" -> {"bedoeling":"nee"}\n"speel eens muziek" -> {"bedoeling":"ander"}'),
+}
+
+
+def andere_opdracht(tekst):
+    """Een duidelijke opdracht of vraag die niets met het overleg te maken heeft."""
+    return bool(ANDERE_VRAAG.match(tekst) or tekst.rstrip().endswith("?") or is_hulp(tekst) or logboek_past(tekst) or afspraak_past(tekst) or vlugge_opdracht(tekst))
+
+
+def versta_antwoord(w, tekst):
+    """Geeft je antwoord in woorden die ik ken, '' als het over iets anders gaat, of None als het niet lukte. Kan Gestopt geven."""
+    vraag = stel_vraag(w["vraag"]) if w["stap"] == "vraag" else w["tekst"].split("\n")[-1][-300:]
+    soort = w["stap"] if w["stap"] == "vertel" else w["vraag"]["soort"] if w["stap"] == "vraag" and w["vraag"]["soort"] in LEER_ANTWOORD else "ja of nee"
+    keuzes, uitleg = LEER_ANTWOORD[soort]
+    velden = {"bedoeling": {"type": "string", "enum": list(keuzes)}, **({"zin": {"type": "string"}} if soort in ("naam", "vertel") else {})}
+    try:
+        uit = json.loads(lees_ollama({"model": MODEL, "messages": met_kop("", uitleg, f'Jouw vraag: {vraag}\nAntwoord van de gebruiker: "{tekst}"'),
+                                      "format": {"type": "object", "properties": velden, "required": list(velden)}, "options": {"temperature": 0, "num_predict": 100}}))
+        bedoeling, zin = uit["bedoeling"], str(uit.get("zin", ""))
+    except (AIFout, ValueError, KeyError, TypeError):
+        return None
+    if bedoeling not in keuzes:
+        return None
+    if bedoeling == "ander":
+        return ""
+    if bedoeling in ("persoon", "gewoonte"):
+        bekend = set(re.findall(r"\w+", tekst.casefold())) | {re.sub(r"s$", "", x) for x in re.findall(r"\w+dags\b", tekst.casefold())} | {"elke", "ik", "ga", "naar", "op", "een", "de", "om", "mijn", "bij"}
+        return zin if zin and set(re.findall(r"\w+", zin.casefold())) <= bekend else None
+    return {"gestopt": "dat is gestopt", "uitleg": "waarom vraag je dat"}.get(bedoeling, bedoeling)
+
+
+def niet_begrepen(w):
+    if w["stap"] == "vraag" and w["vraag"]["soort"] == "naam":
+        kern = "Wie is dat voor jou? Zeg bijvoorbeeld: mijn zus, een vriend, een klant, of geen persoon."
+    elif w["stap"] == "vertel":
+        kern = 'Zeg het bijvoorbeeld zo: "elke zondag ga ik naar Tom".'
+    elif w["stap"] == "vraag" and w["vraag"]["soort"] == "gewoonte":
+        kern = "Is het een vaste gewoonte: ja, nee of soms?"
+    else:
+        kern = "Zeg ja of nee."
+    return f'Dat begreep ik niet. {kern} Of zeg {"" if w["stap"] == "vertel" else chr(34) + "later" + chr(34) + " of "}"klaar".'
+
+
+def meld_overleg():
+    """Vroeg je iets anders tussendoor, dan zeg ik hoe je terugkeert. De vraag zelf blijft open."""
+    w = overleg_bezig.get(dit_gesprek())
+    if not w or not w.pop("tussen", False) or datetime.now() - w["tijd"] >= OVERLEG_WACHT or dit_gesprek() in afspraak_bezig:
+        return
+    b = next(iter(lees_berichten(1)), None)
+    if b and b["rol"] == "assistent" and b["bron"] != "gestopt" and not b["tekst"].rstrip().endswith("?"):
+        with db_slot, db:
+            db.execute("UPDATE berichten SET tekst = ? WHERE id = ?", (f"{b['tekst']}\n\n{OVERLEG_NOOT}", b["id"]))
+
+
+def leren_in_gesprek(tekst):
+    gesprek = dit_gesprek()
+    if gesprek in wacht_verslag or gesprek in afspraak_bezig or gesprek in hulp_bezig or len(tekst) > 300 or getattr(lopend, "vang", None) is not None:
+        return False
+    laad_overleg()
+    kaal = kale_opdracht(tekst).strip(" .!?")
+    if OVERLEG_START.fullmatch(kaal) or KENNIS_START.fullmatch(kaal):
+        denk_na(altijd=True)  # niet in het spoor: wat ik zelf tel, hoef je niet ongedaan te kunnen maken
+    past, spoor = met_spoor(lambda: antwoord_overleg(tekst))
+    w = overleg_bezig.get(gesprek)
+    if past == ONDUIDELIJK:
+        try:
+            beter = versta_antwoord(w, tekst)
+        except Gestopt:
+            bewaar_bericht("ik", tekst, wie="aurora")
+            bewaar_bericht("assistent", "Gestopt. Er is niets gewijzigd.", "gestopt")
+            w["tekst"] = "Gestopt. Er is niets gewijzigd."
+            bewaar_overleg()
+            return True
+        past = None
+        if beter:
+            past, spoor = met_spoor(lambda: antwoord_overleg(beter, True))
+        if past is None and beter != "":
+            past = niet_begrepen(w)
+    if past is None:
+        if w:
+            w["tussen"] = w["stap"] != "bevestig"
+        return False
+    lopend.modus = "aurora"
+    bewaar_bericht("ik", tekst, wie="aurora")
+    try:
+        controleer_stop(vast=True)
+    except Gestopt:
+        pass  # het is al bewaard; "maak dat ongedaan" helpt
+    if w := overleg_bezig.get(gesprek):
+        w["tekst"] = past
+    bewaar_overleg()
+    bewaar_bericht("assistent", past, "agenda", spoor=spoor)
+    return True
+
+
+def overleg_open():
+    """Loopt er een overleg? Dan blijft je stem op de telefoon, tenzij je dat bij Instellingen anders koos."""
+    laad_overleg()
+    nu = datetime.now()
+    return lees_instelling("overleg_cloud", "0") != "1" and any(nu - w["tijd"] < OVERLEG_WACHT for w in list(overleg_bezig.values()))
+
+
+def is_overleg(tekst):
+    """Is deze zin zeker af? Dan hoeft de opname niet langer op stilte te wachten."""
+    t = kale_opdracht(tekst).strip(" .!?")
+    bezig = any(datetime.now() - w["tijd"] < OVERLEG_WACHT for w in list(overleg_bezig.values()))
+    return bool(OVERLEG_START.fullmatch(t) or KENNIS_START.fullmatch(t) or bezig and (JA.fullmatch(tekst) or NEE.fullmatch(tekst) or OVERLEG_KLAAR.fullmatch(tekst)))
+
+
+def raakt_kaart(tekst):
+    """Gaat de zin over iemand die ik ken of over een gewoonte? Dan kijkt Aurora."""
+    woorden = set(re.findall(r"\w{3,}", tekst.casefold())) - KLEINE_WOORDEN
+    return bool(re.search(r"(?i)\bgewoontes?\b", tekst) and re.search(r"(?i)\bmijn\b", tekst)
+                or woorden & {x for k in lees_kaarten() if k["band"] != "geen" for x in re.findall(r"\w{3,}", f"{k['naam']} {k['bijnamen']}".casefold())}
+                or woorden & {x for g in lees_gewoontes() if g["staat"] == "ja" for x in re.findall(r"\w{4,}", g["naam"].casefold())})
+
+
+# --- Het scherm "Wat ik over je weet" ---
+
+def wis_gewoonte(nummer):
+    with db_slot, db:
+        if g := db.execute("SELECT afdruk FROM gewoontes WHERE id = ?", (nummer,)).fetchone():
+            db.execute("INSERT OR IGNORE INTO vergeten (afdruk) VALUES (?)", (g["afdruk"],))
+            db.execute("DELETE FROM gewoontes WHERE id = ?", (nummer,))
+
+
+def wis_moment(nummer):
+    with db_slot, db:
+        if r := db.execute("SELECT afdruk FROM tijdlijn WHERE id = ?", (nummer,)).fetchone():
+            db.execute("INSERT OR IGNORE INTO vergeten (afdruk) VALUES (?)", (r["afdruk"],))
+            db.execute("DELETE FROM tijdlijn WHERE id = ?", (nummer,))
+
+
+def wis_persoon(nummer):
+    """Vergeet iemand helemaal: de kaart, de momenten en de gewoontes. Je agenda zelf blijft zoals ze is."""
+    with db_slot, db:
+        if k := db.execute("SELECT * FROM kaarten WHERE id = ?", (nummer,)).fetchone():
+            for naam in {k["naam"], *k["bijnamen"].split(",")} - {""}:
+                wie = wie_sleutel(naam)
+                db.execute("INSERT OR IGNORE INTO vergeten (afdruk) VALUES (?)", (afdruk("wie", wie),))
+                db.execute("DELETE FROM tijdlijn WHERE wie = ?", (wie,))
+                db.execute("DELETE FROM gewoontes WHERE wie = ?", (wie,))
+            db.execute("DELETE FROM kaarten WHERE id = ?", (nummer,))
+
+
+def wis_alles_geleerd():
+    with db_slot, db:
+        for tabel in ("tijdlijn", "kaarten", "gewoontes", "leerwerk", "vergeten"):
+            db.execute(f"DELETE FROM {tabel}")
+    zet_instelling("leer_van", str(date.today()))  # anders leer ik het meteen opnieuw uit je agenda
+    zet_instelling("leer_later", "")
+    overleg_bezig.clear()
+
+
+def post_leren(g):
+    """Van het scherm. Geeft een foutmelding of ''."""
+    doe, nummer = g["doe"], int(g.get("id") or 0)
+    if doe in ("aan", "stem"):
+        zet_instelling("leren" if doe == "aan" else "overleg_cloud", "1" if g["aan"] else "0")
+    elif doe == "gewoonte-staat" and g["staat"] in ("ja", "nee"):
+        with db_slot, db:
+            db.execute("UPDATE gewoontes SET staat = ?, sinds = ? WHERE id = ?", (g["staat"], str(date.today()), nummer))
+    elif doe == "kaart":
+        band = str(g["band"])
+        return bewaar_kaart(str(g["naam"]), band, str(g.get("rol") or ""), str(g["plaats"]), str(g["bijnamen"]), nummer, bool(g.get("meedenken", True)))
+    elif doe in (wissen := {"gewoonte-weg": wis_gewoonte, "moment-weg": wis_moment, "kaart-weg": wis_persoon}):
+        wissen[doe](nummer)
+    elif doe == "alles-weg":
+        wis_alles_geleerd()
+    return ""
+
+
+def toon_leren():
+    """Alles voor het scherm. Wordt pas opgevraagd als je het openklapt."""
+    denk_na()
+    staten = {"ja": "vaste gewoonte", "gepland": "staat al in je agenda", "vermoeden": "vermoeden, nog niet bevestigd", "soms": "soms", "nee": "geen gewoonte", "nooit": "niet meer vragen", "voorbij": "gestopt"}
+    laatst = {r["wie"]: r["m"] for r in _leer_rijen("SELECT wie, MAX(begin) AS m FROM tijdlijn WHERE bron IN ('agenda', 'verslag') GROUP BY wie")}
+    bronnen = {"agenda": "agenda", "verslag": "verslag", "uren": "uren", "taak": "taak"}
+    return {
+        "aan": leren_aan(), "stem": lees_instelling("overleg_cloud", "0") == "1", "van": noem_dag(leer_van()), "vragen": len(leer_vragen()),
+        "gedacht": lees_instelling("leer_gedacht"), "aantal": _leer_rijen("SELECT COUNT(*) AS n FROM tijdlijn")[0]["n"], "banden": BANDEN,
+        "gewoontes": [{"id": g["id"], "tekst": met_hoofdletter(noem_gewoonte(g)), "staat": g["staat"], "uitleg": f"{staten[g['staat']]}, {g['bewijs']}"} for g in lees_gewoontes()],
+        "kaarten": [{**k, "uitleg": ", ".join(filter(None, [noem_band(k), k["plaats"], f"laatst {noem_dag(date.fromisoformat(laatst[wie_sleutel(k['naam'])][:10]))}" if wie_sleutel(k["naam"]) in laatst else ""]))} for k in lees_kaarten()],
+        "momenten": [{"id": r["id"], "tekst": r["wat"], "uitleg": f"{noem_dag(date.fromisoformat(r['begin'][:10]))}{' ' + r['begin'][11:16] if len(r['begin']) > 10 and not r['heledag'] else ''}, uit {bronnen[r['bron']]}"}
+                     for r in _leer_rijen("SELECT * FROM tijdlijn ORDER BY begin DESC, id DESC LIMIT 40")],
+    }
+
+
 # ---------------------------------------------------------------- 7. Spraak
 #
 # De pagina stuurt een opname naar deze telefoon. whisper.cpp zet ze hier om naar
@@ -7911,6 +9060,8 @@ def waarom_telefoon(toestel):
     """Waarom Groq deze opname niet deed. Voor de metingen bij Instellingen."""
     if verslag_verwacht() or time.monotonic() < alleen_hier.get(toestel, 0):
         return "verslag"
+    if overleg_open():
+        return "overleg"
     if toestel in lokale_toestellen():
         return "Lokaal gekozen"
     if not lees_cloud():
@@ -7919,7 +9070,7 @@ def waarom_telefoon(toestel):
 
 
 def blijft_hier(toestel):
-    return verslag_verwacht() or time.monotonic() < alleen_hier.get(toestel, 0) or toestel in lokale_toestellen()
+    return verslag_verwacht() or overleg_open() or time.monotonic() < alleen_hier.get(toestel, 0) or toestel in lokale_toestellen()
 
 
 def is_parakeet(programma):
@@ -8125,7 +9276,7 @@ def eigen_woorden():
     vandaag = date.today()
     teksten = [*lees_namen().values(), lees_naam()] + [c["zin"] for c in lees_commandos()[:15]] + [a["roepnaam"] for a in lees_toestelagendas(True)] + [a["naam"] for a in lees_agendas()] + [t["titel"] for t in lees_taken()[:15]]
     teksten += [i["product"] for i in lees_lijst()[:15]] + [f["tekst"] for f in lees_feiten()[-10:]]
-    teksten += [v["naam"] for v in lees_logboek()[:15]]
+    teksten += [v["naam"] for v in lees_logboek()[:15]] + [k["naam"] for k in lees_kaarten()[:20]]
     teksten += [a["titel"] for a in zoek_afspraken(vandaag - timedelta(days=2), vandaag + timedelta(days=21))]
     uit, gezien, lengte = [], set(SPRAAK_HINT.casefold().replace(",", " ").replace(".", " ").split()), 0
     for tekst in teksten:
@@ -8421,7 +9572,7 @@ def stel_wachtwoord_in():
 # Daarom kun je ze ook ophalen op je pc of een andere telefoon.
 
 BACKUP_MAP = Path(os.environ.get("ASSISTENT_BACKUPS", MAP / "backups"))
-BACKUP_TABELLEN = ("boodschappen", "taken", "gesprekken", "berichten", "geheugen", "verslagen", "commandos", "uren", "logboek")
+BACKUP_TABELLEN = ("boodschappen", "taken", "gesprekken", "berichten", "geheugen", "verslagen", "commandos", "uren", "logboek", "tijdlijn", "kaarten", "gewoontes", "leerwerk", "vergeten")
 BACKUP_DAGEN = 7  # zoveel dagelijkse kopieën blijven op de telefoon staan
 MAX_BACKUP = 60_000_000
 
@@ -8482,6 +9633,8 @@ def zet_terug(inhoud):
     """Vervangt de gegevens door die uit een back-up. Geeft (gelukt, tekst)."""
     afspraak_bezig.clear()
     hulp_bezig.clear()
+    overleg_bezig.clear()
+    zet_instelling("overleg_staat", "")
     wacht_keuze.clear()
     wacht_verbeter.clear()
     try:
@@ -8677,6 +9830,8 @@ class Pagina(BaseHTTPRequestHandler):
         elif self.path == "/api/timers":
             # De app kijkt hier vlak voor het alarm of je de timer niet op een ander toestel stopte.
             self.stuur(200, {"weg": [t["id"] for t in lees_timers("weg")][-50:]})
+        elif self.path == "/api/leren":
+            self.stuur(200, toon_leren())
         elif self.path == "/api/uren.csv":
             self.stuur(200, uren_csv(), "text/csv", bestand=f"uren-{date.today()}.csv")
         elif self.path == "/api/verslagen":
@@ -8779,6 +9934,9 @@ class Pagina(BaseHTTPRequestHandler):
             elif self.path == "/api/logboek-weg":
                 with db_slot, db:
                     db.execute("DELETE FROM logboek WHERE id = ?", (int(gegevens["id"]),))
+            elif self.path == "/api/leren":
+                fout = post_leren(gegevens)
+                return self.stuur(200, {**toon_leren(), "fout": fout})
             elif self.path == "/api/uren-weg":
                 with db_slot, db:
                     db.execute("DELETE FROM uren WHERE id = ?", (int(gegevens["id"]),))
@@ -9470,6 +10628,12 @@ nav .let-op { color: var(--fout); }
 #lo-form { display: block; padding: 12px 0 0; background: none; border: 0; } #lo-form label { display: block; margin: 8px 0 4px; }
 #lo-form input, #lo-form select { width: 100%; font: inherit; color: inherit; background: var(--vlak); border: 1px solid var(--rand); border-radius: 10px; padding: 8px 10px; }
 #lo-form button { margin-top: 12px; }
+#leren { margin: 18px 0; } #leren summary { cursor: pointer; } #leren summary h2 { display: inline; margin: 0; } #le-aantal { opacity: .75; margin-left: 6px; }
+#leren h3 { font-size: 1rem; margin: 20px 0 2px; }
+#le-form { display: block; padding: 12px 0 0; background: none; border: 0; } #le-form label:not(.vink) { display: block; margin: 8px 0 4px; }
+#le-form input:not([type=checkbox]), #le-form select { width: 100%; font: inherit; color: inherit; background: var(--vlak); border: 1px solid var(--rand); border-radius: 10px; padding: 8px 10px; }
+#le-form .vink, #le-form button { margin-top: 12px; }
+#le-gewoontes .g { flex-wrap: wrap; } #le-gewoontes .g > div { flex: 1 1 100%; }
 #meer h1 { padding: 16px 0 8px; }
 #meer .groep { border-top: 1px solid var(--rand); } #meer .groep:last-of-type { border-bottom: 1px solid var(--rand); }
 #meer .groep > summary { display: grid; grid-template-columns: minmax(0, 1fr) auto 20px; column-gap: 10px; align-items: center; min-height: 60px; padding: 10px 0; cursor: pointer; list-style: none; }
@@ -9614,6 +10778,36 @@ nav .let-op { color: var(--fout); }
       <button type="button" class="knop" id="lo-niet" hidden>Annuleer</button>
       <p id="lo-uitslag" role="status"></p>
     </form>
+  </details>
+  <details id="leren">
+    <summary><h2>Wat ik over je weet</h2> <span id="le-aantal"></span></summary>
+    <p id="le-stand"></p>
+    <button type="button" class="knop" id="le-overleg">Overleg nu</button>
+    <label class="vink"><input type="checkbox" id="le-aan"><span>Leren in stille momenten</span></label>
+    <label class="vink" id="le-stemrij"><input type="checkbox" id="le-stem"><span>Vlotter overleggen: Groq zet mijn stem dan om naar tekst. Staat dit uit, dan blijft je stem tijdens een overleg op de telefoon. Dat duurt langer.</span></label>
+    <h3>Gewoontes</h3>
+    <div id="le-gewoontes"></div>
+    <h3>Mensen</h3>
+    <div id="le-kaarten"></div>
+    <form id="le-form" autocomplete="off">
+      <label for="le-naam">Naam</label>
+      <input id="le-naam" required maxlength="60" placeholder="Bv. Els">
+      <label for="le-band">Wie is het?</label>
+      <select id="le-band"></select>
+      <label for="le-rol">Meer precies</label>
+      <input id="le-rol" maxlength="60" placeholder="Bv. zus">
+      <label for="le-plaats">Adres</label>
+      <input id="le-plaats" maxlength="140">
+      <label for="le-bijnamen">Andere namen, met een komma ertussen</label>
+      <input id="le-bijnamen" maxlength="200">
+      <label class="vink"><input type="checkbox" id="le-denk" checked><span>Over deze persoon meedenken</span></label>
+      <button id="le-knop">Toevoegen</button>
+      <button type="button" class="knop" id="le-niet" hidden>Annuleer</button>
+      <p id="le-uitslag" role="status"></p>
+    </form>
+    <h3>Laatste momenten</h3>
+    <div id="le-momenten"></div>
+    <p><button type="button" class="knop" id="le-weg">Alles wissen wat ik leerde</button></p>
   </details>
   <details id="uren">
     <summary><h2>Uren</h2> <span id="u-week"></span></summary>
@@ -11805,6 +12999,52 @@ function logboekKnop(a) {
   };
   return knop;
 }
+// --- Wat ik over je weet ---
+let leNummer = 0;
+async function haalLeren(gegevens) {
+  const r = await fetch("/api/leren", gegevens && {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(gegevens)}).catch(() => null);
+  const s = r && r.ok ? await r.json() : null;
+  if (s) toonLeren(s); else meld("le-uitslag", "Geen verbinding met de assistent.", true);
+  return s;
+}
+function toonLeren(s) {
+  $("le-aantal").textContent = s.vragen ? s.vragen + (s.vragen === 1 ? " vraag voor je" : " vragen voor je") : "";
+  $("le-stand").textContent = `Ik leer uit wat er gebeurde sinds ${s.van}, en ken nu ${s.aantal} ${s.aantal === 1 ? "moment" : "momenten"}. Dit blijft op je telefoon. Een vermoeden gebruik ik pas als jij het bevestigt.`;
+  $("le-aan").checked = s.aan; $("le-stem").checked = s.stem; $("le-stemrij").hidden = !(laatste && laatste.cloud);
+  const rij = (v, knoppen) => {
+    const r = maak("div", "g"), info = maak("div", "", v.tekst || v.naam);
+    info.append(maak("small", "", v.uitleg)); r.append(info, ...knoppen);
+    return r;
+  };
+  const knop = (tekst, wat, actie) => { const k = maak("button", "knop", tekst); k.type = "button"; k.setAttribute("aria-label", tekst + ": " + wat); k.onclick = actie; return k; };
+  const wis = (wat, doe, id) => { const k = zeker(maak("button", "knop", "Wissen"), () => { if (doe === "kaart-weg" && leNummer === id) leKlaar(); haalLeren({doe, id}); }); k.setAttribute("aria-label", "Wissen: " + wat); return k; };
+  const vul = (id, lijst, leeg) => $(id).replaceChildren(...(lijst.length ? lijst : [maak("p", "zacht", leeg)]));
+  vul("le-gewoontes", s.gewoontes.map(g => rij(g, [
+    ...(["ja", "gepland"].includes(g.staat) ? [] : [knop("Klopt", g.tekst, () => haalLeren({doe: "gewoonte-staat", id: g.id, staat: "ja"}))]),
+    ...(g.staat === "vermoeden" ? [knop("Klopt niet", g.tekst, () => haalLeren({doe: "gewoonte-staat", id: g.id, staat: "nee"}))] : []), wis(g.tekst, "gewoonte-weg", g.id)])),
+    "Nog geen. Een vast ritme herken ik pas na een vijftal weken, maar je mag het me ook vertellen.");
+  vul("le-kaarten", s.kaarten.map(k => rij(k, [knop("Wijzig", k.naam, () => {
+    leNummer = k.id;
+    for (const v of ["naam", "band", "rol", "plaats", "bijnamen"]) $("le-" + v).value = k[v];
+    $("le-denk").checked = !!k.meedenken; $("le-knop").textContent = "Bewaar"; $("le-niet").hidden = false; $("le-naam").focus();
+  }), wis(k.naam, "kaart-weg", k.id)])), "Nog niemand. Je vaste klanten staan in het logboek.");
+  vul("le-momenten", s.momenten.map(m => rij(m, [wis(m.tekst, "moment-weg", m.id)])), "Nog niets.");
+  if (!$("le-band").options.length) $("le-band").replaceChildren(...Object.entries(s.banden).map(([id, naam]) => { const o = maak("option", "", naam); o.value = id; return o; }));
+}
+function leKlaar() { leNummer = 0; $("le-form").reset(); $("le-knop").textContent = "Toevoegen"; $("le-niet").hidden = true; }
+$("leren").ontoggle = () => { if ($("leren").open) haalLeren(); };
+$("le-aan").onchange = () => haalLeren({doe: "aan", aan: $("le-aan").checked});
+$("le-stem").onchange = () => haalLeren({doe: "stem", aan: $("le-stem").checked});
+$("le-niet").onclick = () => { leKlaar(); meld("le-uitslag", ""); };
+$("le-form").onsubmit = async e => {
+  e.preventDefault();
+  const s = await haalLeren({doe: "kaart", id: leNummer, naam: $("le-naam").value, band: $("le-band").value, rol: $("le-rol").value, plaats: $("le-plaats").value, bijnamen: $("le-bijnamen").value, meedenken: $("le-denk").checked});
+  if (!s) return;
+  meld("le-uitslag", s.fout || "Bewaard.", !!s.fout);
+  if (!s.fout) leKlaar();
+};
+$("le-overleg").onclick = () => { kies("home"); verstuur("Laten we overleggen"); };
+zeker($("le-weg"), () => { leKlaar(); haalLeren({doe: "alles-weg"}); });
 // --- Timers, uren en opdrachten voor de app ---
 let appOpdracht = null;  // wacht op het resultaat van een opdracht
 const appKan = () => { try { return app?.kan ? app.kan().split(" ") : []; } catch { return []; } };
@@ -12050,6 +13290,7 @@ def start():
     ollama_proces = start_ollama()
     threading.Thread(target=klaar_lus, daemon=True).start()
     threading.Thread(target=bijwerk_lus, daemon=True).start()
+    threading.Thread(target=denk_lus, daemon=True).start()
     adres = wifi_adres()
     print("\nDe assistent draait. Open in je browser:")
     print(f"  op deze telefoon:  http://127.0.0.1:{POORT}")
