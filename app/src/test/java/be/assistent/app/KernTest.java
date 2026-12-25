@@ -38,6 +38,7 @@ public class KernTest {
         assertFalse(Tekst.zegtZelf("Je hebt een vergadering", "nee"));
         assertEquals("nee", Trigger.kortWoord("{\"result\":[{\"conf\":1,\"word\":\"nee\"},{\"conf\":1,\"word\":\"[unk]\"}]}"));
         assertEquals("", Trigger.kortWoord("{\"result\":[{\"conf\":0.6,\"word\":\"stop\"}]}"));
+        assertEquals(java.util.List.of("stop", "nee", "stoppen", "stopcontact", "gestopt", "de", "hoofdstad", "van", "australië", "[unk]"), Trigger.metAntwoord("De hoofdstad van Australië: 14.00, de"));
     }
 
     @Test public void triggerwoord() {

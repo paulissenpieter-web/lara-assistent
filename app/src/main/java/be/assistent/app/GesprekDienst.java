@@ -621,7 +621,7 @@ public class GesprekDienst extends Service {
             if (vooraf.size() > VOORAF_NEE) vooraf.poll();
             boolean raak = trigger.hoorTijdensSpreken(s);
             String kort = trigger.kort();
-            if (raak && !(!kort.isEmpty() && Tekst.zegtZelf(antwoord, kort))) {
+            if (raak && (kort.isEmpty() || !Tekst.zegtZelf(antwoord, kort) && trigger.echtGezegd(antwoord))) {
                 spreker.stop();
                 if (kort.isEmpty()) wie = gehoord(trigger);
                 onderbroken = true;

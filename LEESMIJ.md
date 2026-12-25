@@ -20,3 +20,4 @@ Nieuw in 1.9 (code 10): alleen "hallo Aurora" geeft "Ja, ik luister." Geeft Andr
 Nieuw in 2.0 (code 11): herinneringen en andere meldingen via de app zelf (AppMeldingen, server 32, /api/app-meldingen), en duidelijke uitleg bij de locatie. "Bij gebruik van de app" volstaat nu om te meten terwijl de app openstaat.
 Nieuw in 2.1 (code 12): afspraken die zich herhalen (Agenda: herhaal, sla_over en kap; vraagt server 34). De app zegt met kan=herhaal dat ze dit aankan.
 Nieuw in 2.4 (code 15): "hallo" en de microfoonknop op Home zijn één gesprek (GesprekDienst.praat, Meekijker; vraagt server 43). Ze luistert 30 s verder zonder hallo, wegklikken of "stop" beëindigt het gesprek, ze verschijnt ook boven de andere schermen van de app, en Strip en Kat hebben armen en poten.
+Nieuw in 2.6 (code 17): ze houdt haar eigen stem uit de luidspreker niet meer voor "stop" of "nee" (Trigger.echtGezegd vergelijkt met de woorden van haar antwoord).

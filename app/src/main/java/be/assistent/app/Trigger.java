@@ -24,8 +24,13 @@ final class Trigger implements AutoCloseable {
     private static final double ZEKER_KORT = .9;  // een kort woord moet duidelijker zijn dan "hallo Aurora"
     private final Recognizer oor;
     private Recognizer oorSpreek;  // enkel terwijl de assistent praat: kent ook "stop" en "nee"
+    // Woorden die op "stop" lijken. Zonder deze houdt de herkenner "de stoppen zijn gesprongen" voor "stop".
+    private static final java.util.List<String> LIJKT_OP_STOP = java.util.List.of("stoppen", "stopcontact", "gestopt");
+    private static final double NEE_ECHT = .92, STOP_ECHT = .5;  // "een" en "minuten" lijken meer op "nee" dan iets op "stop"
+    private static final double ROND = 400;  // milliseconden voor en na het woord die mee bekeken worden
+    private final java.util.ArrayDeque<short[]> laatst = new java.util.ArrayDeque<>();  // de laatste seconden terwijl ze praat
     private String kort = "";
-    private double spreekGevoed, kortBegin;  // milliseconden, geteld zoals oorSpreek
+    private double spreekGevoed, kortBegin, kortEinde;  // milliseconden, geteld zoals oorSpreek
     private final String[] zinnen;
     private final String[][] woorden;
     private int welk;
@@ -61,6 +66,8 @@ final class Trigger implements AutoCloseable {
         gevoed += Opname.ms(s);
         if (oorSpreek == null) return oor.acceptWaveForm(s, s.length) && raak(oor.getResult());
         spreekGevoed += Opname.ms(s);
+        laatst.add(s);
+        if (laatst.size() * Opname.ms(s) > 5000) laatst.poll();
         if (!oorSpreek.acceptWaveForm(s, s.length)) return false;
         String json = oorSpreek.getResult();
         kort = "";
@@ -68,11 +75,51 @@ final class Trigger implements AutoCloseable {
         kort = kortWoord(json);
         double[] t = kort.isEmpty() ? null : plek(json, new String[]{kort});
         kortBegin = t == null ? 0 : t[0];
+        kortEinde = t == null ? 0 : t[1];
         return !kort.isEmpty();
     }
 
     /** "stop" of "nee" als dat haar onderbrak, anders "". */
     String kort() { return kort; }
+
+    /**
+     * Zei iemand echt "stop" of "nee", of was het haar eigen stem uit de luidspreker? De herkenner kent terwijl ze praat maar
+     * enkele woorden, en maakt van "hoofdstad" dan "stop". Daarom hier nog eens, met de woorden van haar antwoord erbij.
+     */
+    boolean echtGezegd(String antwoord) {
+        java.util.List<short[]> stuk = new java.util.ArrayList<>();
+        double tot = spreekGevoed;
+        for (java.util.Iterator<short[]> i = laatst.descendingIterator(); i.hasNext(); ) {
+            short[] s = i.next();
+            double van = tot - Opname.ms(s);
+            if (tot <= kortBegin - ROND) break;
+            if (van < kortEinde + ROND) stuk.add(0, s);
+            tot = van;
+        }
+        try (Recognizer r = new Recognizer(model, Wav.HZ, new JSONArray(metAntwoord(antwoord)).toString())) {
+            r.setWords(true);
+            for (short[] s : stuk) if (r.acceptWaveForm(s, s.length) && kortWoord(r.getResult(), kort)) return true;
+            return kortWoord(r.getFinalResult(), kort);
+        } catch (IOException | RuntimeException e) { return true; }  // lukt nakijken niet, dan telt wat we hoorden
+    }
+
+    private static boolean kortWoord(String json, String woord) {
+        try {
+            JSONArray r = new JSONObject(json).optJSONArray("result");
+            for (int i = 0; r != null && i < r.length(); i++)
+                if (r.getJSONObject(i).getString("word").equals(woord) && r.getJSONObject(i).getDouble("conf") >= (woord.equals("nee") ? NEE_ECHT : STOP_ECHT)) return true;
+        } catch (JSONException e) { /* dan is het niets */ }
+        return false;
+    }
+
+    /** De woorden om tussen te kiezen: die van haar antwoord, de onderbreekwoorden en wat daarop lijkt. */
+    static java.util.List<String> metAntwoord(String antwoord) {
+        java.util.Set<String> uit = new java.util.LinkedHashSet<>(java.util.List.of(ONDERBREEK));
+        uit.addAll(LIJKT_OP_STOP);
+        for (String w : antwoord.toLowerCase(java.util.Locale.ROOT).split("[^\\p{L}]+")) if (!w.isEmpty()) uit.add(w);
+        uit.add("[unk]");
+        return new java.util.ArrayList<>(uit);
+    }
 
     /** Hoeveel milliseconden geluid er kwam sinds dat woord begon. */
     double sindsKort() { return spreekGevoed - kortBegin; }
@@ -80,6 +127,7 @@ final class Trigger implements AutoCloseable {
     /** Zet het luisteren naar "stop" en "nee" klaar. Lukt dat niet, dan werkt het triggerwoord nog. */
     void beginSpreken() {
         kort = "";
+        laatst.clear();
         try {
             if (oorSpreek == null) {
                 java.util.List<String> lijst = woordenlijst(zinnen);
