@@ -26,14 +26,21 @@ final class PaginaBrug {
     }
 
     /** Volgt ook wat de app zelf zegt, bij "Hallo Aurora". Alleen terwijl de pagina te zien is. */
-    private final Spreker.Volger gesprek = new Spreker.Volger() {
+    private final GesprekDienst.Meekijker gesprek = new GesprekDienst.Meekijker() {
         @Override public void zin(String t) { stuur("zin", t, 0); }
         @Override public void woord(int plaats) { stuur("woord", "", plaats); }
         @Override public void stil() { stuur("stil", "", 0); }
+        @Override public void niveau(double luid) { stuur("niveau", "", luid); }
+        @Override public void gesprek(String fase, String wie, String vraag, String deel, boolean klaar, String fout) {
+            try {
+                stuur("gesprek", new JSONObject().put("fase", fase).put("wie", wie).put("vraag", vraag).put("deel", deel).put("klaar", klaar).put("fout", fout).toString(), 0);
+            } catch (JSONException e) { /* kan niet */ }
+        }
     };
     void kijkMee(boolean aan) {
-        if (aan) GesprekDienst.meekijker = gesprek;
+        if (aan) { GesprekDienst.meekijker = gesprek; GesprekDienst.meldNu(); }
         else if (GesprekDienst.meekijker == gesprek) { GesprekDienst.meekijker = null; stuur("stil", "", 0); }
+        Hologram.kijkNa();
     }
 
     private void stuur(String soort, String tekst, double waarde) {
@@ -44,6 +51,21 @@ final class PaginaBrug {
 
     @JavascriptInterface public String versie() { return BuildConfig.VERSION_NAME; }
     @JavascriptInterface public void instellingen() { if (scherm.vertrouwd()) scherm.runOnUiThread(scherm::instellingen); }
+
+    /** De microfoonknop op Home: precies hetzelfde gesprek als na het triggerwoord. */
+    @JavascriptInterface public void gesprek(String wie, boolean hardop) {
+        if (!scherm.vertrouwd()) return;
+        scherm.runOnUiThread(() -> scherm.metMicrofoon(() -> { spreker.stop(); GesprekDienst.praat(scherm, wie, hardop); },
+                () -> gesprek.gesprek("", wie, "", "", true, "De app mag de microfoon niet gebruiken. Zet dat aan bij de rechten van de app.")));
+    }
+
+    /** De knop uitduwen, hetzelfde als "stop" zeggen. */
+    @JavascriptInterface public void gesprekKnop() { GesprekDienst.knopUit(); }
+    /** Het gesprek is voorbij, bijvoorbeeld omdat je begint te typen. */
+    @JavascriptInterface public void gesprekUit() { GesprekDienst.klikWeg(); }
+
+    /** De pagina staat op Home, of net niet meer. */
+    @JavascriptInterface public void opHome(boolean ja) { if (scherm.vertrouwd()) { Hologram.paginaOpHome = ja; Hologram.kijkNa(); GesprekDienst.meldNu(); } }
 
     @JavascriptInterface public void luister() { luister(""); }
 

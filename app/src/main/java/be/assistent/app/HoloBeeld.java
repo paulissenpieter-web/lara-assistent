@@ -30,7 +30,7 @@ final class HoloBeeld extends FrameLayout {
     private String fase = "luister", zin;
 
     @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
-    HoloBeeld(Context c, String stijl, String naam, Runnable verberg) {
+    HoloBeeld(Context c, String stijl, String naam, Runnable klikWeg, Runnable verberg) {
         super(c);
         web = new WebView(c);
         web.setBackgroundColor(Color.TRANSPARENT);
@@ -56,14 +56,14 @@ final class HoloBeeld extends FrameLayout {
         rond.setColor(0xEB0C2F29);
         int rand = Scherm.dp(this, 6), maat = Scherm.dp(this, 48);
         kruis.setBackground(new android.graphics.drawable.InsetDrawable(rond, rand));
-        kruis.setContentDescription("Verberg " + naam);
-        kruis.setOnClickListener(v -> verberg.run());
+        kruis.setContentDescription("Stop het gesprek met " + naam);
+        kruis.setOnClickListener(v -> klikWeg.run());
         addView(kruis, new LayoutParams(maat, maat, Gravity.TOP | Gravity.END));
-        setOnClickListener(v -> verberg.run());
+        setOnClickListener(v -> klikWeg.run());
         web.loadUrl(BASIS + "index.html");
     }
 
-    // De webpagina zelf reageert niet op aanraken: een tik ergens op de figuur verbergt haar.
+    // De webpagina zelf reageert niet op aanraken: een tik ergens op de figuur sluit het gesprek.
     @Override public boolean onInterceptTouchEvent(android.view.MotionEvent e) { return e.getX() < getWidth() - Scherm.dp(this, 48) || e.getY() > Scherm.dp(this, 48); }
 
     private WebResourceResponse bestand(String link) {

@@ -124,8 +124,8 @@ final class Keuzes {
     void zetHologramDonker(boolean aan) { p.edit().putBoolean("hologram_donker", aan).apply(); }
     boolean hologramGevraagd() { return p.getBoolean("hologram_gevraagd", false); }
     void zetHologramGevraagd() { p.edit().putBoolean("hologram_gevraagd", true).apply(); }
-    /** De tekenstijl van Home. Strip en kat hebben nog geen armen, dan wordt het Tekenfilm. */
-    String gezicht() { return "aquarel".equals(p.getString("gezicht", "")) ? "aquarel" : "tekenfilm"; }
+    /** De tekenstijl van Home. Een stijl die de app niet kent, wordt Tekenfilm. */
+    String gezicht() { String s = p.getString("gezicht", ""); return java.util.Arrays.asList("aquarel", "strip", "kat").contains(s) ? s : "tekenfilm"; }
     void zetGezicht(String s) { p.edit().putString("gezicht", s).apply(); }
 
     boolean zelfBijwerken() { return p.getBoolean("bijwerken", true); }

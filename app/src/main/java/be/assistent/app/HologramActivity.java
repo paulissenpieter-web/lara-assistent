@@ -15,7 +15,7 @@ public class HologramActivity extends Activity {
         setTurnScreenOn(true);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         Keuzes k = new Keuzes(this);
-        beeld = new HoloBeeld(this, k.gezicht(), k.naam(GesprekDienst.wie), Hologram::verberg);
+        beeld = new HoloBeeld(this, k.gezicht(), k.naam(GesprekDienst.wie), Hologram::klikWeg, Hologram::verberg);
         if (!Hologram.toon(this, beeld)) { finish(); return; }
         FrameLayout l = new FrameLayout(this);
         Scherm.binnenRanden(l);

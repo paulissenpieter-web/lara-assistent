@@ -27,10 +27,11 @@ export const PLATEN = {
   aquarel: {hoogte: 1120, kader: [412, 790, 1040, 1065], gez: [92, 135], kop: [388, 285], straal: [185, 260], mond: [386, 354, 1.52, 1.16], kin: 422, kaak: 6, brY: 243, brauw: 5, oogL: [336, 267], oogR: [434, 264], oogMaat: 13, blik: [2.4, 1.2], zwaai: 5,
     lid: [{a: [307, 273], b: [361, 273], x: 334, boven: 238, onder: 285, huid: "#fbe6d2", plooi: "#d9a37e", rand: "#17110f", dik: 3.4}, {a: [405, 273], b: [462, 263], x: 434, boven: 236, onder: 283, huid: "#fdf4e8", plooi: "#d9a37e", rand: "#17110f", dik: 3.4}],
     lijn: [346,358, 351,360, 357,361.3, 370,360, 387,360.8, 400,359.6, 415,360, 421,358.5, 427,356], rek: .4, tuit: .62, rondte: 1.15, zak: 4, tanden: .62, op: 5, neer: 28, lip: [13, 25, 25, 62], binnen: {boven: "#1d0f0f", onder: "#6b2f2a", tand: "#fffdf5", tong: "#d98472", inkt: 1}},
-  kat: {zoom: 1.02, gez: [300, 270], kop: [388, 420], straal: [390, 370], mond: [389, 512, 2.4, 1.4], kin: 625, kaak: 9, brY: 312, brauw: 7, oogL: [300, 387], oogR: [480, 387], oogMaat: 36, blik: [7, 4], zwaai: 3, oren: [205, 215, 100, 115, 570, 215, 100, 115],
+  // vlak: welk stuk de tekening beslaat, als ze groter is dan 768 bij hoogte
+  kat: {vlak: [-96, 60, 960, 1120], kader: [384, 1000, 1070, 1010], gez: [300, 270], kop: [388, 420], straal: [390, 370], mond: [389, 512, 2.4, 1.4], kin: 625, kaak: 9, brY: 312, brauw: 7, oogL: [300, 387], oogR: [480, 387], oogMaat: 36, blik: [7, 4], zwaai: 3, oren: [205, 215, 100, 115, 570, 215, 100, 115],
     lidplek: [200, 310], lid: [{a: [226, 386], b: [337, 386], x: 281, boven: 336, onder: 434, rond: [281, 386, 55, 49], rand: "#4a200c", dik: 5}, {a: [444, 386], b: [551, 386], x: 497, boven: 336, onder: 434, rond: [497, 386, 54, 49], rand: "#4a200c", dik: 5}],
     lijn: [326.5,504.0, 340,509.8, 350,513.0, 362,515.0, 375,511.5, 383,506.2, 388.5,502.0, 394,506.2, 402,511.5, 415,515.0, 427,513.0, 437,509.8, 450.5,504.0], op: 4, neer: 44, rek: .3, tuit: .5, rondte: 1.15, lip: [8, 36, 34, 105], hoektand: [.25, 5, 15], binnen: {boven: "#2b0b0d", onder: "#7d2a2d", tand: "#fff8ec", tong: "#ef8d88", inkt: 0}},
-  strip: {gez: [165, 195], kop: [400, 400], straal: [270, 350], mond: [401, 500, 2.5, 1.62], kin: 612, kaak: 9, brY: 297, brauw: 8, oogL: [317, 340], oogR: [483, 337], oogMaat: 17, blik: [3.6, 1.6], zwaai: 3,
+  strip: {vlak: [-112, -20, 992, 1420], kader: [384, 1030, 1320, 1330], gez: [165, 195], kop: [400, 400], straal: [270, 350], mond: [401, 500, 2.5, 1.62], kin: 612, kaak: 9, brY: 297, brauw: 8, oogL: [317, 340], oogR: [483, 337], oogMaat: 17, blik: [3.6, 1.6], zwaai: 3,
     lid: [{a: [273, 341], b: [356, 350], x: 315, boven: 291, onder: 372, huid: "#d99368", plooi: "#5a3024", rand: "#0b0808", dik: 5}, {a: [445, 349], b: [529, 336], x: 486, boven: 291, onder: 372, huid: "#b8705c", plooi: "#3d201a", rand: "#0b0808", dik: 5}],
     lijn: [325,490, 334,493, 344,499, 352,501, 375,500.5, 390,503, 405,505, 420,502, 440,501, 455,499, 465,494, 474,485], op: 6, neer: 36, lip: [17, 34, 43, 104], binnen: {boven: "#070505", onder: "#160a0a", tand: "#f7e5c8", tong: "#93403a", inkt: 1.8}},
 };
@@ -64,7 +65,7 @@ export class Plaat {
     this.pM = new Float32Array((N + 1) * (K + 1) * 8); this.bM = gl.createBuffer(); this.rand = [];
   }
   beweegMond(L) {
-    const c = this.c, {cx, hw} = this.mm, [, br, rond, , bijt, knijp] = L.m, o = L.open, na = Math.max(0, L.traag), dikte = .24 * rond - .16 * Math.min(1, o) - .3 * knijp, hoek = -(L.lach - .7) * 1.6, [lb, hb, lo, ho] = c.lip, w = Math.max(.5, 1 + (br - 1.06) * (br > 1.06 ? c.rek ?? .85 : c.tuit ?? .85)), v = this.pM, N = this.N, K = this.K; let i = 0; this.rand = []; this.gat = o * (c.op + c.neer);
+    const c = this.c, V = c.vlak || [0, 0, 768, this.H], {cx, hw} = this.mm, [, br, rond, , bijt, knijp] = L.m, o = L.open, na = Math.max(0, L.traag), dikte = .24 * rond - .16 * Math.min(1, o) - .3 * knijp, hoek = -(L.lach - .7) * 1.6, [lb, hb, lo, ho] = c.lip, w = Math.max(.5, 1 + (br - 1.06) * (br > 1.06 ? c.rek ?? .85 : c.tuit ?? .85)), v = this.pM, N = this.N, K = this.K; let i = 0; this.rand = []; this.gat = o * (c.op + c.neer);
     const val = (y, lip, eind) => 1 - zacht((y - lip) / (eind - lip));
     for (const onder of [0, 1]) for (let r = 0; r <= K; r++) for (let k = 0; k <= N; k++) {
       const [x, s] = this.kolom[k], q = (x - cx) / hw, open = Math.abs(q) < 1 ? Math.pow(1 - Math.pow(Math.abs(q), (c.rondte ? 2 : 2.3) + rond), c.rondte || .85) : 0, af = r / K * (onder ? ho : hb), y = onder ? s + af : s - af;
@@ -73,7 +74,7 @@ export class Plaat {
       const lip = onder ? lo : lb, vol = Math.min(af, lip) * dikte * d * (1 - .5 * Math.min(1, q * q)), los = onder ? o + (na - o) * zacht(af / (lip * 1.1)) : o, kant = 1 + L.scheef * .16 * q;
       const dy = onder ? d * kant * (open * los * c.neer * (1 - .35 * bijt) - open * knijp * 1.6 - open * bijt * 3) + vol : -d * (open * o * c.op * (1 + rond * .5) - open * knijp * 1.2) - vol;
       const nx = cx + (x - cx) * (1 + (w - 1) * g * dx), ny = y + dy + ((c.zak || 0) * o * Math.min(1, q * q) + (hoek + L.scheef * q) * Math.min(1, q * q)) * g * d;
-      v[i++] = nx; v[i++] = ny; v[i++] = x / 768; v[i++] = y / this.H; if (!r && Math.abs(q) <= 1.001) { const n = k; if (onder) this.rand.find(z => z[3] === n)[2] = ny; else this.rand.push([nx, ny, ny, n]); }
+      v[i++] = nx; v[i++] = ny; v[i++] = (x - V[0]) / V[2]; v[i++] = (y - V[1]) / V[3]; if (!r && Math.abs(q) <= 1.001) { const n = k; if (onder) this.rand.find(z => z[3] === n)[2] = ny; else this.rand.push([nx, ny, ny, n]); }
     }
   }
   set kijk(v) { this.leven.kijk = v; }
@@ -109,12 +110,12 @@ export class Plaat {
   teken() {
     const L = this.leven; if (!this.klaar) return; this.beweegMond(L); this.teken2d(L);
     const gl = this.gl, c = this.c, U = this.u, d = this.doek, r = Math.min(devicePixelRatio || 1, 2), w = Math.round(d.clientWidth * r), h = Math.round(d.clientHeight * r); if (!w || !h) return; if (d.width !== w || d.height !== h) { d.width = w; d.height = h; } gl.viewport(0, 0, w, h);
-    const W = 768, H = this.H, [mx, breed, onder, hoog] = c.kader || [384, 768, 960, 960], s = Math.min(w / breed, h / hoog) * .97 * (1 + this.leun), px = w / 2 - mx * s, py = h - onder * s; this.schaal = [s, px, py, w, h]; gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
-    gl.uniform2f(U.uMaat, W, H); gl.uniform2f(U.uSchaal, s / w, s / h); gl.uniform2f(U.uPlek, px / w, py / h); gl.uniform2f(U.uGez, ...c.gez); gl.uniform2f(U.uStraal, ...c.straal); gl.uniform2f(U.uKop, ...c.kop); gl.uniform2f(U.uMond, c.mond[0], c.mond[1] + 8); gl.uniform2f(U.uOogL, ...c.oogL); gl.uniform2f(U.uOogR, ...c.oogR);
+    const W = 768, H = this.H, V = c.vlak || [0, 0, W, H], [mx, breed, onder, hoog] = c.kader || [384, 768, 960, 960], s = Math.min(w / breed, h / hoog) * .97 * (1 + this.leun), px = w / 2 - mx * s, py = h - onder * s; this.schaal = [s, px, py, w, h]; gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.uniform2f(U.uMaat, W, V[1] + V[3]); gl.uniform2f(U.uSchaal, s / w, s / h); gl.uniform2f(U.uPlek, px / w, py / h); gl.uniform2f(U.uGez, ...c.gez); gl.uniform2f(U.uStraal, ...c.straal); gl.uniform2f(U.uKop, ...c.kop); gl.uniform2f(U.uMond, c.mond[0], c.mond[1] + 8); gl.uniform2f(U.uOogL, ...c.oogL); gl.uniform2f(U.uOogR, ...c.oogR);
     const oor = c.oren || [0, 0, 0, 0, 0, 0, 0, 0]; gl.uniform4f(U.uOorL, ...oor.slice(0, 4)); gl.uniform4f(U.uOorR, ...oor.slice(4)); gl.uniform2f(U.uOor, -L.oor[0], L.oor[1]);
     const dicht = 1 - L.dicht; gl.uniform2f(U.uBlik, L.oog[0] * c.blik[0] * dicht, L.oog[1] * c.blik[1] * dicht); gl.uniform3f(U.uHoofd, L.h[0] * .1 + this.hoofd[0], L.h[1] * .085 + this.hoofd[1], L.h[2] * .05 + this.hoofd[2]); gl.uniform1f(U.uNek, c.kin + 20); gl.uniform1f(U.uKin, c.kin); gl.uniform1f(U.uKaak, Math.max(0, L.traag) * c.kaak); gl.uniform1f(U.uBrauw, (L.br + this.wenk) * c.brauw); gl.uniform1f(U.uBrY, c.brY); gl.uniform1f(U.uAdem, L.adem * 2.4); gl.uniform1f(U.uZwaai, L.zwaai * c.zwaai); gl.uniform1f(U.uOogMaat, c.oogMaat);
     const vast = () => { gl.bindBuffer(gl.ARRAY_BUFFER, this.vast); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.dVast); gl.vertexAttribPointer(this.aP, 2, gl.FLOAT, false, 0, 0); gl.disableVertexAttribArray(this.aQ); gl.vertexAttrib2f(this.aQ, 0, 0); gl.uniform1f(U.uEigen, 0); };
-    vast(); gl.disable(gl.BLEND); gl.bindTexture(gl.TEXTURE_2D, this.tP); gl.uniform4f(U.uVak, 0, 0, W, H); gl.drawElements(gl.TRIANGLES, this.n, gl.UNSIGNED_SHORT, 0);
+    vast(); gl.disable(gl.BLEND); gl.bindTexture(gl.TEXTURE_2D, this.tP); gl.uniform4f(U.uVak, ...V); gl.drawElements(gl.TRIANGLES, this.n, gl.UNSIGNED_SHORT, 0);
     gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA); gl.bindTexture(gl.TEXTURE_2D, this.tL); gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, this.laag); gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
     gl.uniform4f(U.uVak, ...this.vak); gl.drawElements(gl.TRIANGLES, this.n, gl.UNSIGNED_SHORT, 0);
     // de lippen van de tekening zelf, over de binnenkant heen

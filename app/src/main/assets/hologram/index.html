@@ -66,7 +66,7 @@ function lus(nu) {
 async function begin() {
   try {
     const naam = app.stijl(), doeken = [0, 1].map(() => $("fig").appendChild(document.createElement("canvas")));
-    const p = new Plaat(doeken[0], naam, `./${naam}.webp`), a = new Armen(doeken[1], naam, `./${naam}.webp`); await Promise.all([p.laden, a.laden]); plaat = p; armen = a;
+    const p = new Plaat(doeken[0], naam, `./${naam}.webp`, naam === "kat" ? "./kat-lid.webp" : undefined), a = new Armen(doeken[1], naam, `./${naam}.webp`); await Promise.all([p.laden, a.laden]); plaat = p; armen = a;
   } catch (e) { $("fig").hidden = true; $("golf").hidden = false; }  // geen 3D op dit toestel: een geluidsgolf
   zwaait = true; toon("groet"); app.klaar(); holo.loop(true);
   requestAnimationFrame(() => document.body.classList.add("er"));
