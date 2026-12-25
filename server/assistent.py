@@ -70,7 +70,7 @@ from zoneinfo import ZoneInfo
 
 # ---------------------------------------------------------------- 1. Instellingen
 
-UITGAVE = 32  # het updateprogramma leest deze regel
+UITGAVE = 35  # het updateprogramma leest deze regel
 MAP = Path(__file__).resolve().parent
 DATABASE = Path(os.environ.get("ASSISTENT_DB", MAP / "assistent.db"))
 CLOUD_BESTAND = Path(os.environ.get("ASSISTENT_CLOUD", MAP / "cloud.json"))
@@ -4774,7 +4774,7 @@ def app_kijkt(gegevens):
 def antwoord_vertrek():
     """Voor de vraag "wanneer moet ik vertrekken?"."""
     if not vertrek_aan():
-        return "Rijtijden staan nog uit. Zet ze aan bij Instellingen, bij Op tijd vertrekken."
+        return "Rijtijden staan nog uit. Zet ze aan bij Instellingen, bij Agenda en vertrekken."
     nu = datetime.now()
     with vertrek_slot:
         kandidaten = komende_ritten(nu)
@@ -7291,7 +7291,7 @@ def zoek_doel(naar):
     nu = datetime.now()
     if re.fullmatch(r"(?i)(?:naar )?(?:huis|thuis|mijn (?:huis|thuis|adres))", naar):
         huis = lees_instelling("thuisadres")
-        return (huis, "huis", "") if huis else ("", "", "Ik ken je thuisadres nog niet. Vul het in bij Instellingen, bij Op tijd vertrekken.")
+        return (huis, "huis", "") if huis else ("", "", "Ik ken je thuisadres nog niet. Vul het in bij Instellingen, bij Agenda en vertrekken.")
     gelijk = datetime.now() - timedelta(minutes=30)
     komend = [a for a in zoek_afspraken(nu.date(), nu.date() + timedelta(days=14)) if lijkt_adres(a["plaats"]) and (a["heledag"] or a["begin"] >= gelijk.isoformat(" ", "minutes"))]
     if re.fullmatch(rf"(?i){_VOLGENDE}", naar):
@@ -7330,7 +7330,7 @@ def noem_doel(a):
 
 def doe_rijtijd(w):
     if not lees_routesleutel():
-        return bewaar_bericht("assistent", "Rijtijden staan nog uit. Voeg eerst de sleutel van TomTom toe: bij Instellingen, bij Op tijd vertrekken, staat hoe.", "agenda")
+        return bewaar_bericht("assistent", "Rijtijden staan nog uit. Voeg eerst de sleutel van TomTom toe: bij Instellingen, bij Agenda en vertrekken, staat hoe.", "agenda")
     if not w["van"] and app_kan("locatie") and not (locaties and datetime.now() - locaties[-1][0] < timedelta(minutes=5)):
         tekst = "Ik kijk even waar je bent."
         geef_opdracht("locatie", doel=w, tekst=tekst)
@@ -9470,6 +9470,17 @@ nav .let-op { color: var(--fout); }
 #lo-form { display: block; padding: 12px 0 0; background: none; border: 0; } #lo-form label { display: block; margin: 8px 0 4px; }
 #lo-form input, #lo-form select { width: 100%; font: inherit; color: inherit; background: var(--vlak); border: 1px solid var(--rand); border-radius: 10px; padding: 8px 10px; }
 #lo-form button { margin-top: 12px; }
+#meer h1 { padding: 16px 0 8px; }
+#meer .groep { border-top: 1px solid var(--rand); } #meer .groep:last-of-type { border-bottom: 1px solid var(--rand); }
+#meer .groep > summary { display: grid; grid-template-columns: minmax(0, 1fr) auto 20px; column-gap: 10px; align-items: center; min-height: 60px; padding: 10px 0; cursor: pointer; list-style: none; }
+#meer .groep > summary::-webkit-details-marker { display: none; }
+#meer .groep > summary h2 { margin: 0; font-size: 1rem; }
+#meer .groep > summary small { grid-row: 2; grid-column: 1; color: var(--zacht); font-size: .85rem; }
+#meer .groep > summary::after { content: ""; grid-row: 1 / 3; grid-column: 3; justify-self: center; width: 9px; height: 9px; margin-top: -5px; border: solid var(--zacht); border-width: 0 2px 2px 0; transform: rotate(45deg); }
+#meer .groep[open] > summary::after { transform: rotate(225deg); margin-top: 5px; }
+#meer .groep:not([open]):has(.mis:not(:empty)) > summary::before { content: "Let op"; grid-row: 1 / 3; grid-column: 2; font-size: .85rem; font-weight: 600; color: var(--fout); }
+#meer .groep > div { padding-bottom: 20px; } #meer h3 { font-size: .95rem; margin: 24px 0 4px; } #meer .groep > div > h3:first-child { margin-top: 6px; }
+#meer #app-instellingen { width: 100%; margin-top: 20px; }
 </style>
 </head>
 <body data-tab="home">
@@ -9627,14 +9638,11 @@ nav .let-op { color: var(--fout); }
   </div>
 </section>
 <section id="meer">
-  <h2>Versie</h2>
-  <p id="u-versie"></p>
-  <div id="u-kan" hidden>
-    <button type="button" class="knop" id="u-knop">Nu bijwerken</button>
-    <p id="u-uitslag" role="status"></p>
-    <p class="zacht">Ik kijk ook vanzelf, 's nachts en overdag als je me een kwartier niet gebruikt.</p>
-  </div>
-  <h2>Namen</h2>
+  <h1>Instellingen</h1>
+  <details class="groep">
+    <summary><h2>Namen en uiterlijk</h2><small>Namen, stem, gezicht en stijl</small></summary>
+    <div>
+  <h3>Namen</h3>
   <form id="n-form" autocomplete="off">
     <label for="n-aurora">Privé, op je telefoon: agenda, taken, lijst, geheugen en verslagen</label>
     <input id="n-aurora" maxlength="20" required>
@@ -9646,11 +9654,11 @@ nav .let-op { color: var(--fout); }
     <p id="n-uitslag" role="status"></p>
   </form>
   <div id="stem-rij" hidden>
-    <h2>Stem op dit toestel</h2>
+    <h3>Stem op dit toestel</h3>
     <select id="stem" aria-label="Stem"></select>
     <button type="button" class="knop" id="stem-proef">Beluister</button>
   </div>
-  <h2>Gezicht op dit toestel</h2>
+  <h3>Gezicht op dit toestel</h3>
   <fieldset id="gezichten" aria-label="Gezicht">
     <label><input type="radio" name="gezicht" value="tekenfilm"><img alt="" src="data:image/webp;base64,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">Tekenfilm</label>
     <label><input type="radio" name="gezicht" value="aquarel"><img alt="" src="data:image/webp;base64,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">Aquarel</label>
@@ -9660,31 +9668,61 @@ nav .let-op { color: var(--fout); }
   </fieldset>
   <p class="zacht">Het gezicht staat op Home en beweegt mee als het voorleest. Bij Uit zie je het gewone figuurtje.</p>
   <p id="gezicht-fout" role="status"></p>
-  <h2>Stijl op dit toestel</h2>
+  <h3>Stijl op dit toestel</h3>
   <fieldset id="stijlen" aria-label="Stijl">
     <label><input type="radio" name="stijl" value="rustig"><canvas data-stijl="rustig"></canvas>Rustig</label>
     <label><input type="radio" name="stijl" value="gloed"><canvas data-stijl="gloed"></canvas>Gloed</label>
     <label><input type="radio" name="stijl" value="speels"><canvas data-stijl="speels"></canvas>Speels</label>
   </fieldset>
   <p class="zacht">Rustig wordt donker als je toestel op donker staat.</p>
-  <button type="button" class="knop" id="app-instellingen" hidden>Instellingen van de app</button>
-  <h2>Snelheid</h2>
-  <label class="vink" id="sn-rij"><input type="checkbox" id="sn-groq"><span>Groq zet mijn stem om naar tekst. Dat gaat veel sneller. Je opname gaat dan naar servers in de VS, gratis tot ongeveer 100 opnames per dag. Daarna doet de telefoon het weer zelf. Een ingesproken verslag blijft op de telefoon.</span></label>
-  <label class="vink" id="sn-hierrij"><input type="checkbox" id="sn-hier"><span>Behalve op dit toestel: hier verstaat de telefoon mij altijd zelf. Dat duurt langer.</span></label>
-  <label class="vink" id="sn-wegrij"><input type="checkbox" id="sn-weg"><span><span class="nb"></span> kiest zelf welke vragen voor <span class="na"></span> zijn. Dat scheelt veel wachttijd. De tekst van je vraag en van je vorige vraag gaat dan naar Groq, op servers in de VS, maar nooit wat in je agenda, taken, lijst, geheugen en verslagen staat. Staat dit uit, dan kijkt altijd eerst je telefoon. Wat je rechtstreeks aan <span class="na"></span> vraagt, gaat hier nooit langs.</span></label>
-  <p class="zacht" id="sn-traag" hidden>Je telefoon verstaat je nu met Whisper. Sneller kan met Parakeet: stop de assistent in Termux met CTRL + C, typ <code>assistent spraak snel</code> en start hem daarna opnieuw. Whisper blijft dan de reserve.</p>
-  <p class="zacht" id="sn-geen" hidden>Spraak via Groq kan pas als je sleutel van Groq ingesteld is. Nu verstaat de telefoon je zelf.</p>
-  <label for="sn-klaar">Zo lang blijf ik klaarstaan na je laatste vraag. Langer kost meer werkgeheugen en batterij.</label>
-  <select id="sn-klaar"><option value="30">30 minuten</option><option value="120">2 uur</option><option value="altijd">Altijd</option></select>
-  <p class="mis" id="sn-probleem"></p>
-  <p id="sn-stand"></p>
-  <div id="sn-lijst"></div>
-  <p>Mijn denkwerk op de telefoon kan sneller of trager gaan naargelang het aantal rekenkernen. Ik kan uitzoeken wat hier het snelst is. Dat duurt enkele minuten, en intussen kan ik niet antwoorden.</p>
-  <button type="button" class="knop" id="sn-zoek">Zoek de snelste instelling</button>
-  <p id="sn-proef" role="status"></p>
-  <button type="button" class="knop" id="sn-kopie" hidden>Kopieer deze metingen</button>
-  <p id="sn-uitslag" role="status"></p>
-  <h2>Opzoeken op internet</h2>
+    </div>
+  </details>
+  <details class="groep">
+    <summary><h2>Spraakcommando's</h2><small>Je eigen zinnen, en wat ik dan doe</small></summary>
+    <div>
+  <p>Kies een zin en zeg wat ik dan moet doen. Ik voer het meteen uit, ook na "Hallo" en een naam. Altijd al mogelijk: "nieuw gesprek", "nieuwe afspraak", "wijzig mijn afspraak", "schrap mijn afspraak" en "nieuw verslag".</p>
+  <div id="co-lijst"></div>
+  <form id="co-form" autocomplete="off">
+    <label for="co-zin">Als ik zeg</label>
+    <input id="co-zin" required maxlength="80" placeholder="Bv. Goedemorgen">
+    <label for="co-doe">Dan doe je dit, één zin per regel, hoogstens 5</label>
+    <textarea id="co-doe" required rows="3" maxlength="1000" placeholder="Bv. Wat staat er vandaag in mijn agenda"></textarea>
+    <div id="co-ideeen" role="group" aria-label="Voeg een voorbeeld toe"></div>
+    <button id="co-knop">Toevoegen</button>
+    <button type="button" class="knop" id="co-niet" hidden>Annuleer</button>
+    <p id="co-uitslag" role="status"></p>
+  </form>
+    </div>
+  </details>
+  <details class="groep">
+    <summary><h2>Agenda en vertrekken</h2><small>Afspraken bewaren, op tijd vertrekken, thuisadres</small></summary>
+    <div>
+  <h3>Afspraken bewaren</h3>
+  <p id="ta-leeg">Ik kan nog niet in je agenda schrijven. Open op je telefoon de Android-app, ga naar Instellingen van de app en zet "Afspraken in mijn agenda zetten" aan. Een extra aanmelding bij Google of Outlook is niet nodig.</p>
+  <div id="ta-er" hidden>
+    <p>In deze agenda's op je telefoon mag ik een afspraak zetten, telkens pas nadat je ja zegt. Wat je met mij maakte, kun je ook met je stem wijzigen of schrappen. Geef ze een naam die je vlot uitspreekt.</p>
+    <div id="ta-lijst"></div>
+    <p id="ta-uitslag" role="status"></p>
+    <p class="zacht" id="ta-wacht" hidden></p>
+  </div>
+  <h3>Op tijd vertrekken</h3>
+  <label class="vink"><input type="checkbox" id="r-aan"><span>Waarschuw me vooraf, en nog eens op het moment dat ik echt moet vertrekken naar een afspraak met een adres. Ik kijk ook of er genoeg reistijd tussen twee afspraken zit. Je locatie, op ongeveer 100 meter na, en het adres gaan dan naar de routedienst TomTom. De naam van de afspraak gaat niet mee, en ik bewaar je locatie niet.</span></label>
+  <p><label>Hoeveel minuten vooraf <select id="r-voor"><option>5</option><option>10</option><option selected>15</option><option>20</option><option>30</option><option>45</option></select></label></p>
+  <p><label>Extra minuten om te parkeren <select id="r-marge"><option>0</option><option selected>5</option><option>10</option><option>15</option></select></label></p>
+  <p><label>Mijn thuisadres, voor "naar huis" <input id="r-thuis" maxlength="120" autocomplete="off" placeholder="Straat 1, Gemeente"></label></p>
+  <p class="zacht" id="r-stand" role="status"></p>
+  <div id="r-sleutel">
+    <p>Je hebt een gratis sleutel nodig. Een betaalkaart is niet nodig:</p>
+    <ol>
+      <li>Maak een account op <a href="https://developer.tomtom.com" target="_blank" rel="noopener noreferrer">developer.tomtom.com</a> en kopieer je sleutel (API key).</li>
+      <li>Open in Termux een nieuwe sessie, typ <code>assistent sleutel tomtom</code> en plak de sleutel daar. Zet hem nooit in de chat.</li>
+    </ol>
+  </div>
+    </div>
+  </details>
+  <details class="groep">
+    <summary><h2>Opzoeken op internet</h2><small>Weer, nieuws en openingsuren, je gemeente</small></summary>
+    <div>
   <label class="vink"><input type="checkbox" id="i-aan"><span>Ik mag dingen opzoeken, zoals het weer, openingsuren en nieuws. Ik zoek zelf met DuckDuckGo en Yahoo en lees de websites die ze vinden. Alleen als dat niets geeft, gaat je zoekvraag naar de zoekdienst Tavily. Je agenda, taken, geheugen en verslagen gaan nooit mee.</span></label>
   <form id="i-form" autocomplete="off">
     <label for="i-plaats">Je gemeente, voor het weer en winkels in de buurt (mag leeg)</label>
@@ -9702,41 +9740,11 @@ nav .let-op { color: var(--fout); }
     </ol>
   </div>
   <p class="zacht" id="i-klaar" hidden>Je eigen sleutel van Tavily is ingesteld.</p>
-  <h2>Spraakcommando's</h2>
-  <p>Kies een zin en zeg wat ik dan moet doen. Ik voer het meteen uit, ook na "Hallo" en een naam. Altijd al mogelijk: "nieuw gesprek", "nieuwe afspraak", "wijzig mijn afspraak", "schrap mijn afspraak" en "nieuw verslag".</p>
-  <div id="co-lijst"></div>
-  <form id="co-form" autocomplete="off">
-    <label for="co-zin">Als ik zeg</label>
-    <input id="co-zin" required maxlength="80" placeholder="Bv. Goedemorgen">
-    <label for="co-doe">Dan doe je dit, één zin per regel, hoogstens 5</label>
-    <textarea id="co-doe" required rows="3" maxlength="1000" placeholder="Bv. Wat staat er vandaag in mijn agenda"></textarea>
-    <div id="co-ideeen" role="group" aria-label="Voeg een voorbeeld toe"></div>
-    <button id="co-knop">Toevoegen</button>
-    <button type="button" class="knop" id="co-niet" hidden>Annuleer</button>
-    <p id="co-uitslag" role="status"></p>
-  </form>
-  <h2>Afspraken bewaren</h2>
-  <p id="ta-leeg">Ik kan nog niet in je agenda schrijven. Open op je telefoon de Android-app, ga naar Instellingen van de app en zet "Afspraken in mijn agenda zetten" aan. Een extra aanmelding bij Google of Outlook is niet nodig.</p>
-  <div id="ta-er" hidden>
-    <p>In deze agenda's op je telefoon mag ik een afspraak zetten, telkens pas nadat je ja zegt. Wat je met mij maakte, kun je ook met je stem wijzigen of schrappen. Geef ze een naam die je vlot uitspreekt.</p>
-    <div id="ta-lijst"></div>
-    <p id="ta-uitslag" role="status"></p>
-    <p class="zacht" id="ta-wacht" hidden></p>
-  </div>
-  <h2>Op tijd vertrekken</h2>
-  <label class="vink"><input type="checkbox" id="r-aan"><span>Waarschuw me vooraf, en nog eens op het moment dat ik echt moet vertrekken naar een afspraak met een adres. Ik kijk ook of er genoeg reistijd tussen twee afspraken zit. Je locatie, op ongeveer 100 meter na, en het adres gaan dan naar de routedienst TomTom. De naam van de afspraak gaat niet mee, en ik bewaar je locatie niet.</span></label>
-  <p><label>Hoeveel minuten vooraf <select id="r-voor"><option>5</option><option>10</option><option selected>15</option><option>20</option><option>30</option><option>45</option></select></label></p>
-  <p><label>Extra minuten om te parkeren <select id="r-marge"><option>0</option><option selected>5</option><option>10</option><option>15</option></select></label></p>
-  <p><label>Mijn thuisadres, voor "naar huis" <input id="r-thuis" maxlength="120" autocomplete="off" placeholder="Straat 1, Gemeente"></label></p>
-  <p class="zacht" id="r-stand" role="status"></p>
-  <div id="r-sleutel">
-    <p>Je hebt een gratis sleutel nodig. Een betaalkaart is niet nodig:</p>
-    <ol>
-      <li>Maak een account op <a href="https://developer.tomtom.com" target="_blank" rel="noopener noreferrer">developer.tomtom.com</a> en kopieer je sleutel (API key).</li>
-      <li>Open in Termux een nieuwe sessie, typ <code>assistent sleutel tomtom</code> en plak de sleutel daar. Zet hem nooit in de chat.</li>
-    </ol>
-  </div>
-  <h2>Geheugen</h2>
+    </div>
+  </details>
+  <details class="groep">
+    <summary><h2>Geheugen</h2><small>Wat ik over je onthoud</small></summary>
+    <div>
   <p id="g-leeg">Ik weet nog niets over je. Zeg in de chat bijvoorbeeld: "Onthoud dat ik op maandag om 8.30 uur les geef."</p>
   <div id="g-lijst"></div>
   <form id="g-form" autocomplete="off">
@@ -9746,23 +9754,49 @@ nav .let-op { color: var(--fout); }
     <p id="g-uitslag" role="status"></p>
   </form>
   <p class="zacht">Alleen <span class="na"></span> gebruikt dit, op je telefoon. <span class="nb"></span> krijgt het nooit te zien.</p>
+    </div>
+  </details>
+  <details class="groep">
+    <summary><h2>Snelheid en modellen</h2><small>Groq, klaarstaan, metingen, extra modellen</small></summary>
+    <div>
+  <h3>Snelheid</h3>
+  <label class="vink" id="sn-rij"><input type="checkbox" id="sn-groq"><span>Groq zet mijn stem om naar tekst. Dat gaat veel sneller. Je opname gaat dan naar servers in de VS, gratis tot ongeveer 100 opnames per dag. Daarna doet de telefoon het weer zelf. Een ingesproken verslag blijft op de telefoon.</span></label>
+  <label class="vink" id="sn-hierrij"><input type="checkbox" id="sn-hier"><span>Behalve op dit toestel: hier verstaat de telefoon mij altijd zelf. Dat duurt langer.</span></label>
+  <label class="vink" id="sn-wegrij"><input type="checkbox" id="sn-weg"><span><span class="nb"></span> kiest zelf welke vragen voor <span class="na"></span> zijn. Dat scheelt veel wachttijd. De tekst van je vraag en van je vorige vraag gaat dan naar Groq, op servers in de VS, maar nooit wat in je agenda, taken, lijst, geheugen en verslagen staat. Staat dit uit, dan kijkt altijd eerst je telefoon. Wat je rechtstreeks aan <span class="na"></span> vraagt, gaat hier nooit langs.</span></label>
+  <p class="zacht" id="sn-traag" hidden>Je telefoon verstaat je nu met Whisper. Sneller kan met Parakeet: stop de assistent in Termux met CTRL + C, typ <code>assistent spraak snel</code> en start hem daarna opnieuw. Whisper blijft dan de reserve.</p>
+  <p class="zacht" id="sn-geen" hidden>Spraak via Groq kan pas als je sleutel van Groq ingesteld is. Nu verstaat de telefoon je zelf.</p>
+  <label for="sn-klaar">Zo lang blijf ik klaarstaan na je laatste vraag. Langer kost meer werkgeheugen en batterij.</label>
+  <select id="sn-klaar"><option value="30">30 minuten</option><option value="120">2 uur</option><option value="altijd">Altijd</option></select>
+  <p class="mis" id="sn-probleem"></p>
+  <p id="sn-stand"></p>
+  <div id="sn-lijst"></div>
+  <p>Mijn denkwerk op de telefoon kan sneller of trager gaan naargelang het aantal rekenkernen. Ik kan uitzoeken wat hier het snelst is. Dat duurt enkele minuten, en intussen kan ik niet antwoorden.</p>
+  <button type="button" class="knop" id="sn-zoek">Zoek de snelste instelling</button>
+  <p id="sn-proef" role="status"></p>
+  <button type="button" class="knop" id="sn-kopie" hidden>Kopieer deze metingen</button>
+  <p id="sn-uitslag" role="status"></p>
   <div id="lm-ophalen" hidden>
-    <h2>Extra modellen</h2>
+    <h3>Extra modellen</h3>
     <p>Open op de telefoon met de assistent een nieuwe sessie in Termux en plak een van deze regels. Gebruik wifi. Daarna kun je het model kiezen onder de chat.</p>
     <div id="lm-lijst"></div>
   </div>
-  <h2>Back-up</h2>
+    </div>
+  </details>
+  <details class="groep">
+    <summary><h2>Back-up en wachtwoord</h2><small>Kopie bewaren, terugzetten, toestellen afmelden</small></summary>
+    <div>
+  <h3>Back-up</h3>
   <p id="b-stand"></p>
   <p class="zacht">Hierin zitten je boodschappen, taken, gesprekken, verslagen en geheugen. Je wachtwoord, de sleutels van Groq en Tavily en je agendalinks zitten er niet in. Die stel je op een nieuwe telefoon opnieuw in.</p>
   <button type="button" class="knop" id="b-haal">Back-up ophalen op dit toestel</button>
   <label class="vink"><input type="checkbox" id="b-auto"><span>Elke week vanzelf ophalen op dit toestel, als deze pagina openstaat. Handig op je pc.</span></label>
-  <h2>Terugzetten</h2>
+  <h3>Terugzetten</h3>
   <p>De assistent bewaart zelf elke dag een kopie, tot 7 dagen terug. Terugzetten vervangt je huidige boodschappen, taken, gesprekken, verslagen en geheugen.</p>
   <div id="b-kopieen"></div>
   <button type="button" class="knop" id="b-kies">Back-upbestand kiezen</button>
   <input type="file" id="b-bestand" accept=".json,application/json" hidden>
   <p id="b-uitslag" role="status"></p>
-  <h2>Wachtwoord</h2>
+  <h3>Wachtwoord</h3>
   <p id="w-stand"></p>
   <form id="w-form">
     <input type="text" name="username" value="assistent" autocomplete="username" hidden>
@@ -9775,6 +9809,20 @@ nav .let-op { color: var(--fout); }
   </form>
   <button type="button" class="knop" id="w-af">Dit toestel afmelden</button>
   <button type="button" class="knop" id="w-andere">Alle andere toestellen afmelden</button>
+    </div>
+  </details>
+  <details class="groep">
+    <summary><h2>Versie en bijwerken</h2><small>Welke versie je hebt, en nu bijwerken</small></summary>
+    <div>
+  <p id="u-versie"></p>
+  <div id="u-kan" hidden>
+    <button type="button" class="knop" id="u-knop">Nu bijwerken</button>
+    <p id="u-uitslag" role="status"></p>
+    <p class="zacht">Ik kijk ook vanzelf, 's nachts en overdag als je me een kwartier niet gebruikt.</p>
+  </div>
+    </div>
+  </details>
+  <button type="button" class="knop" id="app-instellingen" hidden>Instellingen van de app</button>
 </section>
 <section id="lijst">
   <h1>Boodschappen</h1>
@@ -10745,6 +10793,7 @@ function zetStijl(nieuw) {
 document.querySelectorAll("#stijlen input").forEach(k => k.onchange = () => zetStijl(k.value));
 $("h-stijl").onclick = () => zetStijl(STIJLEN[(STIJLEN.indexOf(stijl) + 1) % 3]);
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { haalVerf(); draai(); toonVoorbeelden(); });
+$("stijlen").closest("details").addEventListener("toggle", () => toonVoorbeelden());
 function toonVoorbeelden() {
   const donker = matchMedia("(prefers-color-scheme: dark)").matches;
   const kleuren = {rustig: donker ? ["#141817", "#6fcbb6"] : ["#f4f6f5", "#17695a"], gloed: ["#070b14", "#82c9ff"], speels: ["#ffe6a3", "#0b665d"]};
