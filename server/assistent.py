@@ -70,7 +70,7 @@ from zoneinfo import ZoneInfo
 
 # ---------------------------------------------------------------- 1. Instellingen
 
-UITGAVE = 40  # het updateprogramma leest deze regel
+UITGAVE = 41  # het updateprogramma leest deze regel
 MAP = Path(__file__).resolve().parent
 DATABASE = Path(os.environ.get("ASSISTENT_DB", MAP / "assistent.db"))
 CLOUD_BESTAND = Path(os.environ.get("ASSISTENT_CLOUD", MAP / "cloud.json"))
@@ -1449,6 +1449,8 @@ def antwoord_agenda(tekst, zoek=""):
         if a["fout"]:
             sinds = f"Dit is de stand van {a['bijgewerkt']}." if a["bijgewerkt"] else "Die afspraken ontbreken hier."
             regels.append(f"\nLet op: {a['naam']} kon niet bijgewerkt worden. {sinds}")
+    if periode and not (zoek or soort or genoemd) and tot >= vandaag and (tot - van).days <= 13 and (meestal := zeg_verwacht(max(van, vandaag), tot)):
+        regels.append("\n" + meestal)
     taken = [] if eerstvolgende or genoemd else kies_taken(tekst, van, tot, zoek)
     if taken:
         regels += ["\nTaken", *taakregels(taken)]
@@ -1784,7 +1786,8 @@ def taak_op_dag(titel, dag, soort):
 def agenda_tussen(van, tot):
     """Afspraken en taken voor het dag-, week- of maandoverzicht."""
     return {
-        "afspraken": [{**a, "uren": noem_uren(a).rstrip(":")} for a in zoek_afspraken(van, tot)],
+        "afspraken": [{**a, "uren": noem_uren(a).rstrip(":")} for a in zoek_afspraken(van, tot)]
+        + [{**a, "uren": "meestal " + noem_uren(a).rstrip(":")} for a in verwachte_momenten(van, tot) if a["uur"]],
         "taken": [{"id": t["id"], "titel": t["titel"], "dag": t["dag"], "uur": t["uur"], "soort": t["soort"], "klaar": t["klaar"]}
                   for t in lees_taken(ook_klaar=True) if str(van) <= t["dag"] <= str(tot)],
     }
@@ -2880,7 +2883,7 @@ def raakt_eigen(tekst):
     vandaag, gewoon = date.today(), {*DAGEN, *MAANDEN}
     with db_slot:
         klanten = {w for r in db.execute("SELECT DISTINCT klant FROM uren") for w in re.findall(r"\w{4,}", r["klant"].casefold())}
-    if raakt_logboek(tekst) or raakt_kaart(tekst) or raakt_dagboek(tekst):
+    if raakt_logboek(tekst) or raakt_kaart(tekst) or raakt_dagboek(tekst) or raakt_vooruit(tekst):
         return True
     if klanten & set(re.findall(r"\w{4,}", tekst.casefold())):
         return True
@@ -3199,6 +3202,7 @@ def verwerk_bericht(tekst, modus="barbara", gesprek=HOME, nummer="", spraak=None
                 _verwerk_bericht(rest or "ja", modus)
                 meld_overleg()
                 meld_dagboek()
+                meld_vooruit()
             antwoord = next((b for b in reversed(lees_berichten(5)) if b["rol"] in ("assistent", "fout")), None)
             if antwoord and uitwijk and not antwoord["melding"]:
                 antwoord["melding"] = uitwijk
@@ -5420,7 +5424,7 @@ def is_commando(tekst):
 def commando_in_gesprek(tekst, modus):
     """Voert een vast of eigen commando uit. Geeft False als het er geen is."""
     if getattr(lopend, "vang", None) is not None:
-        if dagboek_in_gesprek(tekst) or logboek_in_gesprek(tekst) or hulp_in_gesprek(tekst) or afspraak_in_gesprek(tekst):
+        if vooruit_in_gesprek(tekst) or dagboek_in_gesprek(tekst) or logboek_in_gesprek(tekst) or hulp_in_gesprek(tekst) or afspraak_in_gesprek(tekst):
             return True
         return False  # een zin uit een eigen commando start geen ander commando
     if NIEUW_GESPREK.fullmatch(tekst):
@@ -5431,7 +5435,7 @@ def commando_in_gesprek(tekst, modus):
         bewaar_bericht("ik", tekst)
         bewaar_bericht("assistent", noem_commandos(), "lokaal")
         return True
-    if (dagboek_open() or not zoek_commando(tekst)) and dagboek_in_gesprek(tekst):
+    if not zoek_commando(tekst) and vooruit_in_gesprek(tekst) or (dagboek_open() or not zoek_commando(tekst)) and dagboek_in_gesprek(tekst):
         return True
     # Tijdens het inspreken van een verslag of een afspraak is een zin gewoon een antwoord.
     bezig = dit_gesprek() in afspraak_bezig or dit_gesprek() in wacht_verslag
@@ -5458,6 +5462,7 @@ def open_nieuw_gesprek():
         hulp_bezig.pop(g, None)
         overleg_bezig.pop(g, None)
         _zet_staat(g)
+        zet_vooruit(g)
         wacht_verslag.pop(g, None)
         voorstel_voor.pop(g, None)
         vorige_periode.pop(g, None)
@@ -5502,7 +5507,7 @@ def noem_commandos():
     namen = lees_namen()
     return (f"Zeg \"Hallo {namen['aurora']}\" voor je agenda, taken en andere eigen gegevens. Zeg \"Hallo {namen['barbara']}\" voor een gewoon gesprek.\n\n"
             "Dit kun je altijd zeggen:\n- Nieuw gesprek\n- Nieuwe afspraak\n- Verplaats mijn afspraak met Janssens naar vrijdag om 3 uur\n- Schrap mijn afspraak met Janssens\n- Nieuw verslag\n- Herinner me morgen om 9 uur aan de post\n"
-            "- Wat staat er vandaag in mijn agenda\n- Zet melk op de lijst\n- Zet een timer van 10 minuten\n- Noteer 3 uur bij Janssens\n- Nieuwe afspraak elke dinsdag om 19 uur training\n- Dagboek\n- Wat deed ik gisteren\n- Zet dit in mijn logboek\n- Wat staat er in mijn logboek\n- Hoeveel uren heb ik deze week gewerkt\n- Hoelang is het rijden naar Gent\n- Navigeer naar mijn volgende afspraak\n- Bel deze klant\n- Lees mijn laatste berichten voor\n"
+            "- Wat staat er vandaag in mijn agenda\n- Zet melk op de lijst\n- Zet een timer van 10 minuten\n- Noteer 3 uur bij Janssens\n- Nieuwe afspraak elke dinsdag om 19 uur training\n- Dagboek\n- Wat deed ik gisteren\n- Denk vooruit\n- Zet dit in mijn logboek\n- Wat staat er in mijn logboek\n- Hoeveel uren heb ik deze week gewerkt\n- Hoelang is het rijden naar Gent\n- Navigeer naar mijn volgende afspraak\n- Bel deze klant\n- Lees mijn laatste berichten voor\n"
             + ("\nJe eigen commando's:\n" + "\n".join(f"- {c['zin']}" for c in eigen) if eigen
                else "\nJe eigen commando's voeg je toe bij Instellingen."))
 
@@ -8091,10 +8096,11 @@ def tijdstip(tekst):
     return datetime.fromisoformat(tekst)
 
 
-def dagafspraken(dag, negeer=None):
+def dagafspraken(dag, negeer=None, titel=""):
     """Afspraken met een uur op en rond deze dag, zonder de afspraak die je net wijzigt."""
     return [a for a in zoek_afspraken(dag - timedelta(days=1), dag + timedelta(days=1)) if not a["heledag"]
-            and not (negeer and (a["titel"], a["begin"]) == (negeer["titel"], negeer["begin"]))]
+            and not (negeer and (a["titel"], a["begin"]) == (negeer["titel"], negeer["begin"]))] + [
+        m for m in verwachte_momenten(dag - timedelta(days=1), dag + timedelta(days=1), titel) if m["uur"]]
 
 
 def te_krap(vroeg, laat):
@@ -8115,9 +8121,12 @@ def te_krap(vroeg, laat):
 def bezwaren(begin, einde, plaats, alle):
     """Waarom dit moment niet past, als zinnen. Leeg als het past."""
     b, e = begin.isoformat(" ", "minutes"), einde.isoformat(" ", "minutes")
-    botst = [a["titel"] for a in alle if a["begin"] < e and a["einde"] > b]
+    botst = [a["titel"] for a in alle if a["begin"] < e and a["einde"] > b and not a.get("verwacht")]
+    meestal = [a["titel"] for a in alle if a["begin"] < e and a["einde"] > b and a.get("verwacht")]
     if botst:
         return [f"dan heb je ook {' en '.join(botst[:3])}."]
+    if meestal:
+        return [f"dan doe je meestal {' en '.join(meestal[:2])}."]
     uit, deze = [], {"begin": b, "einde": e, "plaats": plaats}
     vorige = max((a for a in alle if a["einde"] <= b), key=lambda a: a["einde"], default=None)
     volgende = min((a for a in alle if a["begin"] >= e), key=lambda a: a["begin"], default=None)
@@ -8128,7 +8137,7 @@ def bezwaren(begin, einde, plaats, alle):
     return uit
 
 
-def zoek_moment(begin, duur, plaats, negeer=None, niet=()):
+def zoek_moment(begin, duur, plaats, negeer=None, niet=(), titel=""):
     """Het dichtstbijzijnde moment dat wel past: eerst dezelfde dag, daarna de volgende dagen rond hetzelfde uur."""
     nu = datetime.now()
     van = min(WERKDAG[0] * 60, begin.hour * 60 + begin.minute)
@@ -8137,7 +8146,7 @@ def zoek_moment(begin, duur, plaats, negeer=None, niet=()):
         dag = begin.date() + timedelta(days=verder)
         if verder and dag.weekday() >= 5 and begin.weekday() < 5:
             continue
-        alle, middernacht = dagafspraken(dag, negeer), datetime(dag.year, dag.month, dag.day)
+        alle, middernacht = dagafspraken(dag, negeer, titel), datetime(dag.year, dag.month, dag.day)
         momenten = [middernacht + timedelta(minutes=m) for m in range(-(-van // 15) * 15, tot - duur + 1, 15)]
         gewenst = middernacht + timedelta(hours=begin.hour, minutes=begin.minute)
         for m in sorted(momenten, key=lambda m: (abs(m - gewenst), m < gewenst)):
@@ -8152,11 +8161,11 @@ def keur_moment(w):
     if w["heledag"]:
         return []
     begin, einde = (tijdstip(t) for t in afspraak_tijden(w))
-    mis = bezwaren(begin, einde, w["plaats"], dagafspraken(begin.date(), w.get("oud")))
+    mis = bezwaren(begin, einde, w["plaats"], dagafspraken(begin.date(), w.get("oud"), w["titel"]))
     if not mis:
         w.pop("afgewezen", None)
         return []
-    w["voorstel"] = zoek_moment(begin, round((einde - begin).total_seconds() / 60), w["plaats"], w.get("oud"), w.get("afgewezen", ()))
+    w["voorstel"] = zoek_moment(begin, round((einde - begin).total_seconds() / 60), w["plaats"], w.get("oud"), w.get("afgewezen", ()), w["titel"])
     return ["Let op: " + " En ".join(mis)]
 
 
@@ -8275,6 +8284,7 @@ def maak_briefing(nu):
     if len(blokken) > 6:
         regels.append(f"- En nog {len(blokken) - 6} {'andere' if len(blokken) > 7 else 'ander'}.")
     regels += [f"Let op: {k}." for k in krap[:2]]
+    regels += briefing_vooruit(dag)
     taken = kies_taken("", dag, dag)
     mee = [t["titel"] for t in taken if MEENEMEN.search(t["titel"])]
     for a in uren:
@@ -9081,7 +9091,7 @@ def denk_lus():
 # --- Overleggen ---
 
 _START = r"(?:(?:kom )?(?:laat ons|laten we|kunnen we|kun je|kan je|wil je|wil ik|zullen we|we gaan|ik wil|tijd om|we moeten|start|begin|doe) )?(?:(?:eens|even|nu|graag|een|het|met|je|jou|mij|me|kort|samen|wat) )*"
-OVERLEG_START = re.compile(rf"(?i)(?:{_START}(?:te )?(?:overleg(?:gen)?|vooruit ?denken|vooruit te denken)(?: (?:met je|met jou|samen|starten|houden|doen|beginnen))?|denk (?:eens |even )?(?:met me )?vooruit"
+OVERLEG_START = re.compile(rf"(?i)(?:{_START}(?:te )?(?:overleg(?:gen)?)(?: (?:met je|met jou|samen|starten|houden|doen|beginnen))?"
                            r"|(?:heb|had) je (?:nog |ook |al )*(?:vragen|een vraag)(?: voor (?:mij|me))?|(?:stel|geef)(?: (?:me|mij|maar))* (?:je|jouw|de) (?:open )?vragen|wat (?:heb je|is je)(?: over (?:mij|me))?(?: (?:al|zoal|allemaal))* (?:gemerkt|opgevallen|geleerd|bijgeleerd)(?: over (?:mij|me))?)")
 KENNIS_START = re.compile(rf"(?i)(?:{_START}(?:een )?(?:kennis ?making(?: (?:starten|doen|houden|beginnen))?|kennis ?maken)|vraag (?:me |mij )?(?:eens |maar )?wie (?:mijn )?(?:klanten|mensen|ze) zijn)")
 OVERLEG_KLAAR = re.compile(r"(?i)\W*(?:(?:klaar|stop(?: maar)?|genoeg|dat was het|dat is alles|dat was alles|einde(?: overleg)?|voor vandaag genoeg|laat maar|nee dank je|nee bedankt|niets|nee niets|we stoppen|ik ben klaar|tot later|bedankt|dank je)\b\W*)+")
@@ -10077,7 +10087,7 @@ def antwoord_dagboek(tekst):
         return None
     dag = date.fromisoformat(w["dag"])
     if DAGBOEK_KLAAR.fullmatch(tekst):
-        return "Goed, het staat in je dagboek." if w["laatste"] else "Goed, dan niet.", None
+        return "Goed, het staat in je dagboek." + (" " + VOORUIT_VRAAG if vooruit_nog() else "") if w["laatste"] else "Goed, dan niet.", None
     if DAGBOEK_ANDER.fullmatch(tekst):
         uit, nieuw = begin_dagboek(dag, w["gehad"] or [""])
         return uit, {**nieuw, "laatste": w["laatste"]}
@@ -10119,6 +10129,7 @@ def dagboek_in_gesprek(tekst):
     uit, w = past
     _zet_staat(gesprek, {**w, "tekst": uit} if w else None)
     bewaar_bericht("assistent", uit, "verslag", spoor=spoor)
+    vooruit_na_dagboek(uit)
     plan_dagvraag()
     return True
 
@@ -10153,15 +10164,20 @@ def dagvraag_uur():
 
 
 def plan_dagvraag():
-    """Zet de melding voor vandaag en morgen vooraf klaar, dan komt ze ook zonder verbinding. Vertelde je al iets, dan valt ze weg."""
-    nu, aan = datetime.now(), lees_instelling("dagboek_vraag", "1") == "1"
+    """Zet de melding voor vandaag en morgen vooraf klaar, dan komt ze ook zonder verbinding. Er is hoogstens een avondvraag:
+    eerst je dagboek, en vertelde je al iets, dan het vooruitkijken."""
+    nu, boek, kijk = datetime.now(), lees_instelling("dagboek_vraag", "1") == "1", lees_instelling("vooruit_vraag", "1") == "1"
     for dag in (nu.date(), nu.date() + timedelta(days=1)):
-        om = datetime.fromisoformat(f"{dag} {dagvraag_uur()}")
-        if aan and not lees_dagboek(dag, dag):
-            if om > nu:
-                zet_melding("dagboek", "Hoe was je dag?", "Tik om er iets over te vertellen.", om, f"dagboek-{dag}", "dagboek")
-        else:
-            haal_melding_weg(f"dagboek-{dag}")
+        om, verteld = datetime.fromisoformat(f"{dag} {dagvraag_uur()}"), bool(lees_dagboek(dag, dag))
+        gekeken = lees_instelling("vooruit_dag") == str(dag)
+        for naam, nodig, titel, tekst in (("dagboek", boek and not verteld, "Hoe was je dag?", "Tik om er iets over te vertellen."),
+                                          ("vooruit", kijk and not gekeken and (verteld or not boek), "Zullen we vooruitkijken?", "Tik om de komende dagen te overlopen.")):
+            if not nodig:
+                haal_melding_weg(f"{naam}-{dag}")
+            elif om > nu:
+                zet_melding(naam, titel, tekst, om, f"{naam}-{dag}", naam)
+        if gekeken:
+            haal_melding_weg(f"vooruit-{dag}-later")
 
 
 def dagvraag_lus():
@@ -10186,7 +10202,7 @@ def toon_dagboek(dag=""):
     return {
         "dag": str(dag), "kop": met_hoofdletter(zeg_dag(dag)), "vandaag": str(date.today()), "vorige": str(dag - timedelta(days=1)), "volgende": str(dag + timedelta(days=1)) if dag < date.today() else "",
         "feiten": [{"tekst": t, "bron": b} for t, b in dag_feiten(dag_rijen(dag, dag))], "eigen": [{"id": r["id"], "tekst": r["tekst"], "vraag": r["vraag"]} for r in lees_dagboek(dag, dag)],
-        "aan": lees_instelling("dagboek_vraag", "1") == "1", "uur": dagvraag_uur(), "leren": leren_aan(), "van": noem_dag(leer_van()), "vroeg": dag < leer_van(),
+        "aan": lees_instelling("dagboek_vraag", "1") == "1", "vooruit": lees_instelling("vooruit_vraag", "1") == "1", "uur": dagvraag_uur(), "leren": leren_aan(), "van": noem_dag(leer_van()), "vroeg": dag < leer_van(),
     }
 
 
@@ -10211,11 +10227,429 @@ def post_dagboek(g):
             db.execute("DELETE FROM dagboek WHERE id = ?", (nummer,))
     elif doe == "vraag":
         zet_instelling("dagboek_vraag", "1" if g["aan"] else "0")
+        zet_instelling("vooruit_vraag", "1" if g.get("vooruit", True) else "0")
         if re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", str(g.get("uur"))):
             zet_instelling("dagboek_uur", str(g["uur"]))
     if doe:
         plan_dagvraag()
     return ""
+
+
+# ---------------------------------------------------------------- Vooruitdenken
+#
+# De komende dagen met wat er vast staat en wat je dan meestal doet, met waarschuwingen en voorstellen.
+# Vaste regels, geen AI. Alleen gewoontes die jij bevestigde of vertelde tellen mee, en ik zet nooit zelf iets in je agenda.
+
+VOORUIT_WACHT = timedelta(minutes=15)
+VOORUIT_DAGEN = 7
+VOORUIT_RUST = 14  # dagen voor ik weer over dezelfde persoon begin
+VOORUIT_VRAAG = "Zal ik nog even met je vooruitkijken?"
+_TELWOORD = ("nul", "een", "twee", "drie", "vier", "vijf", "zes", "zeven")
+
+
+def zeg_vooruit(dag):
+    over = (dag - date.today()).days
+    return {0: "vandaag", 1: "morgen", 2: "overmorgen"}.get(over) or (DAGEN[dag.weekday()] if 2 < over < 7 else noem_dag(dag))
+
+
+def som_op(lijst):
+    return lijst[0] if len(lijst) == 1 else f"{', '.join(lijst[:-1])} en {lijst[-1]}" if lijst else ""
+
+
+def zelfde_onderwerp(titel, g):
+    """Gaat deze afspraak over de gewoonte zelf?"""
+    wie = onderwerp(titel)[0]
+    return bool(titel) and (wie == g["wie"] or g["wie"] in wie.split() or g["naam"].casefold() in titel.casefold())
+
+
+def verwachte_momenten(van, tot, zonder=""):
+    """Wat je op deze dagen meestal doet en wat niet in je agenda staat, in de vorm van een afspraak."""
+    vaste = [g for g in lees_gewoontes() if g["staat"] == "ja" and g["ritme"] != "duur" and not (zonder and zelfde_onderwerp(zonder, g)) and not is_gestopt(g)]
+    if not vaste:
+        return []
+    echt, uit = zoek_afspraken(van, tot), []
+    for g in vaste:
+        k = zoek_kaart(g["naam"])
+        for dag in verwacht(g, max(van, date.today()), tot):
+            if any(a["begin"][:10] <= str(dag) <= a["einde"][:10] and zelfde_onderwerp(a["titel"], g) for a in echt):
+                continue
+            begin = datetime.fromisoformat(f"{dag} {g['begin'] or '00:00'}")
+            einde = datetime.fromisoformat(f"{dag} {g['einde']}") if g["begin"] and g["einde"] else begin + timedelta(hours=1)
+            einde += timedelta(days=einde <= begin)
+            uit.append({"titel": g["naam"], "plaats": k["plaats"] if k else "", "begin": begin.isoformat(" ", "minutes"), "einde": einde.isoformat(" ", "minutes"),
+                        "heledag": 0, "agenda": "Gewoonte", "soort": "", "verwacht": 1, "uur": g["begin"]})
+    return sorted(uit, key=lambda a: a["begin"])
+
+
+def _kort(a):
+    if a.get("verwacht"):
+        return f"meestal {a['titel']}" + (f" om {noem_klok(a['uur'])}" if a["uur"] else "")
+    return a["titel"] if a["heledag"] else f"{a['titel']} om {noem_klok(a['begin'][11:16])}"
+
+
+def dagregel(dag, alle):
+    """Een dag in een zin. Alle lessen samen zijn "School"."""
+    hier = [a for a in alle if a["begin"][:10] == str(dag) or a["heledag"] and a["begin"][:10] <= str(dag) < a["einde"][:10]]
+    school, uit = [a for a in hier if a["soort"] == "School" and not a["heledag"]], []
+    for a in sorted(hier, key=lambda a: (not a["heledag"], a["begin"])):
+        if len(school) > 1 and a in school:
+            if a is school[0]:
+                uit.append(f"School van {noem_klok(a['begin'][11:16])[:-4]} tot {noem_klok(max(s['einde'] for s in school)[11:16])}")
+            continue
+        uit.append(_kort(a))
+    return uit
+
+
+# --- Wat opvalt ---
+
+def _vooruit_boek(naam):
+    try:
+        boek = json.loads(lees_instelling(naam) or "{}")
+        return boek if isinstance(boek, dict) else {}
+    except ValueError:
+        return {}
+
+
+def onthoud_vooruit(naam, sleutel):
+    """Onthoudt wat ik al zei of wat je weigerde. Na een half jaar mag het weg."""
+    boek = {k: v for k, v in _vooruit_boek(naam).items() if v >= str(date.today() - timedelta(days=180))}
+    zet_instelling(naam, json.dumps({**boek, sleutel: str(date.today())}, ensure_ascii=False))
+
+
+def verzetbaar(a):
+    """De afspraak zoals ik ze zelf bewaarde, of None als ik ze niet mag of kan wijzigen."""
+    gevonden = zoek_eigen("", datetime.now())[0]
+    return next((r for r in gevonden if r["titel"] == a["titel"] and r["begin"] == a["begin"] and not r.get("reeks")), None)
+
+
+def _ander_moment(a):
+    """Een moment dat wel past. Kan ik de afspraak zelf verzetten, dan wordt het een vraag, anders een tip."""
+    begin, einde = tijdstip(a["begin"]), tijdstip(a["einde"])
+    m = zoek_moment(begin, max(15, round((einde - begin).total_seconds() / 60)), a["plaats"], a, titel=a["titel"])
+    if not m:
+        return "", None
+    wanneer = f"{zeg_vooruit(m.date())} om {noem_klok(f'{m:%H:%M}')}"
+    r = verzetbaar(a)
+    if not r:
+        return f" {met_hoofdletter(wanneer)} past {a['titel']} wel.", None
+    return "", {"vraag": f"Zal ik {a['titel']} verzetten naar {wanneer}?", "id": r["id"], "begin": a["begin"], "naar": f"{m.date().day} {MAANDEN[m.month - 1]} om {m:%H:%M}"}
+
+
+def _botsingen(alle):
+    uren = [a for a in alle if not a["heledag"] and (a["soort"] or a.get("verwacht") and a["uur"])]
+    for i, a in enumerate(uren):
+        for b in uren[i + 1:]:
+            if b["begin"] >= a["einde"]:
+                break
+            if a["soort"] == b["soort"] == "School" or a.get("verwacht") and b.get("verwacht") or a["titel"] == b["titel"]:
+                continue
+            yield a, b
+
+
+def _avonden(van, tot, alle):
+    """Drie of meer avonden na elkaar bezet."""
+    vol, dag = [], van
+    while dag <= tot + timedelta(days=1):
+        bezet = dag <= tot and any(not a["heledag"] and a["begin"][:10] == str(dag) and "17:30" <= a["begin"][11:16] and (a["soort"] or a.get("verwacht") and a["uur"]) for a in alle)
+        if bezet:
+            vol.append(dag)
+        else:
+            if len(vol) >= 3:
+                yield vol
+            vol = []
+        dag += timedelta(days=1)
+
+
+def gemiste_mensen():
+    """Wie zag je langer niet dan normaal? Alleen bij een duidelijk ritme, en niet over wie je dat niet wilt."""
+    vandaag, gezegd, dagen = date.today(), _vooruit_boek("vooruit_gezegd"), {}
+    for r in _leer_rijen("SELECT DISTINCT naam, substr(begin, 1, 10) AS dag FROM tijdlijn WHERE bron IN ('agenda', 'verslag') AND soort != 'School' ORDER BY dag"):
+        dagen.setdefault(r["naam"], []).append(date.fromisoformat(r["dag"]))
+    per = {}
+    for naam, lijst in dagen.items():
+        if (k := zoek_kaart(naam)) and k["band"] not in GEEN_MENS and k["meedenken"]:
+            per.setdefault(k["naam"], (k, set()))[1].update(lijst)
+    straks = [onderwerp(a["titel"])[0] for a in zoek_afspraken(vandaag, vandaag + timedelta(days=30))]
+    uit = []
+    for naam, (k, wanneer) in per.items():
+        rij, sleutel = sorted(wanneer), "wie:" + wie_sleutel(naam)
+        tussen = [(b - a).days for a, b in zip(rij, rij[1:])]
+        if len(tussen) < 3 or gezegd.get(sleutel, "") > str(vandaag - timedelta(days=VOORUIT_RUST)) or wie_sleutel(naam) in straks:
+            continue
+        normaal, sinds = _midden(tussen), (vandaag - rij[-1]).days
+        vast = sum(.5 * normaal <= t <= 1.6 * normaal for t in tussen) / len(tussen) >= .7
+        if vast and normaal >= 5 and sinds > max(1.8 * normaal, normaal + 7):
+            week = lambda n: f"{n} dagen" if n < 14 else f"{round(n / 7)} weken"
+            ritme = f"om de {week(round(normaal))}" if normaal >= 10 else "elke week"
+            wat = f"Je was al {week(sinds)} niet bij {naam}" if k["band"] == "klant" else f"Je zag {naam} al {week(sinds)} niet"
+            uit.append((sinds / normaal, sleutel, f"{wat}, normaal is dat {ritme}."))
+    return [(s, t) for _, s, t in sorted(uit, reverse=True)[:1]]
+
+
+def inzichten(van, tot, alle):
+    """Wat opvalt, het belangrijkste eerst: [{"sleutel", "tekst", "voorstel"}]."""
+    uit, nee, rond = [], _vooruit_boek("vooruit_nee"), datetime.now().isoformat(" ", "minutes")
+
+    def erbij(sleutel, tekst, voorstel=None):
+        if all(x["sleutel"] != sleutel for x in uit):
+            uit.append({"sleutel": sleutel, "tekst": tekst, "voorstel": voorstel})
+    komend = [a for a in alle if a["heledag"] or a["einde"] > rond]
+    for a, b in _botsingen(komend):
+        sleutel = f"botst:{a['titel']}|{b['titel']}|{b['begin']}"
+        if sleutel in nee:
+            continue
+        # Een gewoonte of je school verzet ik niet, wel de andere afspraak. Kan het bij allebei, dan de laatste.
+        los = next((x for x in (b, a) if not x.get("verwacht") and x["soort"] != "School" and tijdstip(x["begin"]) > datetime.now()), None)
+        dag, tip, voorstel = met_hoofdletter(zeg_vooruit(date.fromisoformat(b["begin"][:10]))), "", None
+        if los:
+            tip, voorstel = _ander_moment(los)
+        vast = next((x for x in (a, b) if x.get("verwacht")), None)
+        if vast:
+            ander = b if vast is a else a
+            tekst = f"{dag} heb je {_kort(ander)}, en dan doe je meestal {vast['titel']}, {noem_tijd({'begin': vast['begin'][11:], 'einde': vast['einde'][11:]})}."
+        else:
+            tekst = f"{dag} overlappen {_kort(a)} en {_kort(b)}."
+        erbij(sleutel, tekst + tip, voorstel)
+    uren = [a for a in komend if not a["heledag"]]
+    duur = {g["wie"]: g for g in lees_gewoontes() if g["ritme"] == "duur" and g["staat"] == "ja"}
+    for a, b in zip(uren, uren[1:]):
+        dag = met_hoofdletter(zeg_vooruit(date.fromisoformat(a["begin"][:10])))
+        g = duur.get(onderwerp(a["titel"])[0])
+        if g and g["minuten"] > 0 and a["einde"] <= b["begin"] < (tijdstip(a["einde"]) + timedelta(minutes=g["minuten"])).isoformat(" ", "minutes"):
+            erbij(f"uit:{a['titel']}|{a['begin']}", f"{dag} loopt {a['titel']} wellicht {_werktijd(g['minuten'])} uit, en om {noem_klok(b['begin'][11:16])} heb je {'meestal' if b.get('verwacht') else 'al'} {b['titel']}.")
+        elif a["einde"] <= b["begin"] and b["begin"][:10] <= str(date.today() + timedelta(days=VOORUIT_DAGEN)) and (krap := te_krap(a, b)):
+            erbij(f"krap:{a['titel']}|{b['begin']}", f"{dag} heb je {krap[0]} minuten tussen {a['titel']} en {b['titel']}" + (f", en de rit duurt er ongeveer {krap[1]}." if krap[1] else ", op een andere plaats."))
+    for vol in _avonden(van, tot, komend):
+        erbij(f"avonden:{vol[0]}", f"Je hebt {_TELWOORD[len(vol)] if len(vol) < 8 else len(vol)} avonden na elkaar iets: {som_op([DAGEN[d.weekday()] for d in vol])}.")
+    dag = van
+    while dag <= tot:
+        hier = [a for a in uren if a["begin"][:10] == a["einde"][:10] == str(dag) and (a["soort"] or a["uur"])]
+        if hier:
+            vroeg, laat = min(a["begin"] for a in hier), max(a["einde"] for a in hier)
+            bezig = sum((tijdstip(a["einde"]) - tijdstip(a["begin"])).total_seconds() for a in hier) / 3600
+            if (tijdstip(laat) - tijdstip(vroeg)) >= timedelta(hours=11) and bezig >= 7:
+                erbij(f"lang:{dag}", f"{met_hoofdletter(zeg_vooruit(dag))} is een lange dag, van {noem_klok(vroeg[11:16])[:-4]} tot {noem_klok(laat[11:16])}.")
+        if any(a["soort"] == "School" for a in lees_agendas()) and is_vakantie(dag) != is_vakantie(dag - timedelta(days=1)):
+            if is_vakantie(dag):
+                erbij(f"vakantie:{dag}", f"{met_hoofdletter(zeg_vooruit(dag))} begint de schoolvakantie.")
+            else:
+                eerste = dag + timedelta(days=(7 - dag.weekday()) % 7 if dag.weekday() >= 5 else 0)
+                erbij(f"vakantie:{dag}", f"{met_hoofdletter(zeg_vooruit(eerste))} begint de school weer.")
+        dag += timedelta(days=1)
+    for sleutel, tekst in gemiste_mensen():
+        erbij(sleutel, tekst)
+    return uit
+
+
+def vooruit_gegevens(van, tot):
+    alle = sorted(zoek_afspraken(van, tot) + verwachte_momenten(van, tot), key=lambda a: (a["begin"], a["einde"]))
+    return [{"uur": "", **a} for a in alle]
+
+
+def standaard_periode():
+    """Voor 15 uur telt vandaag nog mee. 's Nachts begint morgen eigenlijk al."""
+    nu = datetime.now()
+    van = nu.date() + timedelta(days=nu.hour >= 15)
+    return van, van + timedelta(days=VOORUIT_DAGEN - 1)
+
+
+def maak_vooruitblik(van, tot):
+    """Geeft (tekst, voorstellen)."""
+    alle, rond = vooruit_gegevens(van, tot), datetime.now().isoformat(" ", "minutes")
+    komend = [a for a in alle if a["heledag"] or a["einde"] > rond]
+    regels, vrij, dag = [met_hoofdletter(zeg_vooruit(van)) + (f" tot en met {noem_dag(tot)}" if tot > van else "") + "."], [], van
+    while dag <= tot:
+        delen = dagregel(dag, komend)
+        if delen:
+            rest = len(delen) - 5
+            regels.append((f"- {met_hoofdletter(zeg_vooruit(dag))}: " if tot > van else "- ") + (som_op(delen) if rest <= 0 else ", ".join(delen[:5]) + f" en nog {rest}") + ".")
+        else:
+            vrij.append(zeg_vooruit(dag))
+        dag += timedelta(days=1)
+    if len(regels) == 1:
+        regels.append("Er staat nog niets gepland.")
+    elif vrij:
+        regels.append(f"Nog niets gepland: {som_op(vrij)}." if len(vrij) < 5 else "Op de andere dagen staat er nog niets.")
+    taken = kies_taken("", van, tot) if van <= date.today() else [t for t in kies_taken("", date.today(), tot)]
+    if taken:
+        regels.append("Te doen: " + "; ".join(t["titel"] for t in taken[:4]) + (f" en nog {len(taken) - 4}" if len(taken) > 4 else "") + ".")
+    op = inzichten(van, tot, alle)
+    if op:
+        regels += ["", "Dit valt me op:", *(f"- {x['tekst']}" for x in op[:5])]
+    for x in op[:5]:
+        if x["sleutel"].startswith("wie:"):
+            onthoud_vooruit("vooruit_gezegd", x["sleutel"])
+    return "\n".join(regels), [{**x["voorstel"], "sleutel": x["sleutel"]} for x in op[:5] if x["voorstel"]]
+
+
+# --- In het gesprek ---
+
+_VOORUIT_DAG = (r"(?:(?:naar|voor|over|tot|de|het|in|op|dit) )*(?:(?:morgen|overmorgen|vandaag|deze|volgende?|komende?|aankomende|weekend|week|dagen|weken|maand|\d{1,2}|twee|drie"
+                rf"|(?:maan|dins|woens|donder|vrij|zater|zon)dag|{'|'.join(MAANDEN)}|en|tot|met)(?: |$))+")
+VOORUIT_START = re.compile(rf"(?i)(?:{_START}(?:te )?(?:vooruit ?(?:denken|kijken)|vooruit te (?:denken|kijken)|vooruitblik(?:ken)?)(?: (?:met je|met jou|samen|doen|beginnen))?|(?:denk|kijk) (?:(?:eens|even|met me|met mij|samen|maar|al) )*vooruit(?: met me| samen)?"
+                           rf"|wat komt er (?:(?:allemaal|zoal|nog) )*(?:{_VOORUIT_DAG})?(?:(?:allemaal|zoal|nog) )*(?:aan|op me af|op mij af)|wat staat (?:er )?(?:me|mij) (?:(?:allemaal|nog) )*(?:{_VOORUIT_DAG})?te wachten"
+                           rf"|waar moet ik (?:{_VOORUIT_DAG})?(?:allemaal )?(?:rekening mee houden|op letten))(?: {_VOORUIT_DAG})?")
+VOORUIT_LATER = re.compile(r"(?i)\W*(?:nee\W+)?(?:(?:straks|later|over een (?:uur|uurtje)|nu niet|niet nu)(?: (?:maar|graag|pas|op de avond))*)\W*")
+VOORUIT_NIET = re.compile(r"(?i)\W*(?:nee\W+)?(?:(?:vandaag|vanavond) niet(?: meer)?|niet (?:vandaag|vanavond)|morgen(?: pas)?)\W*")
+VOORUIT_JA = re.compile(r"(?i)\W*(?:nu|ja nu|ja (?:graag|hoor|doe maar|is goed|dat is goed)|dat mag|kijk maar)\W*")
+
+
+def _vooruit_staat():
+    try:
+        return {g: w for g, w in json.loads(lees_instelling("vooruit_staat") or "{}").items() if datetime.now() - datetime.fromisoformat(w["tijd"]) < VOORUIT_WACHT}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return {}
+
+
+def zet_vooruit(gesprek, w=None):
+    staat = _vooruit_staat()
+    staat.pop(str(gesprek), None)
+    if w:
+        staat[str(gesprek)] = {**w, "tijd": datetime.now().isoformat()}
+    zet_instelling("vooruit_staat", json.dumps(staat, ensure_ascii=False))
+
+
+def vooruit_nog():
+    """Mag ik na het dagboek voorstellen om vooruit te kijken? Alleen 's avonds, en een keer per dag."""
+    return lees_instelling("vooruit_vraag", "1") == "1" and lees_instelling("vooruit_dag") != str(dagboekdag()) and (datetime.now().hour >= 17 or datetime.now().hour < DAGBOEK_NACHT)
+
+
+def vooruit_na_dagboek(uit):
+    """Eindigde het dagboek met mijn vraag, dan wacht ik op je ja."""
+    if uit.endswith(VOORUIT_VRAAG):
+        zet_vooruit(dit_gesprek(), {"stap": "start", "tekst": uit, "rij": []})
+
+
+def _vooruit_vraag(w):
+    """De volgende vraag, of ''. Zet w klaar."""
+    if w["rij"]:
+        w["stap"] = "voorstel"
+        return w["rij"][0]["vraag"]
+    if w["stap"] != "vragen" and leren_aan() and (n := len(leer_vragen())):
+        w["stap"] = "vragen"
+        return f"Ik heb ook nog {'een vraag' if n == 1 else f'{n} vragen'} over wat ik van je leerde. Zal ik {'die' if n == 1 else 'ze'} stellen?"
+    w["stap"] = "klaar"
+    return ""
+
+
+def vooruit_in_gesprek(tekst):
+    gesprek = dit_gesprek()
+    if gesprek in wacht_verslag or gesprek in afspraak_bezig or gesprek in hulp_bezig or len(tekst) > 200:
+        return False
+    t, w = kale_opdracht(tekst).strip(" .!?"), _vooruit_staat().get(str(gesprek))
+    laatste = next((b for b in reversed(lees_berichten(6)) if b["rol"] == "assistent"), None)
+    open_ = bool(w and laatste and laatste["tekst"] == w["tekst"])
+    start = VOORUIT_START.fullmatch(t)
+    ja = open_ and (JA.fullmatch(tekst) or VOORUIT_JA.fullmatch(tekst))
+    niet = open_ and (VOORUIT_NIET.fullmatch(tekst) or OVERLEG_KLAAR.fullmatch(tekst) and not NEE.fullmatch(tekst))
+    later, nee = open_ and VOORUIT_LATER.fullmatch(tekst), open_ and NEE.fullmatch(tekst)
+    verder = w and not open_ and w.get("tussen") and OVERLEG_VERDER.fullmatch(tekst)
+    if not (start or ja or niet or later or nee or verder):
+        if open_:
+            zet_vooruit(gesprek, {**w, "tussen": 1})
+        return False
+    los = getattr(lopend, "vang", None) is None
+    lopend.modus = "aurora"
+
+    def zeg(uit, w=None, spoor=""):
+        zet_vooruit(gesprek, {**w, "tekst": uit, "tussen": 0} if w and w["stap"] != "klaar" else None)
+        bewaar_bericht("assistent", uit, "agenda", spoor=spoor)
+        plan_dagvraag()
+        return True
+    if los:
+        bewaar_bericht("ik", tekst, wie="aurora")
+    try:
+        controleer_stop(vast=True)
+    except Gestopt:
+        return zeg("Gestopt. Er is niets gewijzigd.")
+    if start or ja and w["stap"] == "start":
+        denk_na(altijd=True)
+        van, tot = start and zoek_periode(re.sub(r"(?i)\b\w+dag (?=\d)", "", t), date.today()) or standaard_periode()
+        van = max(van, date.today())
+        uit, rij = maak_vooruitblik(van, max(van, min(tot, van + timedelta(days=30))))
+        zet_instelling("vooruit_dag", str(dagboekdag()))
+        w = {"stap": "", "rij": rij}
+        vraag = _vooruit_vraag(w)
+        return zeg(f"{uit}\n\n{vraag}" if vraag else uit, w)
+    if later:
+        # Komt mijn avondvraag vandaag nog, dan volstaat die. Anders vraag ik het over een uur.
+        nu = datetime.now()
+        om = datetime.fromisoformat(f"{nu.date()} {dagvraag_uur()}")
+        if lees_instelling("vooruit_vraag", "1") != "1" or w["stap"] != "start" or om < nu + timedelta(minutes=30):
+            om = nu + timedelta(hours=1)
+            zet_instelling("vooruit_dag", "")
+            zet_melding("vooruit", "Zullen we vooruitkijken?", "Tik om de komende dagen te overlopen.", om, f"vooruit-{dagboekdag()}-later", "vooruit")
+        return zeg(f"Goed, ik vraag het om {noem_klok(f'{om:%H:%M}')} opnieuw.")
+    if niet:
+        if w["stap"] == "start":
+            zet_instelling("vooruit_dag", str(dagboekdag()))
+        return zeg("Goed. Tot straks." if datetime.now().hour < 17 else "Goed. Tot morgen.")
+    if verder:
+        return zeg(_vooruit_vraag(w) or "Dat was alles.", w)
+    if nee:
+        if w["stap"] == "start":
+            zet_instelling("vooruit_dag", str(dagboekdag()))
+            return zeg("Goed. Tot morgen.")
+        if w["stap"] == "voorstel":
+            onthoud_vooruit("vooruit_nee", w["rij"].pop(0)["sleutel"])
+            return zeg("Goed, dan blijft het zo. " + (_vooruit_vraag(w) or "Dat was alles."), w)
+        return zeg("Goed, dan een andere keer.")
+    if w["stap"] == "vragen":
+        zet_vooruit(gesprek)
+        uit, spoor = met_spoor(lambda: begin_overleg(False))
+        if o := overleg_bezig.get(gesprek):
+            o["tekst"] = uit
+        bewaar_overleg()
+        bewaar_bericht("assistent", uit, "agenda", spoor=spoor)
+        return True
+    # Ja op een voorstel: ik zet de wijziging klaar, en vraag nog een keer of het klopt voor er iets in je agenda verandert.
+    v, nu = w["rij"].pop(0), datetime.now()
+    r = next((r for r in zoek_eigen("", nu)[0] if r["id"] == v["id"] and r["begin"] == v["begin"]), None)
+    if not r:
+        return zeg("Die afspraak is intussen gewijzigd. " + (_vooruit_vraag(w) or "Dat was alles."), w)
+    meer = {"stap": "", "rij": w["rij"]}
+    zet_vooruit(gesprek, {**meer, "tekst": "", "tussen": 1} if w["rij"] else None)
+    neem_bewaarde({"tijd": nu, "vraagt": "welke", "schrap": False, "veld": "", "doel": v["naar"], "keuze": [r["id"]], "keren": {}, "bereik": ""}, r, nu)
+    return True
+
+
+def meld_vooruit():
+    """Kwam er iets tussen, dan zeg ik hoe je verdergaat met mijn voorstellen."""
+    w, b = _vooruit_staat().get(str(dit_gesprek())), next(iter(lees_berichten(1)), None)
+    if not w or w.get("tussen") != 1 or dit_gesprek() in afspraak_bezig or not b:
+        return
+    zet_vooruit(dit_gesprek(), {**w, "tussen": 2})
+    if w["stap"] != "start" and b["rol"] == "assistent" and b["bron"] != "gestopt" and not b["tekst"].rstrip().endswith("?"):
+        with db_slot, db:
+            db.execute("UPDATE berichten SET tekst = ? WHERE id = ?", (f"{b['tekst']}\n\nZeg \"verder\" voor mijn volgende voorstel.", b["id"]))
+
+
+def raakt_vooruit(tekst):
+    return bool(VOORUIT_START.fullmatch(kale_opdracht(tekst).strip(" .!?")))
+
+
+# --- In de briefing, bij een vraag over je agenda en op het scherm ---
+
+def zeg_verwacht(van, tot):
+    """"Meestal ook: zwemmen om 19 uur", voor dagen waarop dat niet in je agenda staat."""
+    rond = datetime.now().isoformat(" ", "minutes")
+    delen = [("" if van == tot else DAGEN[date.fromisoformat(a["begin"][:10]).weekday()] + " ") + _kort(a).removeprefix("meestal ")
+             for a in verwachte_momenten(van, tot) if a["einde"] > rond or not a["uur"]]
+    return f"Meestal ook, al staat het niet in je agenda: {som_op(delen[:6])}." if delen else ""
+
+
+def briefing_vooruit(dag):
+    alle = vooruit_gegevens(dag, dag)
+    uit = [zeg_verwacht(dag, dag)]
+    for a, b in _botsingen(alle):
+        if a.get("verwacht") or b.get("verwacht"):
+            uit.append(f"Let op: {a['titel']} en {b['titel']} vallen samen.")
+    return [x for x in uit if x][:3]
+
+
+def toon_vooruit():
+    van, tot = date.today(), date.today() + timedelta(days=13)
+    return {"inzichten": [x["tekst"] for x in inzichten(van, tot, vooruit_gegevens(van, tot))[:8]]}
 
 
 # ---------------------------------------------------------------- 7. Spraak
@@ -10875,6 +11309,7 @@ def zet_terug(inhoud):
     overleg_bezig.clear()
     zet_instelling("overleg_staat", "")
     zet_instelling("dagboek_staat", "")
+    zet_instelling("vooruit_staat", "")
     wacht_keuze.clear()
     wacht_verbeter.clear()
     try:
@@ -11174,6 +11609,8 @@ class Pagina(BaseHTTPRequestHandler):
             elif self.path == "/api/logboek-weg":
                 with db_slot, db:
                     db.execute("DELETE FROM logboek WHERE id = ?", (int(gegevens["id"]),))
+            elif self.path == "/api/vooruit":
+                return self.stuur(200, toon_vooruit())
             elif self.path == "/api/dagboek":
                 fout = post_dagboek(gegevens)
                 return self.stuur(200, {**toon_dagboek(gegevens.get("dag", "")), "fout": fout})
@@ -11928,6 +12365,9 @@ nav .let-op { color: var(--fout); }
 #db-form textarea, #dagboek input[type=date], #dagboek input[type=time] { font: inherit; color: inherit; background: var(--vlak); border: 1px solid var(--rand); border-radius: 10px; padding: 8px 10px; }
 #db-form button { margin: 10px 6px 0 0; }
 #db-form button { padding: 10px 18px; min-height: 44px; } #db-form .knop { color: inherit; font-weight: 400; } #db-feiten small { margin-left: 8px; white-space: nowrap; } #db-feiten { list-style: none; padding: 0; } #db-feiten li { padding: 8px 0; margin: 0; justify-content: space-between; }
+#vooruit { margin: 4px 0 0; padding: 0 16px 10px; } #vooruit summary { cursor: pointer; } #vooruit summary h2 { display: inline; margin: 0; font-size: 1rem; }
+#vo-lijst { list-style: none; margin: 6px 0; padding: 0; } #vo-lijst li { padding: 8px 0; } #vo-doe { margin: 4px 0; }
+.af.verwacht, .afd.verwacht { background: transparent; color: var(--zacht); border: 1px dashed currentColor; }
 </style>
 </head>
 <body data-tab="home">
@@ -12010,6 +12450,11 @@ nav .let-op { color: var(--fout); }
     <button type="button" data-soort="School">School</button><button type="button" data-soort="Zelfstandig">Zelfstandig</button><button type="button" data-soort="Privé">Privé</button>
     <button type="button" id="a-geen" class="link" hidden>Koppel je eerste agenda</button>
   </div>
+  <details id="vooruit">
+    <summary><h2>Wat me opvalt</h2></summary>
+    <ul id="vo-lijst"></ul>
+    <button type="button" class="knop" id="vo-doe">Samen vooruitkijken</button>
+  </details>
   <div id="a-beeld"></div>
   <div id="a-detail" role="dialog" aria-label="Details" hidden></div>
   <div id="afspraken" hidden>
@@ -12081,6 +12526,7 @@ nav .let-op { color: var(--fout); }
       <p id="db-uitslag" role="status"></p>
     </form>
     <label class="vink"><input type="checkbox" id="db-aan"><span>Vraag me elke dag hoe mijn dag was, als ik nog niets vertelde</span></label>
+    <label class="vink"><input type="checkbox" id="db-vooruit"><span>Kijk elke avond ook samen vooruit naar de komende dagen</span></label>
     <label id="db-uurrij">Om <input type="time" id="db-uur"></label>
   </details>
   <details id="leren">
@@ -14093,7 +14539,7 @@ function vanDeDag(dag) {
     const van = a.begin < begin ? 0 : minuten(a.begin), tot = a.einde >= morgen ? 1440 : minuten(a.einde);
     return {a, van, tot: Math.max(tot, van), hoogTot: Math.max(tot, Math.min(1440, van + 25))};
   }).sort((x, y) => x.van - y.van || y.tot - x.tot);
-  for (const x of tijd) x.botst = tijd.filter(y => y !== x && x.van < y.tot && y.van < x.tot).map(y => y.a);
+  for (const x of tijd) x.botst = tijd.filter(y => y !== x && !x.a.verwacht && !y.a.verwacht && x.van < y.tot && y.van < x.tot).map(y => y.a);
   // Wat overlapt, komt naast elkaar.
   let groep = [], einde = -1;
   const sluit = () => { const n = Math.max(0, ...groep.map(x => x.kolom + 1)); groep.forEach(x => x.kolommen = n); groep = []; };
@@ -14114,7 +14560,7 @@ function kiesbaar(soort, klasse, rol, actie, ...inhoud) {
   k.append(...inhoud);
   return k;
 }
-const strook = (a, dag) => kiesbaar("button", "afd", a.soort, () => toonDetail({dag, a}), a.titel);
+const strook = (a, dag) => kiesbaar("button", "afd" + (a.verwacht ? " verwacht" : ""), a.soort, () => toonDetail({dag, a}), a.titel);
 const taakStrook = (t, dag) => kiesbaar("button", "afd taak" + (t.klaar ? " klaar" : ""), t.soort, () => toonDetail({dag}), (t.klaar ? "☑ " : "☐ ") + (t.uur ? t.uur + " " : "") + t.titel);
 function tekenAgenda() {
   if (!agenda.data) return;
@@ -14145,7 +14591,7 @@ function tekenWeek(vandaag) {
     heel.append(boven);
     for (const x of alles.tijd) {
       if (x.van >= 300) vroegst = Math.min(vroegst, x.van);
-      const blok = kiesbaar("button", "af" + (x.botst.length ? " botst" : "") + (`${dag} ${x.a.einde.slice(11)}` < `${vandaag} ${new Date().toTimeString().slice(0, 5)}` ? " voorbij" : ""), x.a.soort, () => toonDetail({dag, a: x.a}),
+      const blok = kiesbaar("button", "af" + (x.a.verwacht ? " verwacht" : "") + (x.botst.length ? " botst" : "") + (`${dag} ${x.a.einde.slice(11)}` < `${vandaag} ${new Date().toTimeString().slice(0, 5)}` ? " voorbij" : ""), x.a.soort, () => toonDetail({dag, a: x.a}),
         maak("b", "", x.a.titel), maak("small", "", x.a.uren + (x.a.plaats ? ", " + x.a.plaats : "")));
       // Op een smalle telefoon schuiven botsende afspraken over elkaar, anders is er niets meer te lezen.
       const smal = innerWidth <= 760 && dagen.length > 1, links = x.kolom / x.kolommen * (smal ? 45 : 100);
@@ -14198,7 +14644,9 @@ function toonDetail(wat) {
   const kop = maak("div", "kop"), delen = [kop], dagnaam = schrijf(dag, {weekday: "long", day: "numeric", month: "long"});
   const titel = maak("h1", "", a ? a.titel : dagnaam[0].toUpperCase() + dagnaam.slice(1));
   kop.append(titel, kiesbaar("button", "icoon", "", sluitDetail, "×")); kop.lastChild.setAttribute("aria-label", "Sluiten");
-  if (a) {
+  if (a && a.verwacht) {
+    delen.push(maak("p", "", `${dagnaam}, ${a.uren}. Dit is een vaste gewoonte en staat niet in je agenda. Wijzigen kan bij Verslagen, "Wat ik over je weet".`), kiesbaar("button", "link", "", () => toonDetail({dag}), "Toon de hele dag"));
+  } else if (a) {
     const lijst = maak("dl"), rij = (naam, ...w) => { const dd = maak("dd"); dd.append(...w); lijst.append(maak("dt", "", naam), dd); };
     const bron = maak("span", "stip", `${a.soort} (${a.agenda})`); bron.dataset.soort = a.soort;
     rij("Wanneer", `${dagnaam}, ${a.uren}`);
@@ -14208,7 +14656,7 @@ function toonDetail(wat) {
     if (botst.length) { rij("Botst met", ...botst.map(b => kiesbaar("button", "afd rij", b.soort, () => toonDetail({dag, a: b}), b.titel, maak("small", "", b.uren)))); lijst.lastChild.previousSibling.classList.add("mis"); }
     delen.push(lijst, kiesbaar("button", "knop", "", () => nieuwVerslag({sleutel: [a.begin, a.agenda, a.titel].join("|"), afspraak: a}), "Verslag maken"), logboekKnop(a), maak("br"), kiesbaar("button", "link", "", () => toonDetail({dag}), "Toon de hele dag"));
   } else {
-    delen.push(...[...alles.heel.map(b => ({a: b, botst: []})), ...alles.tijd].map(x => kiesbaar("button", "afd rij" + (x.botst.length ? " botst" : ""), x.a.soort, () => toonDetail({dag, a: x.a}), maak("b", "", x.a.titel), maak("small", "", x.a.uren + (x.a.plaats ? ", " + x.a.plaats : "")))));
+    delen.push(...[...alles.heel.map(b => ({a: b, botst: []})), ...alles.tijd].map(x => kiesbaar("button", "afd rij" + (x.a.verwacht ? " verwacht" : "") + (x.botst.length ? " botst" : ""), x.a.soort, () => toonDetail({dag, a: x.a}), maak("b", "", x.a.titel), maak("small", "", x.a.uren + (x.a.plaats ? ", " + x.a.plaats : "")))));
     if (delen.length === 1) delen.push(maak("p", "", "Geen afspraken."));
     if (agenda.beeld !== "dag") delen.push(kiesbaar("button", "link", "", () => { agenda.dag = dag; kiesBeeld("dag"); }, "Open deze dag"));
   }
@@ -14421,6 +14869,7 @@ $("v-tekst").value = sessionStorage.getItem("verslag") || ""; $("v-niet").hidden
 // De app opent "/#verslag" vanuit een snelkoppeling, ook als de pagina al openstaat.
 function leesHash() {
   if (location.hash === "#dagboek") { history.replaceState(null, "", location.pathname); kies("home"); verstuur("Dagboek"); return; }
+  if (location.hash === "#vooruit") { history.replaceState(null, "", location.pathname); kies("home"); verstuur("Denk vooruit"); return; }
   if (location.hash !== "#verslag") return;
   history.replaceState(null, "", location.pathname);
   nieuwVerslag({spreek: !!app});
@@ -14532,6 +14981,16 @@ function logboekKnop(a) {
   };
   return knop;
 }
+// --- Vooruitdenken ---
+$("vooruit").ontoggle = async () => {
+  if (!$("vooruit").open) return;
+  $("vo-lijst").replaceChildren(maak("li", "zacht", "Even kijken…"));
+  const r = await fetch("/api/vooruit", {method: "POST", headers: {"Content-Type": "application/json"}, body: "{}"}).catch(() => null);
+  const s = r && r.ok ? await r.json() : null;
+  const zinnen = !s ? ["Geen verbinding met de assistent."] : s.inzichten.length ? s.inzichten : ["De komende twee weken valt me niets bijzonders op."];
+  $("vo-lijst").replaceChildren(...zinnen.map(z => maak("li", "", z)));
+};
+$("vo-doe").onclick = () => { kies("home"); verstuur("Denk vooruit"); };
 // --- Dagboek ---
 let dbDag = "", dbNummer = 0;
 async function haalDagboek(gegevens = {}) {
@@ -14556,7 +15015,7 @@ function toonDagboek(s) {
     r.append(info, wijzig, weg);
     return r;
   }));
-  $("db-aan").checked = s.aan; $("db-uur").value = s.uur; $("db-uurrij").hidden = !s.aan;
+  $("db-aan").checked = s.aan; $("db-uur").value = s.uur; $("db-vooruit").checked = s.vooruit; $("db-uurrij").hidden = !s.aan && !s.vooruit;
 }
 function dbKlaar() { dbNummer = 0; $("db-form").reset(); $("db-niet").hidden = true; }
 function dbNaar(dag) { dbKlaar(); meld("db-uitslag", ""); dbDag = dag; haalDagboek(); }
@@ -14571,7 +15030,7 @@ $("db-form").onsubmit = async e => {
   if (!s.fout) dbKlaar();
 };
 $("db-vertel").onclick = () => { const [j, m, d] = dbDag.split("-"); kies("home"); verstuur(`Dagboek van ${+d}/${+m}/${j}`); };
-$("db-aan").onchange = $("db-uur").onchange = () => haalDagboek({doe: "vraag", aan: $("db-aan").checked, uur: $("db-uur").value});
+$("db-aan").onchange = $("db-vooruit").onchange = $("db-uur").onchange = () => haalDagboek({doe: "vraag", aan: $("db-aan").checked, vooruit: $("db-vooruit").checked, uur: $("db-uur").value});
 // --- Wat ik over je weet ---
 let leNummer = 0;
 async function haalLeren(gegevens) {
