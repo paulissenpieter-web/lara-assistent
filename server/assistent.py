@@ -73,7 +73,7 @@ from zoneinfo import ZoneInfo
 
 # ---------------------------------------------------------------- 1. Instellingen
 
-UITGAVE = 47  # het updateprogramma leest deze regel
+UITGAVE = 48  # het updateprogramma leest deze regel
 MAP = Path(__file__).resolve().parent
 DATABASE = Path(os.environ.get("ASSISTENT_DB", MAP / "assistent.db"))
 CLOUD_BESTAND = Path(os.environ.get("ASSISTENT_CLOUD", MAP / "cloud.json"))
@@ -11096,6 +11096,53 @@ def post_dagboek(g):
     return ""
 
 
+# ---------------------------------------------------------------- Tabblad Tijdlijn
+#
+# Een lijn van vroeger (onder) naar later (boven). De komende en de voorbije 100 dagen komen uit je agenda's,
+# wat ouder is van de bewaarde tijdlijn. Alleen lezen, geen AI, en er gaat niets naar een online model.
+
+def lijn_van(naam):
+    """Op welke van de drie lijnen hoort dit, als het zelf geen soort heeft?"""
+    k = zoek_kaart(naam)
+    if k and k["band"] == "klant":
+        return "Zelfstandig"
+    rij = _leer_rijen("SELECT soort FROM tijdlijn WHERE wie = ? AND soort != '' ORDER BY begin DESC LIMIT 1", onderwerp(naam)[0])
+    return rij[0]["soort"] if rij else "Privé"
+
+
+def toon_tijdlijn(van, tot, vers=False):
+    """Alles tussen twee dagen voor het tabblad Tijdlijn."""
+    vandaag = date.today()
+    if vers and van <= vandaag <= tot:
+        vul_tijdlijn_nu()
+    grens, lijnen, uit = vandaag - timedelta(days=AGENDA_TERUG), {}, []
+
+    def lijn(naam):
+        if naam not in lijnen:
+            lijnen[naam] = lijn_van(naam)
+        return lijnen[naam]
+
+    def erbij(a, soort, bron):
+        uit.append({"titel": a["titel"], "plaats": a["plaats"], "begin": a["begin"], "einde": a["einde"] or a["begin"], "heledag": a["heledag"], "soort": soort, "bron": bron,
+                    "uren": noem_uren({**a, "einde": a["einde"] or a["begin"]}).rstrip(":")})
+    afspraken = zoek_afspraken(max(van, grens), tot) if tot >= grens else []
+    for a in afspraken:
+        erbij(a, a["soort"] or "Privé", "agenda")
+    for r in dag_rijen(van, tot):
+        if r["bron"] == "agenda" and r["begin"][:10] < str(grens) or r["bron"] == "plaats" and not any(
+                a["begin"] < r["einde"] and a["einde"] > r["begin"] and not a["heledag"] and onderwerp(a["titel"])[0] == r["wie"] for a in afspraken):
+            erbij({**r, "titel": r["wat"]}, r["soort"] or lijn(r["naam"]), r["bron"])
+    for a in verwachte_momenten(van, tot):
+        if a["uur"]:
+            erbij(a, lijn(a["titel"]), "gewoonte")
+    eerste = _leer_rijen("SELECT MIN(begin) AS b FROM tijdlijn")[0]["b"]
+    return {
+        "vroegst": min(str(grens), (eerste or "9")[:10]), "laatst": str(vandaag + timedelta(days=AGENDA_VOORUIT)), "momenten": uit,
+        "taken": [{"titel": t["titel"], "dag": t["dag"], "uur": t["uur"], "soort": t["soort"] or "Privé", "klaar": t["klaar"]}
+                  for t in lees_taken(ook_klaar=True) if str(van) <= t["dag"] <= str(tot)],
+    }
+
+
 # ---------------------------------------------------------------- Vooruitdenken
 #
 # De komende dagen met wat er vast staat en wat je dan meestal doet, met waarschuwingen en voorstellen.
@@ -13076,6 +13123,15 @@ class Pagina(BaseHTTPRequestHandler):
             except (ValueError, KeyError):
                 return self.stuur(400, {"fout": "Ongeldige periode"})
             self.stuur(200, agenda_tussen(van, tot))
+        elif self.path.split("?")[0] == "/api/tijdlijn":
+            vraag = urllib.parse.parse_qs(self.path.partition("?")[2])
+            try:
+                van, tot = date.fromisoformat(vraag["van"][0]), date.fromisoformat(vraag["tot"][0])
+                if not 0 <= (tot - van).days <= 45:
+                    raise ValueError
+            except (ValueError, KeyError):
+                return self.stuur(400, {"fout": "Ongeldige periode"})
+            self.stuur(200, toon_tijdlijn(van, tot, "vers" in vraag))
         elif self.path.split("?")[0] == "/api/tussen":
             vraag = urllib.parse.parse_qs(self.path.partition("?")[2])
             self.stuur(200, self.wacht_op_tekst(vraag.get("nummer", [""])[0], vraag.get("vanaf", ["0"])[0]))
@@ -13852,6 +13908,61 @@ body[data-tab=agenda] #chat, body[data-tab=agenda] #gesprekken { display: none; 
   #a-detail { inset: auto 0 0; width: 100%; max-height: 78%; border: 0; border-top: 1px solid var(--rand); border-radius: var(--rond) var(--rond) 0 0; box-shadow: 0 -12px 30px rgb(0 0 0 / .18); }
 }
 @media (max-height: 520px) { #a-kop { padding: 4px 12px; } #a-rollen { display: none; } #w-kop button { padding: 0; display: flex; justify-content: center; align-items: center; gap: 6px; } #w-kop b { margin: 0; width: 26px; height: 26px; font-size: .95rem; } #w-heel { max-height: 50px; } .m-dag > b { width: 20px; height: 20px; font-size: .78rem; } }
+/* --- Tijdlijn --- */
+body[data-tab=tijdlijn]:not([data-tab=home], [data-tab=chat]) { grid-template: "nav zij" minmax(0, 1fr) / 108px minmax(0, 1fr); }
+body[data-tab=tijdlijn] :is(#chat, #gesprekken, #agenda), body:not([data-tab=tijdlijn]) #tijdlijn { display: none; }
+#tijdlijn { grid-area: zij; position: relative; display: flex; flex-direction: column; min-height: 0; border: 0; background: var(--vlak); }
+#tl-dag { flex: none; padding: 12px 16px 0 28px; }
+#tl-dag b { display: block; font-size: 2.5rem; line-height: 1.05; font-weight: 300; } #tl-dag > span { color: var(--zacht); }
+#tl-heel { display: block; max-width: 100%; height: 1.6em; margin: 0; padding: 0; border: 0; background: none; color: var(--tekst); font-size: .9rem; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#tl-lijnen { flex: none; display: flex; gap: 7px; padding: 8px 14px 12px; border-bottom: 1px solid var(--rand); }
+#tl-lijnen button { flex: 1; max-width: 180px; min-height: 44px; margin: 0; padding: 0 4px; border: 1px solid var(--rand); border-radius: 99px; background: none; color: var(--zacht); font-size: .9rem; text-decoration: line-through; }
+#tl-lijnen [aria-pressed=true] { border-color: var(--s); background: color-mix(in srgb, var(--s) 22%, var(--kaart)); color: var(--tekst); text-decoration: none; }
+#tl-rol { flex: 1; min-height: 0; overflow: hidden auto; overflow-anchor: none; overscroll-behavior: contain; position: relative; }
+#tl-rol:focus-visible { outline-offset: -2px; }
+.tl-d { position: relative; max-width: 860px; margin: 0 auto; content-visibility: auto; } .tl-d.nu { content-visibility: visible; }
+.tl-d > * { position: absolute; }
+.tl-lijn, .tl-straks { left: 50%; width: var(--dik); margin-left: calc(var(--dik) / -2); background: var(--rand); --dik: 3px; }
+.tl-lijn { top: 0; bottom: 0; } .tl-straks { background: var(--accent); }
+.tl-uur { z-index: 1; left: 50%; translate: -50% -50%; padding: 1px 4px; background: var(--vlak); color: var(--zacht); font-size: .8125rem; font-weight: 600; line-height: 1.35; font-variant-numeric: tabular-nums; }
+.tl-naam { z-index: 1; left: 0; right: 0; bottom: 0; height: 28px; display: grid; place-items: center; background: color-mix(in srgb, var(--rand) 55%, var(--vlak)); color: var(--zacht); font-size: .8125rem; font-weight: 600; }
+.tl-k { z-index: 1; display: flex; flex-direction: column; gap: 1px; margin: 0; padding: 6px 9px; overflow: hidden; border: 1px solid color-mix(in srgb, var(--s) 45%, var(--rand)); border-radius: min(14px, var(--rond));
+  background: var(--kaart); color: var(--tekst); font-size: .875rem; font-weight: 400; line-height: 1.25; text-align: left; }
+.tl-k > * { flex: none; max-width: 100%; }
+.tl-k span { color: color-mix(in srgb, var(--s) 85%, var(--tekst)); font-size: .8125rem; font-weight: 600; white-space: nowrap; }
+.tl-k b { font-weight: 650; overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow-wrap: anywhere; }
+.tl-k small { color: var(--zacht); font-size: .8125rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tl-k.kort { padding: 3px 9px; gap: 0; } .tl-k.kort small, .tl-k.mini span { display: none; } .tl-k.kort b { -webkit-line-clamp: 1; line-height: 1.2; overflow-wrap: normal; word-break: break-all; }
+.tl-k.verwacht { background: none; border: 1.5px dashed var(--s); } .tl-k.voorbij { opacity: .62; } .tl-k.klaar b { text-decoration: line-through; }
+.tl-arm { width: 28px; height: 2px; background: var(--s); } .tl-arm.l { right: 50%; } .tl-arm.r { left: 50%; }
+.tl-arm::after { content: ""; position: absolute; top: -4px; width: 10px; height: 10px; border-radius: 50%; background: var(--s); } .tl-arm.l::after { right: -5px; } .tl-arm.r::after { left: -5px; }
+#tl-nu { z-index: 2; left: 0; right: 0; height: 0; border-top: 2px solid var(--accent); pointer-events: none; }
+#tl-nu b { position: absolute; left: 50%; translate: -50% -50%; margin-top: -1px; padding: 4px 12px; border-radius: 99px; background: var(--accent); color: var(--op-accent); font-size: .875rem; white-space: nowrap; }
+#tl-terug { position: absolute; z-index: 3; right: 14px; bottom: 14px; min-height: 44px; margin: 0; padding: 0 18px; border: 0; border-radius: 99px; background: var(--accent); color: var(--op-accent); font-weight: 600; box-shadow: 0 4px 14px rgb(0 0 0 / .2); }
+#tl-info { position: absolute; z-index: 4; inset: auto 0 0; padding: 12px 16px 14px; background: var(--kaart); border-top: 1px solid var(--rand); box-shadow: 0 -8px 24px rgb(0 0 0 / .14); max-height: 60%; overflow-y: auto; }
+#tl-info p { margin: 0 0 4px; overflow-wrap: anywhere; } #tl-info small { color: var(--zacht); font-size: .9rem; } #tl-info button { margin: 6px 18px 0 0; min-height: 44px; }
+#tl-info[hidden], #tl-terug[hidden] { display: none; }
+[data-stijl=gloed] #tijdlijn { background: radial-gradient(ellipse 75% 50% at 50% 58%, #14284a, transparent), var(--vlak); }
+[data-stijl=gloed] #tl-dag b { font-weight: 200; letter-spacing: .04em; color: var(--accent); }
+[data-stijl=gloed] :is(.tl-lijn, .tl-straks) { --dik: 2px; } [data-stijl=gloed] .tl-straks { box-shadow: 0 0 14px 2px color-mix(in srgb, var(--accent) 65%, transparent); }
+[data-stijl=gloed] .tl-uur { width: 26px; padding: 1px 0; text-align: center; background: #0e1b33; border-radius: 4px; }
+[data-stijl=gloed] .tl-k:not(.verwacht) { background: linear-gradient(color-mix(in srgb, var(--s) 20%, #0f1727), #0f1727); border-color: color-mix(in srgb, var(--s) 70%, transparent); box-shadow: 0 0 16px color-mix(in srgb, var(--s) 22%, transparent); }
+[data-stijl=gloed] .tl-arm { height: 1px; } [data-stijl=gloed] .tl-arm::after { width: 8px; height: 8px; box-shadow: 0 0 10px 2px var(--s); }
+[data-stijl=gloed] #tl-nu { border-top-width: 1px; box-shadow: 0 0 14px 1px var(--accent); } [data-stijl=gloed] #tl-nu b { border-radius: 6px; box-shadow: 0 0 18px color-mix(in srgb, var(--accent) 70%, transparent); }
+[data-stijl=speels] :is(#tl-dag b, .tl-k b) { font-weight: 800; } [data-stijl=speels] #tl-dag b { letter-spacing: -.03em; }
+[data-stijl=speels] :is(.tl-lijn, .tl-straks) { --dik: 24px; } [data-stijl=speels] .tl-straks { border-radius: 12px; }
+[data-stijl=speels] .tl-uur { padding: 0; background: none; color: var(--tekst); font-weight: 800; } [data-stijl=speels] .tl-uur.straks { color: #fff; }
+[data-stijl=speels] .tl-k { --v: color-mix(in srgb, var(--s) 90%, #000); padding: 9px 14px; border: 0; background: var(--v); } [data-stijl=speels] .tl-k > * { color: #fff; } [data-stijl=speels] .tl-k.kort { padding: 5px 14px; }
+[data-stijl=speels] .tl-k.smal { padding-inline: 8px; }
+[data-stijl=speels] .tl-k.verwacht { background: var(--kaart); border: 3px dashed var(--s); } [data-stijl=speels] .tl-k.voorbij { opacity: 1; background: color-mix(in srgb, var(--s) 30%, var(--kaart)); }
+[data-stijl=speels] :is(.tl-k.verwacht, .tl-k.voorbij) > * { color: var(--tekst); }
+[data-stijl=speels] .tl-arm { width: 30px; height: 6px; margin-top: -2px; } [data-stijl=speels] .tl-arm::after { display: none; }
+[data-stijl=speels] #tl-nu { border-top-width: 4px; } [data-stijl=speels] #tl-nu b { margin-top: -2px; padding: 6px 16px; font-size: 1rem; font-weight: 800; }
+@media (max-width: 760px) {
+  body[data-tab=tijdlijn]:not([data-tab=home], [data-tab=chat]) { grid-template: "kop" auto "inhoud" minmax(0, 1fr) / minmax(0, 1fr); }
+  #tijdlijn { grid-area: inhoud; } #tl-dag { padding-top: 2px; }
+}
+@media (max-height: 520px) { #tl-dag { display: flex; gap: 12px; align-items: baseline; padding-top: 0; } #tl-dag b { font-size: 1.4rem; } #tl-heel { flex: 1; min-width: 0; } #tl-lijnen { padding: 2px 14px 4px; } }
 /* --- Verslagen --- */
 body[data-tab=verslagen]:not([data-tab=home], [data-tab=chat]) { grid-template: "nav zij" minmax(0, 1fr) / 108px minmax(0, 1fr); }
 body[data-tab=verslagen] :is(#chat, #gesprekken, #agenda), body:not([data-tab=verslagen]) #verslagen { display: none; }
@@ -13990,6 +14101,7 @@ nav .let-op { color: var(--fout); }
 <button type="button" data-naar="home" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 11 12 4l8 7v8a1 1 0 0 1-1 1h-4v-6H9v6H5a1 1 0 0 1-1-1z"/></svg><span>Home</span><b class="tel" hidden></b></button>
 <button type="button" data-naar="chat" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v11H10l-4 4v-4H4z"/></svg><span>Gesprekken</span><b class="tel" hidden></b></button>
 <button type="button" data-naar="agenda" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="5" width="16" height="15" rx="2"/><path d="M4 10h16M8 3v4M16 3v4"/></svg><span>Agenda</span><b class="tel" hidden></b></button>
+<button type="button" data-naar="tijdlijn" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v18M12 7H5M12 12h7M12 17H5"/></svg><span>Tijdlijn</span><b class="tel" hidden></b></button>
 <button type="button" data-naar="taken" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 7 2 2 3-4M4 16l2 2 3-4M13 7h7M13 16h7"/></svg><span>Taken</span><b class="tel" hidden></b></button>
 <button type="button" data-naar="verslagen" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h9l4 4v14H6z"/><path d="M9.5 11h6M9.5 15h6"/></svg><span>Verslagen</span><b class="tel" hidden></b></button>
 <button type="button" data-naar="lijst" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h3l2 10h10l2-7H7"/><circle cx="9.5" cy="19" r="1"/><circle cx="16.5" cy="19" r="1"/></svg><span>Boodschappen</span><b class="tel" hidden></b></button>
@@ -14087,6 +14199,15 @@ nav .let-op { color: var(--fout); }
       <button id="k-knop">Koppelen</button>
     </form>
   </div>
+</section>
+<section id="tijdlijn" aria-label="Tijdlijn">
+  <div id="tl-dag"><b id="tl-groot"></b><span id="tl-datum"></span><button type="button" id="tl-heel"></button></div>
+  <div id="tl-lijnen" role="group" aria-label="Toon of verberg">
+    <button type="button" data-soort="School">School</button><button type="button" data-soort="Zelfstandig">Zelfstandig</button><button type="button" data-soort="Privé">Privé</button>
+  </div>
+  <div id="tl-rol" tabindex="0" role="region" aria-label="Tijdlijn, later staat boven"></div>
+  <button type="button" id="tl-terug" hidden>Naar nu</button>
+  <div id="tl-info" role="dialog" aria-label="Details" hidden></div>
 </section>
 <section id="verslagen">
   <form id="v-form" autocomplete="off">
@@ -15167,7 +15288,7 @@ zetKlaar();
 $("wis").onclick = () => doe("/api/wis-afgevinkt", {});
 // --- Menu ---
 // Op een telefoon schuift het menu van links in beeld. Op een breed scherm staat het er altijd.
-const KOPPEN = {home: "Home", chat: "Gesprekken", agenda: "Agenda", taken: "Taken", verslagen: "Verslagen", lijst: "Boodschappen", meer: "Instellingen"};
+const KOPPEN = {home: "Home", chat: "Gesprekken", agenda: "Agenda", tijdlijn: "Tijdlijn", taken: "Taken", verslagen: "Verslagen", lijst: "Boodschappen", meer: "Instellingen"};
 function zetMenu(open) {
   if (open === document.body.classList.contains("menu")) return;
   document.body.classList.toggle("menu", open); $("m-knop").setAttribute("aria-expanded", open);
@@ -15188,6 +15309,7 @@ function kies(tab) {
   if (tab === "meer") { toonVoorbeelden(); toonStemmen(); toonSnelheid(); }
   if (tab === "verslagen") haalVerslagen();
   if (tab === "agenda") toonBeeld();
+  if (tab === "tijdlijn") openLijn();
   if (tab === "home") naarNieuwste(false);
   app?.opHome?.(tab === "home");
   draai();
@@ -16319,6 +16441,162 @@ function tekenMaand(vandaag) {
     if (stukken.length > toon) vak.append(maak("small", "", (toon ? "+" : "") + (stukken.length - toon)));
   });
 }
+// --- Tijdlijn: een lijn van vroeger (onder) naar later (boven) ---
+const tl = {uit: new Set(JSON.parse(localStorage.getItem("tijdlijn-uit") || "[]")), data: {}, van: "", tot: "", vroegst: "", laatst: "", px: 100, bezig: false, beurt: 0, dag: "", bijNu: true};
+const lijnDicht = () => document.body.dataset.tab !== "tijdlijn", nuMin = () => new Date().getHours() * 60 + new Date().getMinutes();
+const TL_RAND = 12, TL_NAAM = 28, dagVak = dag => document.getElementById("tl-" + dag);
+async function haalLijn(van, tot, vers) {
+  const r = await fetch(`/api/tijdlijn?van=${van}&tot=${tot}${vers ? "&vers=1" : ""}`);
+  if (r.status === 401) location.reload();
+  if (!r.ok) throw 0;
+  const d = await r.json(); tl.vroegst = d.vroegst; tl.laatst = d.laatst;
+  for (let dag = van; dag <= tot; dag = schuif(dag, 1)) tl.data[dag] = {momenten: [], taken: d.taken.filter(t => t.dag === dag)};
+  for (const m of d.momenten) for (let dag = m.begin.slice(0, 10) < van ? van : m.begin.slice(0, 10); dag <= tot && (dag === m.begin.slice(0, 10) || m.einde > dag + " 00:00"); dag = schuif(dag, 1)) tl.data[dag].momenten.push(m);
+}
+// Wat er op een dag staat, met plaats op de lijn. Een feestje tot 2 uur 's nachts hoort bij de avond ervoor.
+function lijnDag(dag) {
+  const {momenten, taken} = tl.data[dag], begin = dag + " 00:00", morgen = schuif(dag, 1) + " 00:00", aan = x => !tl.uit.has(x.soort);
+  const heel = m => m.heledag || m.begin <= begin && m.einde >= morgen, tijd = [];
+  for (const m of momenten) if (aan(m) && !heel(m) && !(m.begin < begin && m.einde <= dag + " 06:00")) {
+    const van = m.begin < begin ? 0 : minuten(m.begin), tot = m.einde >= morgen ? 1440 : minuten(m.einde);
+    tijd.push({m, van, tot: Math.max(tot, Math.min(1440, van + 25))});
+  }
+  for (const t of taken) if (aan(t) && t.uur) { const van = minuten(dag + " " + t.uur); tijd.push({m: {...t, taak: 1, begin: dag + " " + t.uur, uren: t.uur}, van: Math.min(van, 1410), tot: Math.min(1440, van + 30)}); }
+  tijd.sort((a, b) => a.van - b.van || b.tot - a.tot);
+  for (const kant of ["l", "r"]) {  // wat aan dezelfde kant overlapt, komt naast elkaar
+    let groep = [], einde = -1;
+    const sluit = () => { const n = Math.max(0, ...groep.map(x => x.kolom + 1)); groep.forEach(x => x.kolommen = n); groep = []; };
+    for (const x of tijd) {
+      if ((x.m.soort === "Privé" ? "r" : "l") !== kant) continue;
+      x.kant = kant;
+      if (x.van >= einde) { sluit(); einde = -1; }
+      const bezet = new Set(groep.filter(y => y.tot > x.van).map(y => y.kolom));
+      x.kolom = 0; while (bezet.has(x.kolom)) x.kolom++;
+      groep.push(x); einde = Math.max(einde, x.tot);
+    }
+    sluit();
+  }
+  return {tijd, heel: [...momenten.filter(m => aan(m) && heel(m)), ...taken.filter(t => aan(t) && !t.uur).map(t => ({...t, taak: 1}))]};
+}
+function maakLijnDag(dag) {
+  const {tijd} = lijnDag(dag), vandaag = isoDag(new Date()), nu = nuMin(), px = tl.px / 60, isNu = dag === vandaag;
+  const van = Math.min(420, ...tijd.map(x => Math.floor(x.van / 60) * 60), isNu ? Math.floor(nu / 60) * 60 : 420), tot = Math.max(1320, ...tijd.map(x => Math.ceil(x.tot / 60) * 60), isNu ? Math.ceil((nu + 1) / 60) * 60 : 1320);
+  const vak = maak("div", "tl-d" + (isNu ? " nu" : "")), y = m => TL_RAND + (tot - m) * px, stuk = (klasse, top, tekst) => { const e = maak("div", klasse, tekst); e.style.top = top + "px"; vak.append(e); return e; };
+  vak.id = "tl-" + dag; vak.style.height = (tot - van) * px + 2 * TL_RAND + TL_NAAM + "px"; vak.dataset.tot = tot;
+  vak.append(maak("div", "tl-lijn"));
+  if (isNu) stuk("tl-straks", y(Math.min(tot, nu + 300))).style.height = y(nu) - y(Math.min(tot, nu + 300)) + "px";
+  for (let u = van; u <= tot; u += 60) if (!isNu || Math.abs(u - nu) * px > 20) stuk("tl-uur" + (isNu && u > nu && u < Math.min(tot, nu + 300) - 5 ? " straks" : ""), y(u), String(u / 60)).setAttribute("aria-hidden", "true");
+  for (const x of tijd) {
+    const hoog = Math.max(24, (x.tot - x.van) * px - 3), m = x.m, voorbij = m.taak ? m.klaar : (m.einde <= `${vandaag} ${new Date().toTimeString().slice(0, 5)}`);
+    const arm = stuk("tl-arm " + x.kant, y(x.van) - Math.min(15, hoog / 2 + 2)); arm.dataset.soort = m.soort;
+    const k = kiesbaar("button", "tl-k" + (m.bron === "gewoonte" ? " verwacht" : "") + (voorbij ? " voorbij" : "") + (m.taak && m.klaar ? " klaar" : "") + (hoog < 58 ? " kort" : "") + (hoog < 40 ? " mini" : "") + (x.kolommen > 1 ? " smal" : ""), m.soort, () => lijnInfo(dag, [m]),
+      maak("span", "", m.begin.slice(11) + (x.kolommen > 1 || m.taak || m.einde === m.begin ? "" : " – " + m.einde.slice(11))), maak("b", "", m.titel), maak("small", "", m.taak ? "Taak" : m.bron === "gewoonte" ? "Verwacht" : m.plaats));
+    if (hoog < 40) k.setAttribute("aria-label", `${m.uren}, ${m.titel}`);
+    // Kolom 0 staat het dichtst bij de lijn.
+    const breed = `(50% - 38px) / ${x.kolommen}`;
+    Object.assign(k.style, {top: y(x.tot) + "px", height: hoog + "px", width: `calc(${breed} - ${x.kolommen > 1 ? 3 : 0}px)`, [x.kant === "l" ? "right" : "left"]: `calc(50% + 28px + ${breed} * ${x.kolom})`});
+    vak.append(k);
+  }
+  if (isNu) { const n = stuk("", y(nu)); n.id = "tl-nu"; n.append(maak("b", "", "Nu " + new Date().toTimeString().slice(0, 5))); }
+  vak.append(maak("div", "tl-naam", schrijf(dag, {weekday: "long", day: "numeric", month: "long"})));
+  return vak;
+}
+// Houdt wat je bekijkt op zijn plaats terwijl er dagen bijkomen of veranderen.
+function tekenLijn() {
+  if (!tl.van || lijnDicht()) return;
+  const rol = $("tl-rol"), hoog = rol.clientHeight, oudePx = tl.px, anker = lijnMidden();
+  if (!hoog) return;
+  const voor = anker && {dag: anker.id.slice(3), min: +anker.dataset.tot - (rol.scrollTop + hoog / 2 - anker.offsetTop - TL_RAND) / oudePx * 60};
+  tl.px = Math.max(84, hoog * .18);
+  const rij = [];
+  for (let d = tl.tot; d >= tl.van; d = schuif(d, -1)) {
+    const sleutel = JSON.stringify([tl.data[d], [...tl.uit], tl.px, d === isoDag(new Date()) ? nuMin() : d < isoDag(new Date())]), oud = dagVak(d);
+    if (oud?.sleutel === sleutel) rij.push(oud); else { const n = maakLijnDag(d); n.sleutel = sleutel; rij.push(n); }
+  }
+  const actief = document.activeElement === rol;
+  if (rij.length !== rol.children.length || rij.some((r, i) => rol.children[i] !== r)) rol.replaceChildren(...rij);
+  if (actief) rol.focus({preventScroll: true});
+  const zelfde = voor && dagVak(voor.dag);
+  if (tl.bijNu || !zelfde) rol.scrollTop = lijnNu();
+  else rol.scrollTop = zelfde.offsetTop + TL_RAND + (+zelfde.dataset.tot - voor.min) / 60 * tl.px - hoog / 2;
+  toonLijnDag();
+}
+const lijnNu = () => { const n = $("tl-nu"); return n ? n.parentNode.offsetTop + n.offsetTop - $("tl-rol").clientHeight * .93 : 0; };
+function lijnMidden() {
+  const rol = $("tl-rol"), rij = rol.children, midden = rol.scrollTop + rol.clientHeight / 2;
+  let a = 0, b = rij.length - 1;
+  while (a < b) { const m = (a + b + 1) >> 1; if (rij[m].offsetTop <= midden) a = m; else b = m - 1; }
+  return rij[a];
+}
+function toonLijnDag() {
+  const vak = lijnMidden(); if (!vak) return;
+  const dag = vak.id.slice(3), vandaag = isoDag(new Date()), week = schrijf(dag, {weekday: "long"}), jaar = dag.slice(0, 4) !== vandaag.slice(0, 4) ? {year: "numeric"} : {};
+  const naam = {[vandaag]: "Vandaag", [schuif(vandaag, 1)]: "Morgen", [schuif(vandaag, -1)]: "Gisteren"}[dag];
+  $("tl-groot").textContent = naam || week[0].toUpperCase() + week.slice(1);
+  $("tl-datum").textContent = schrijf(dag, {...(naam ? {weekday: "long"} : {}), day: "numeric", month: "long", ...jaar});
+  const heel = lijnDag(dag).heel;
+  $("tl-heel").textContent = heel.map(m => (m.taak ? m.klaar ? "☑ " : "☐ " : "") + m.titel).join(", "); $("tl-heel").disabled = !heel.length; $("tl-heel").onclick = () => lijnInfo(dag, heel);
+  tl.dag = dag; $("tl-terug").hidden = tl.bijNu || !$("tl-info").hidden;
+}
+function lijnInfo(dag, lijst) {
+  const vak = $("tl-info"), taak = lijst.some(m => m.taak), afspraak = lijst.some(m => m.bron === "agenda");
+  const herkomst = m => m.taak ? m.klaar ? "Taak, afgewerkt" : "Taak" : {gewoonte: "Vaste gewoonte, staat niet in je agenda", plaats: "Volgens je locatie"}[m.bron] || "Uit je agenda";
+  vak.replaceChildren(...lijst.map(m => { const p = maak("p"); p.append(maak("b", "", m.titel), maak("br"), maak("small", "", [m.uren, m.plaats, m.soort, herkomst(m)].filter(Boolean).join(", "))); return p; }));
+  if (afspraak && dag >= schuif(isoDag(new Date()), -100)) vak.append(kiesbaar("button", "link", "", () => { sluitLijnInfo(); agenda.dag = dag; kiesBeeld("dag"); kies("agenda"); }, "Open in agenda"));
+  if (taak) vak.append(kiesbaar("button", "link", "", () => { sluitLijnInfo(); kies("taken"); }, "Naar taken"));
+  vak.append(kiesbaar("button", "link", "", () => { sluitLijnInfo(); $("tl-rol").focus({preventScroll: true}); }, "Sluiten"));
+  vak.hidden = false; $("tl-terug").hidden = true; vak.querySelector("button").focus({preventScroll: true});
+}
+function sluitLijnInfo() { $("tl-info").hidden = true; toonLijnDag(); }
+async function openLijn() {
+  $("tl-info").hidden = true; tl.bijNu = true;
+  document.querySelectorAll("#tl-lijnen button").forEach(k => k.setAttribute("aria-pressed", !tl.uit.has(k.dataset.soort)));
+  if (tl.van) tekenLijn();
+  await vernieuwLijn(true);
+}
+// Alleen de dagen rond wat je bekijkt worden opnieuw gelezen.
+async function vernieuwLijn(vers) {
+  if (lijnDicht() || document.hidden || tl.bezig) return;
+  tl.bezig = true;
+  const vandaag = isoDag(new Date()), rond = vers || !tl.dag ? vandaag : tl.dag;
+  let van = schuif(rond, -7), tot = schuif(rond, 14);
+  if (tl.van && (van > tl.tot || tot < tl.van)) tl.van = "";
+  try {
+    await haalLijn(van, tot, vers);
+    tl.van = !tl.van || van < tl.van ? van : tl.van; tl.tot = !tl.tot || tot > tl.tot || tl.tot < van ? tot : tl.tot;
+    tekenLijn();
+  } catch { if (!tl.van) $("tl-rol").replaceChildren(maak("p", "leeg", "Geen verbinding met de assistent.")); }
+  tl.bezig = false; meerLijn();
+}
+async function meerLijn() {
+  const rol = $("tl-rol"), ruimte = 2.5 * 15 * tl.px;
+  if (!tl.van || tl.bezig || lijnDicht() || Date.now() < tl.wacht) return;
+  let van, tot;
+  if (rol.scrollTop < ruimte && tl.tot < tl.laatst) { van = schuif(tl.tot, 1); tot = schuif(tl.tot, 21); if (tot > tl.laatst) tot = tl.laatst; }
+  else if (rol.scrollHeight - rol.scrollTop - rol.clientHeight < ruimte && tl.van > tl.vroegst) { tot = schuif(tl.van, -1); van = schuif(tl.van, -21); if (van < tl.vroegst) van = tl.vroegst; }
+  else return;
+  tl.bezig = true;
+  try { await haalLijn(van, tot); if (van < tl.van) tl.van = van; if (tot > tl.tot) tl.tot = tot; tekenLijn(); } catch { tl.wacht = Date.now() + 4000; }
+  tl.bezig = false; meerLijn();
+}
+let lijnBeeld = 0;
+$("tl-rol").addEventListener("scroll", () => {
+  if (lijnBeeld) return;
+  lijnBeeld = requestAnimationFrame(() => { lijnBeeld = 0; if (!$("tl-nu")) return; tl.bijNu = Math.abs($("tl-rol").scrollTop - lijnNu()) < 60; toonLijnDag(); meerLijn(); });
+}, {passive: true});
+$("tl-terug").onclick = () => {
+  const ver = Math.abs($("tl-rol").scrollTop - lijnNu()) > 8000 || matchMedia("(prefers-reduced-motion: reduce)").matches;
+  $("tl-rol").scrollTo({top: lijnNu(), behavior: ver ? "auto" : "smooth"});
+};
+document.querySelectorAll("#tl-lijnen button").forEach(k => k.onclick = () => {
+  const s = k.dataset.soort; if (!tl.uit.delete(s)) tl.uit.add(s);
+  localStorage.setItem("tijdlijn-uit", JSON.stringify([...tl.uit])); k.setAttribute("aria-pressed", !tl.uit.has(s)); $("tl-info").hidden = true; tekenLijn();
+});
+document.addEventListener("keydown", e => { if (e.key === "Escape" && !lijnDicht() && !$("tl-info").hidden) sluitLijnInfo(); });
+new ResizeObserver(() => tekenLijn()).observe($("tl-rol"));
+setInterval(() => vernieuwLijn(), 60000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) vernieuwLijn(); });
+
 // Een afspraak met de hand maken, wijzigen of schrappen. De app op je telefoon schrijft ze in je agenda.
 async function stuurAfspraak(pad, gegevens) {
   try {
