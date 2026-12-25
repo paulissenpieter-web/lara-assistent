@@ -67,6 +67,25 @@ final class Tekst {
         return java.time.LocalDateTime.parse(t.replace(' ', 'T')).atZone(heledag ? java.time.ZoneOffset.UTC : zone).toInstant().toEpochMilli();
     }
 
+    /** De duur van een afspraak zoals agenda's ze schrijven. */
+    static String duurVan(long begin, long einde, boolean heledag) {
+        long s = (einde - begin) / 1000;
+        return heledag ? "P" + Math.max(1, s / 86_400) + "D" : "P" + s + "S";
+    }
+
+    /** De overgeslagen keren van een reeks, met deze erbij. */
+    static String metUitzondering(String al, long moment) {
+        String nieuw = java.time.Instant.ofEpochMilli(moment).atOffset(java.time.ZoneOffset.UTC).format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'"));
+        return al.isEmpty() ? nieuw : al.contains(nieuw) ? al : al + "," + nieuw;
+    }
+
+    /** Dezelfde herhaling, maar gestopt vlak voor dit moment. */
+    static String regelTot(String regel, long vanaf, boolean heledag) {
+        java.time.OffsetDateTime laatste = java.time.Instant.ofEpochMilli(vanaf).minusSeconds(1).atOffset(java.time.ZoneOffset.UTC);
+        return regel.replaceAll("(?i);?(UNTIL|COUNT)=[^;]*", "").replaceAll("^;", "")
+                + ";UNTIL=" + laatste.format(java.time.format.DateTimeFormatter.ofPattern(heledag ? "yyyyMMdd" : "yyyyMMdd'T'HHmmss'Z'"));
+    }
+
     /** Het triggerwoord zoals de herkenner het verwacht: kleine letters zonder leestekens. */
     static String trigger(String t) { return kaal(t == null ? "" : t); }
 

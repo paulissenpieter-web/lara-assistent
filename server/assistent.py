@@ -70,7 +70,7 @@ from zoneinfo import ZoneInfo
 
 # ---------------------------------------------------------------- 1. Instellingen
 
-UITGAVE = 36  # het updateprogramma leest deze regel
+UITGAVE = 37  # het updateprogramma leest deze regel
 MAP = Path(__file__).resolve().parent
 DATABASE = Path(os.environ.get("ASSISTENT_DB", MAP / "assistent.db"))
 CLOUD_BESTAND = Path(os.environ.get("ASSISTENT_CLOUD", MAP / "cloud.json"))
@@ -222,6 +222,12 @@ def open_database():
             oud INTEGER PRIMARY KEY,
             nieuw INTEGER NOT NULL,
             tijd TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS herhalingen (
+            afspraak INTEGER PRIMARY KEY,
+            reeks TEXT NOT NULL,
+            deel_van INTEGER NOT NULL DEFAULT 0,
+            kap TEXT NOT NULL DEFAULT ''
         );
         CREATE TABLE IF NOT EXISTS timers (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -5418,7 +5424,7 @@ def noem_commandos():
     namen = lees_namen()
     return (f"Zeg \"Hallo {namen['aurora']}\" voor je agenda, taken en andere eigen gegevens. Zeg \"Hallo {namen['barbara']}\" voor een gewoon gesprek.\n\n"
             "Dit kun je altijd zeggen:\n- Nieuw gesprek\n- Nieuwe afspraak\n- Verplaats mijn afspraak met Janssens naar vrijdag om 3 uur\n- Schrap mijn afspraak met Janssens\n- Nieuw verslag\n- Herinner me morgen om 9 uur aan de post\n"
-            "- Wat staat er vandaag in mijn agenda\n- Zet melk op de lijst\n- Zet een timer van 10 minuten\n- Noteer 3 uur bij Janssens\n- Zet dit in mijn logboek\n- Wat staat er in mijn logboek\n- Hoeveel uren heb ik deze week gewerkt\n- Hoelang is het rijden naar Gent\n- Navigeer naar mijn volgende afspraak\n- Bel deze klant\n- Lees mijn laatste berichten voor\n"
+            "- Wat staat er vandaag in mijn agenda\n- Zet melk op de lijst\n- Zet een timer van 10 minuten\n- Noteer 3 uur bij Janssens\n- Nieuwe afspraak elke dinsdag om 19 uur training\n- Zet dit in mijn logboek\n- Wat staat er in mijn logboek\n- Hoeveel uren heb ik deze week gewerkt\n- Hoelang is het rijden naar Gent\n- Navigeer naar mijn volgende afspraak\n- Bel deze klant\n- Lees mijn laatste berichten voor\n"
             + ("\nJe eigen commando's:\n" + "\n".join(f"- {c['zin']}" for c in eigen) if eigen
                else "\nJe eigen commando's voeg je toe bij Instellingen."))
 
@@ -5761,7 +5767,7 @@ AFSPRAAK_WEG = re.compile(r"(?i)\W*(?:(?:nee|neen|oei|sorry)\W+)?(?:annule\w*|st
 GEEN_ADRES = re.compile(r"(?i)\W*(?:(?:nee|neen|geen|niet nodig|dat is niet nodig|(?:dat )?weet ik (?:nog )?niet|zonder|sla over|overslaan|leeg|niets)\b\W*(?:adres|plaats|locatie|nodig)?\W*)+")
 NIEUWE_AFSPRAAK = re.compile(
     r"(?is)\W*(?:(?:hallo|hey|ok[eé]?|lara|kun je|kan je|wil je|ik wil(?: graag)?|graag)\b\W*)*"
-    r"(?:(?:(?:maak|plan|noteer|voeg|zet|schrijf|start|begin|bewaar)\b(?: me| eens| even| maar| voor mij)*\s+)(?:een |'n |mijn |de )?(?:nieuwe )?|(?:een )?nieuwe )afspraak\b"
+    r"(?:(?:(?:maak|plan|noteer|voeg|zet|schrijf|start|begin|bewaar)\b(?: me| eens| even| maar| voor mij)*\s+)(?:een |'n |mijn |de )?(?:nieuwe )?|(?:een )?nieuwe )(?:(?:vaste|herhalende|terugkerende|terugkomende|(?:twee-?)?wekelijkse|veertiendaagse|maandelijkse|jaarlijkse|dagelijkse) )?afspraak\b"
     r"(?:\s+(?:maken|toevoegen|toe|plannen|inplannen|noteren|bewaren|starten|in(?=\s+(?:met|bij|voor|op)\b|\W*$)))?[\s:,.!?-]*(.*)")
 
 _DELEN = r"(?:in de |de |['’]s )?(?:voormiddag|namiddag|middag|avond|ochtend|morgens|middags|avonds)\b"
@@ -5792,6 +5798,390 @@ AFSPRAAK_ADRES = re.compile(r"(?i)\b(?:(?:en\s+)?(?:op\s+|met\s+(?:als\s+)?)?(?:
 AFSPRAAK_STAD = re.compile(rf"\b(?:in|te)\s+({_STAD}|\d{{4}}\s+{_STAD})")
 AFSPRAAK_ONLINE = re.compile(r"(?i)\b(online|(?:via |op )?(?:teams|zoom|google meet)|telefonisch)\b")
 AFSPRAAK_TITEL = re.compile(r"(?i)\W*(?:(?:nee|neen|maar)\W+)*(?:(?:de\s+)?(?:titel|naam|omschrijving|onderwerp)(?:\s+(?:is|wordt|moet(?: zijn)?))?|noem\s+(?:het|ze|hem)|het heet)\s*:?\s+(.+?)(?:\s+(?:zijn|worden))?\W*")
+
+
+# --- Afspraken die zich herhalen ---
+# "Nieuwe afspraak elke dinsdag om 19 uur training tot eind juni". Android zet er een echte herhaling van in je
+# agenda, geen losse kopieën. Wijzig of schrap je er iets aan, dan kies je: alleen die ene keer, of alle volgende keren.
+# Wat al voorbij is, blijft altijd staan.
+
+_DAGNAAM = rf"(?:{'|'.join(DAGEN)})"
+_DAGDEEL = r"(?:voormiddag|namiddag|middag|avond|ochtend|morgen)"
+_ELKE = r"(?:elke|elk|iedere|ieder|alle)"
+_DAGLIJST = rf"{_DAGNAAM}(?:en)?{_DAGDEEL}?(?:(?:\s*,\s*|\s+en\s+)(?:op\s+)?(?:{_ELKE}\s+)?{_DAGNAAM}(?:en)?{_DAGDEEL}?)*"
+_RANG = {"eerste": 1, "tweede": 2, "derde": 3, "vierde": 4, "laatste": -1}
+REEKS_NTE = re.compile(rf"(?i)\b(?:op\s+)?(?:de\s+)?(?:(?P<elke>{_ELKE})\s+)?(?:maandelijks\s+)?(?:op\s+)?(?:de\s+)?(?P<n>{'|'.join(_RANG)})\s+(?P<dag>{_DAGNAAM})(?P<deel>{_DAGDEEL})?(?P<van>\s+van\s+(?:de|{_ELKE})\s+maand)?\b")
+REEKS_WERKDAG = re.compile(rf"(?i)\b(?:op\s+)?{_ELKE}\s+(?:werk|week|school)dag(?:en)?\b")
+REEKS_STAP = re.compile(rf"(?i)\b(?:(?:om\s+de|{_ELKE})\s+(?P<n>{GETAL[1:-1]})\s+(?P<wat>dagen|weken|maanden)|(?:om\s+de\s+(?:andere\s+)?|{_ELKE}\s+andere\s+)(?P<een>week|maand)|(?P<twee>twee-?wekelijkse?|veertiendaagse?))\b(?:\s+op\s+(?P<dagen>{_DAGLIJST})\b)?")
+REEKS_WEEK = re.compile(rf"(?i)\b(?:op\s+)?(?:(?:{_ELKE}\s+week|wekelijkse?)(?:\s+(?:op\s+)?(?P<a>{_DAGLIJST}))?|{_ELKE}\s+(?P<b>{_DAGLIJST}))\b")
+REEKS_MAAND = re.compile(rf"(?i)\b(?:(?:{_ELKE}\s+maand|maandelijkse?)(?:\s+op\s+(?:de\s+)?(?P<a>\d{{1,2}})(?:e|ste|de)?\b(?!\s*(?:uur|u\b|[:.]\d|{'|'.join(MAANDEN)})))?|(?:op\s+)?(?:{_ELKE}|de)\s+(?P<b>\d{{1,2}})(?:e|ste|de)?\s+(?:dag\s+)?van\s+(?:de|{_ELKE})\s+maand)\b")
+REEKS_JAAR = re.compile(rf"(?i)\b(?:{_ELKE}\s+jaar|jaarlijkse?)\b")
+REEKS_DAG = re.compile(rf"(?i)\b(?:{_ELKE}\s+(?:dag|(?P<deel>{_DAGDEEL}))|dagelijkse?)\b")
+_DATUM = (rf"(?:(?:het\s+)?eind(?:e)?(?:\s+van)?\s+(?P<eind>{'|'.join(MAANDEN)}|(?:het\s+|dit\s+)?(?:school)?jaar)(?:\s+(?P<eindjaar>\d{{4}}))?"
+          rf"|(?:{_DAGNAAM}\s+)?(?:de\s+)?(?P<d>\d{{1,2}})(?:e|ste|de)?\s+(?P<m>{'|'.join(MAANDEN)})(?:\s+(?P<j>\d{{4}}))?|(?P<d2>\d{{1,2}})[/-](?P<m2>\d{{1,2}})(?:[/-](?P<j2>\d{{2,4}}))?)")
+REEKS_TOT = re.compile(rf"(?i)\b(?:en\s+)?(?:dat\s+)?tot(?:\s+en\s+met)?\s+{_DATUM}(?!\w)")
+REEKS_KEER = re.compile(rf"(?i)\b(?:in\s+totaal\s+)?{GETAL}\s+keer(?:\s+(?:lang|in\s+totaal))?\b")
+REEKS_LANG = re.compile(rf"(?i)\b(?:gedurende\s+{GETAL}\s+(weken|maanden)|{GETAL}\s+(weken|maanden)\s+lang)\b")
+REEKS_ALTIJD = re.compile(r"(?i)\b(?:zonder\s+eind(?:e|datum)?|voor\s+altijd|geen\s+einddatum)\b")
+REEKS_VANAF = re.compile(rf"(?i)\b(?:vanaf|met\s+ingang\s+van|(?:te\s+)?beginnen(?:d)?\s+(?:op|met|vanaf)|startend?\s+(?:op|vanaf)|en\s+start(?:en)?\s+op)\s+(?={AFSPRAAK_DAG.pattern[4:]})")
+REEKS_NIET = re.compile(r"(?i)\b(?:niet\s+herhalen|geen\s+herhaling|zonder\s+herhaling|eenmalige?|maar\s+(?:een|één|1)\s+keer|(?:slechts|gewoon)\s+(?:een|één|1)\s+keer)\b")
+REEKS_WOORD = re.compile(r"(?i)\b(?:vaste|herhalende|terugkerende|terugkomende|wekelijkse|twee-?wekelijkse|veertiendaagse|maandelijkse|jaarlijkse|dagelijkse)\b")
+REEKS_ALLES = re.compile(r"(?i)\b(?:allemaal|alle(?:\s+(?:volgende\s+|komende\s+)?(?:keren|afspraken))?|(?:de\s+)?(?:hele|volledige)\s+reeks|de\s+reeks|voortaan|elke\s+keer|iedere\s+keer|telkens|alles|vanaf\s+dan|vanaf\s+nu)\b")
+REEKS_EEN = re.compile(rf"(?i)\b(?:(?:alleen|enkel)(?:\s+maar)?(?:\s+(?:op\s+)?(?:die|deze|dit|dat|vandaag|morgen|overmorgen|volgende|komende|van|{_DAGNAAM}))?(?:\s+(?:ene|keer|week|dag))*|(?:deze|die)\s+(?:ene|keer)|die\s+ene\s+keer|(?:een|één|1)\s+keer|eenmalig)\b")
+REEKS_HERHAAL = re.compile(rf"(?i)\W*(?:(?:hallo|hey|ok[eé]?|lara|aurora|(?:kan|kun|wil) (?:je|jij)|graag)\b\W*)*(?:herhaal\s+(?P<a>.+)|laat\s+(?P<b>.+?)\s+(?:herhalen|terugkomen|terugkeren)|(?P<c>.+?)\s+(?:moet|mag)\s+(?P<d>.*?)\s*(?:herhalen|herhaald\s+worden|terugkomen|terugkeren))\W*")
+REEKS_VOORUIT = 400  # dagen die we vooruit kijken
+GEEN_HERHAALAPP = "Herhalen lukt pas als de app op je telefoon is bijgewerkt, dus ik zet ze er één keer in."
+
+
+def neem_herhaling(t, bezig=False):
+    """Haalt uit de zin hoe vaak iets terugkomt. Geeft (wat er gevonden is, de rest van de zin)."""
+    uit, deel = {"reeks": None, "vanaf": False, "geen_reeks": False}, ""
+
+    def knip(g):
+        nonlocal t
+        t = t[:g.start()] + " ¦ " + t[g.end():]
+
+    def dagen_uit(tekst):
+        nonlocal deel
+        deel = next((x[1] for x in re.finditer(rf"(?i){_DAGNAAM}(?:en)?({_DAGDEEL})", tekst or "")), deel)
+        return sorted({DAGEN.index(x.casefold()) for x in re.findall(rf"(?i){_DAGNAAM}", tekst or "")})
+
+    def maak(soort, stap=1, dagen=(), **extra):
+        uit["reeks"] = {"soort": soort, "stap": stap, "dagen": list(dagen), "nte": 0, "nummer": 0, "tot": "", "keer": 0, **extra}
+
+    if g := REEKS_NIET.search(t):
+        knip(g)
+        uit["geen_reeks"] = True
+    if (g := REEKS_NTE.search(t)) and (g["elke"] or re.search(rf"(?i)van {_ELKE}\b", g["van"] or "") or re.search(r"(?i)maandelijks", t)):
+        maak("maand", dagen=[DAGEN.index(g["dag"].casefold())], nte=_RANG[g["n"].casefold()])
+        deel = g["deel"] or ""
+        knip(g)
+    elif g := REEKS_WERKDAG.search(t):
+        maak("werkdag")
+        knip(g)
+    elif g := REEKS_STAP.search(t):
+        soort = "week" if g["twee"] else {"dagen": "dag", "weken": "week", "maanden": "maand"}.get((g["wat"] or "").casefold(), (g["een"] or "").casefold())
+        maak(soort, max(1, getal(g["n"].casefold())) if g["n"] else 2, dagen_uit(g["dagen"]) if soort == "week" else ())
+        knip(g)
+    elif g := REEKS_MAAND.search(t):
+        maak("maand", nummer=min(31, int(g["a"] or g["b"] or 0)))
+        knip(g)
+    elif g := REEKS_WEEK.search(t):
+        maak("week", dagen=dagen_uit(g["a"] or g["b"]))
+        knip(g)
+    elif g := REEKS_JAAR.search(t):
+        maak("jaar")
+        knip(g)
+    elif g := REEKS_DAG.search(t):
+        maak("dag")
+        deel = g["deel"] or ""
+        knip(g)
+    r = uit["reeks"]
+    if r and r["soort"] == "week" and not r["dagen"] or r and r["soort"] == "week" and REEKS_WEEK.search(t):
+        # "Elke week training op dinsdag en donderdag", "wekelijks overleg elke maandag"
+        g = REEKS_WEEK.search(t) or re.search(rf"(?i)\bop\s+(?P<a>{_DAGLIJST})\b(?P<b>)(?!\s+\d)", t)
+        if g and (g["a"] or g["b"]):
+            r["dagen"] = dagen_uit(g["a"] or g["b"])
+            knip(g)
+    if r or bezig:
+        if g := REEKS_TOT.search(t):
+            uit["tot"] = {k: v for k, v in g.groupdict().items() if v}
+            knip(g)
+        elif g := REEKS_KEER.search(t):
+            uit["keer"] = min(500, getal(g[1].casefold()))
+            knip(g)
+        elif g := REEKS_LANG.search(t):
+            uit["lang"] = (getal((g[1] or g[3]).casefold()), (g[2] or g[4]).casefold())
+            knip(g)
+        elif g := REEKS_ALTIJD.search(t):
+            uit["altijd"] = True
+            knip(g)
+        if g := REEKS_VANAF.search(t):
+            uit["vanaf"] = True
+            t = t[:g.start()] + " " + t[g.end():]
+    if deel:
+        t += {"avond": " 's avonds ", "middag": " 's middags ", "namiddag": " in de namiddag "}.get(deel.casefold(), " in de voormiddag ")
+    return uit, t
+
+
+def lees_einddatum(d, na):
+    """De laatste dag uit "tot eind juni" of "tot 30/6", na de eerste keer."""
+    try:
+        if eind := d.get("eind", "").casefold():
+            maand = 6 if "school" in eind else 12 if "jaar" in eind else MAANDEN.index(eind) + 1
+            jaar = int(d.get("eindjaar") or na.year)
+            laatste = lambda j: date(j, maand, calendar.monthrange(j, maand)[1])
+            return laatste(jaar) if d.get("eindjaar") or laatste(jaar) >= na else laatste(jaar + 1)
+        dag, maand = int(d.get("d") or d["d2"]), int(d["m2"]) if d.get("m2") else MAANDEN.index(d["m"].casefold()) + 1
+        jaar = int(d.get("j") or d.get("j2") or 0)
+        if jaar:
+            return date(jaar + 2000 if jaar < 100 else jaar, maand, dag)
+        kandidaat = date(na.year, maand, dag)
+        return kandidaat if kandidaat >= na else date(na.year + 1, maand, dag)
+    except ValueError:
+        return None
+
+
+def reeks_regel(r, dag):
+    """De herhaling zoals agenda's ze schrijven (RFC 5545), zonder einde."""
+    stap = f";INTERVAL={r['stap']}" if r["stap"] > 1 else ""
+    if r["soort"] == "dag":
+        return "FREQ=DAILY" + stap
+    if r["soort"] == "werkdag":
+        return "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR"
+    if r["soort"] == "week":
+        return f"FREQ=WEEKLY{stap};WKST=MO;BYDAY=" + ",".join(WEEKDAG_CODES[d] for d in r["dagen"] or [dag.weekday()])
+    if r["soort"] == "maand" and r["nte"]:
+        return f"FREQ=MONTHLY{stap};BYDAY={r['nte']}{WEEKDAG_CODES[r['dagen'][0]]}"
+    if r["soort"] == "maand":
+        nummer = r["nummer"] or dag.day
+        return f"FREQ=MONTHLY{stap};BYMONTHDAY={-1 if nummer == 31 else nummer}"
+    return "FREQ=YEARLY"
+
+
+def volledige_regel(r, begin, heledag):
+    """Met het einde erbij, voor de app."""
+    regel = reeks_regel(r, begin.date())
+    if r["tot"]:
+        tot = date.fromisoformat(r["tot"])
+        if heledag:
+            regel += f";UNTIL={tot:%Y%m%d}"
+        else:
+            regel += f";UNTIL={datetime(tot.year, tot.month, tot.day, 23, 59, 59).astimezone(timezone.utc):%Y%m%dT%H%M%S}Z"
+    return regel
+
+
+def reeks_momenten(r, begin, van, tot):
+    """Elke keer van de reeks die begint tussen van en tot."""
+    if r["tot"]:
+        einde = date.fromisoformat(r["tot"])
+        tot = min(tot, datetime(einde.year, einde.month, einde.day) + timedelta(days=1))
+    if tot <= van:
+        return []
+    return [m for m in herhaal(begin, reeks_regel(r, begin.date()), van, tot) if m >= begin and van <= m < tot]
+
+
+def noem_reeks(r, dag, met_einde=True):
+    """"elke dinsdag, tot en met dinsdag 30 juni"."""
+    namen = [DAGEN[d] for d in r["dagen"] or [dag.weekday()]]
+    dagen = " en ".join(filter(None, [", ".join(namen[:-1]), namen[-1]]))
+    if r["soort"] == "werkdag":
+        uit = "elke werkdag"
+    elif r["soort"] == "dag":
+        uit = "elke dag" if r["stap"] == 1 else f"om de {r['stap']} dagen"
+    elif r["soort"] == "week":
+        uit = f"elke {dagen}" if r["stap"] == 1 else f"om de {r['stap']} weken op {dagen}"
+    elif r["soort"] == "jaar":
+        uit = f"elk jaar op {dag.day} {MAANDEN[dag.month - 1]}"
+    else:
+        maand = "van de maand" if r["stap"] == 1 else f"om de {r['stap']} maanden"
+        nummer = r["nummer"] or dag.day
+        uit = (f"elke {next(k for k, v in _RANG.items() if v == r['nte'])} {dagen} {maand}" if r["nte"]
+               else f"de laatste dag {maand}" if nummer == 31 else f"elke {nummer}{'ste' if nummer in (1, 8) or nummer > 19 else 'de'} {maand}")
+    if met_einde:
+        uit += f", tot en met {noem_dag(date.fromisoformat(r['tot']))}" if r["tot"] else ", zonder einddatum"
+    return uit
+
+
+def zet_reeks(w, d, nu):
+    """Verwerkt wat er over herhalen in de zin stond. Na het invullen van dag en uur. Geeft waar als er iets nieuws was."""
+    iets, was = False, w.get("oud") or {}
+    if was.get("reeks") and w["dag"] and (g := re.fullmatch(rf"(?i)\s*(?:op\s+)?({_DAGNAAM}){_DAGDEEL}?\s*", d["dag"])):
+        # "Naar woensdag" bij een keer uit een reeks: de woensdag van die week, niet de eerstvolgende.
+        keer = date.fromisoformat(was["begin"][:10])
+        w["dag"] = keer + timedelta(days=DAGEN.index(g[1].casefold()) - keer.weekday())
+        if afspraak_verlopen(w, nu):
+            w["dag"] += timedelta(weeks=1)
+    if d["geen_reeks"]:
+        iets, w["reeks"] = True, None
+    if d["reeks"]:
+        oud = w.get("reeks") or {}
+        w["reeks"], iets = {**d["reeks"], "tot": oud.get("tot", ""), "keer": oud.get("keer", 0)}, True
+        if not d["dag"] and not d["reeks"]["dagen"] and d["reeks"]["soort"] == "week" and w.get("dag") and not w.get("oud"):
+            w["reeks"]["dagen"] = oud.get("dagen", []) if oud.get("soort") == "week" else []
+    r = w.get("reeks")
+    if not r or r["soort"] == "?":
+        return iets
+    vooruit = bool(d["reeks"] or d["vanaf"])
+    if d["reeks"] and not w["dag"] and (r["dagen"] or r["nummer"] or r["soort"] in ("dag", "werkdag")):
+        w["dag"] = nu.date()
+    if w["dag"] and d["dag"] and not vooruit:
+        # Je noemt een andere dag voor een reeks die al gekend is: de reeks verhuist mee.
+        wd = w["dag"].weekday()
+        if r["soort"] == "week" and r["dagen"] and wd not in r["dagen"]:
+            weg = w["oud"]["begin"][:10] if w.get("oud") else ""
+            r["dagen"] = [wd] if len(r["dagen"]) == 1 or not weg else sorted({x for x in r["dagen"] if x != date.fromisoformat(weg).weekday()} | {wd})
+        elif r["soort"] == "maand" and r["nte"]:
+            r.update(dagen=[wd], nte=(w["dag"].day - 1) // 7 + 1 if w["dag"].day <= 28 else -1)
+        elif r["soort"] == "maand":
+            r["nummer"] = 0
+    if w["dag"]:
+        lijn_uit(w, nu)
+    if d.get("tot"):
+        iets, w["later_einde"] = True, d["tot"]
+    if w["dag"] and w.get("later_einde"):  # pas te lezen als de eerste keer bekend is
+        einde = lees_einddatum(w.pop("later_einde"), w["dag"])
+        r.update(tot=str(einde) if einde else "", keer=0)
+    if d.get("keer"):
+        iets, r["keer"] = True, d["keer"]
+    if d.get("lang"):
+        n, wat = d["lang"]
+        basis, iets = w["dag"] or nu.date(), True
+        if wat == "weken":
+            einde = basis + timedelta(weeks=n)
+        else:
+            jaar, maand = divmod(basis.year * 12 + basis.month - 1 + n, 12)
+            einde = date(jaar, maand + 1, min(basis.day, calendar.monthrange(jaar, maand + 1)[1]))
+        r.update(tot=str(einde - timedelta(days=1)), keer=0)
+    if d.get("altijd"):
+        iets = True
+        r.update(tot="", keer=0)
+    if r["keer"] and w["dag"]:
+        begin = datetime(w["dag"].year, w["dag"].month, w["dag"].day)
+        alle = reeks_momenten({**r, "tot": ""}, begin, begin, begin + timedelta(days=366 * (r["keer"] * r["stap"] + 1) if r["soort"] == "jaar" else 32 * (r["keer"] * r["stap"] + 1)))
+        r["tot"] = str(alle[:r["keer"]][-1].date())
+    return iets
+
+
+def lijn_uit(w, nu):
+    """Zet de eerste keer op een dag die bij de herhaling past en nog niet voorbij is."""
+    r, dag = w["reeks"], w["dag"]
+    if r["soort"] == "maand" and not r["nte"] and not r["nummer"]:
+        r["nummer"] = dag.day
+    if r["soort"] == "jaar":
+        if dag < nu.date():
+            w["dag"] = volgend_jaar(dag)
+        return
+    uur = w["uur"] if w["uur"] and not w["heledag"] else "23:59"
+    begin = datetime.fromisoformat(f"{dag} {uur}")
+    # De eerste keer bepaalt vanaf wanneer we tellen. Begin wat vroeger, want een agenda neemt de begindag zelf altijd mee.
+    regel = reeks_regel({**r, "stap": 1}, dag)
+    alle = (m for m in herhaal(begin - timedelta(days=35), regel, begin, begin + timedelta(days=1500)) if m >= begin and m > nu)
+    w["dag"] = next((m.date() for m in alle), dag)
+
+
+def volgend_jaar(dag):
+    try:
+        return dag.replace(year=dag.year + 1)
+    except ValueError:
+        return date(dag.year + 1, 3, 1)
+
+
+def kan_herhalen(sleutel):
+    """Staat deze agenda op een telefoon waarvan de app herhalingen kan zetten?"""
+    apps = set(lees_instelling("herhaal_apps").split())
+    with db_slot:
+        return any(t["app"] in apps for t in db.execute("SELECT app FROM toestelagendas WHERE sleutel = ?", (sleutel,)))
+
+
+def meld_herhaalapp(app, kan):
+    """De app zegt bij het ophalen van werk of ze herhalingen kan zetten. Alleen een verandering wordt bewaard."""
+    app, apps = re.sub(r"[^\w-]", "", str(app))[:40], lees_instelling("herhaal_apps").split()
+    if app and (app in apps) != kan:
+        zet_instelling("herhaal_apps", " ".join([a for a in apps if a != app] + [app] * kan)[-1000:])
+    return kan
+
+
+# In de database: bij een reeks staat hoe ze herhaalt. Eén keer die je apart wijzigt of schrapt, wordt een eigen
+# rij die zegt van welke reeks ze komt; de app slaat die keer dan over in de reeks.
+
+def lees_reeks(nummer):
+    with db_slot:
+        h = db.execute("SELECT * FROM herhalingen WHERE afspraak = ?", (nummer,)).fetchone()
+    return json.loads(h["reeks"]) if h and h["reeks"] else None
+
+
+def bewaar_reeks(nummer, reeks):
+    """Binnen db_slot en een transactie."""
+    if reeks:
+        db.execute("INSERT OR REPLACE INTO herhalingen (afspraak, reeks) VALUES (?, ?)", (nummer, json.dumps({**reeks, "keer": 0})))
+
+
+def losse_keren(nummer):
+    """De keren van een reeks die apart gewijzigd of geschrapt zijn."""
+    with db_slot:
+        return {r["begin"] for r in db.execute("SELECT n.begin FROM herhalingen h JOIN nieuweafspraken n ON n.id = h.afspraak WHERE h.deel_van = ?", (nummer,))}
+
+
+def keren_van(rij, reeks, van, tot):
+    """Alle keren van een bewaarde reeks als (begin, einde), zonder wat er apart van gemaakt is."""
+    begin, los = datetime.fromisoformat(rij["begin"]), losse_keren(rij["id"])
+    duur = datetime.fromisoformat(rij["einde"]) - begin
+    alle = ((m.isoformat(" ", "minutes"), (m + duur).isoformat(" ", "minutes")) for m in reeks_momenten(reeks, begin, max(begin, van - duur), tot))
+    return [(b, e) for b, e in alle if b not in los and e > van.isoformat(" ", "minutes")]
+
+
+def met_reeks(rij, vanaf=None, past=None):
+    """Een bewaarde afspraak. Bij een reeks met de eerstvolgende keer als begin en einde, of de eerste die past."""
+    r = dict(rij)
+    if reeks := lees_reeks(r["id"]):
+        van = vanaf or datetime.now()
+        keren = keren_van(r, reeks, van, van + timedelta(days=REEKS_VOORUIT if reeks["soort"] != "jaar" else 800))
+        keuze = next((k for k in keren if past({**r, "begin": k[0], "einde": k[1]})), None) if past else None
+        if keuze or keren:
+            r.update(begin=(keuze or keren[0])[0], einde=(keuze or keren[0])[1])
+        r["reeks"], r["over"] = reeks, bool(keren)
+    return r
+
+
+def maak_los(r):
+    """Maakt van één keer uit een reeks een eigen rij, om te wijzigen of te schrappen. Geeft de nieuwe rij."""
+    with db_slot, db:
+        n = db.execute("INSERT INTO nieuweafspraken (titel, plaats, begin, einde, heledag, sleutel, bericht, gemaakt, staat, app, event) "
+                       "SELECT titel, plaats, ?, ?, heledag, sleutel, bericht, ?, 'bewaard', app, event FROM nieuweafspraken WHERE id = ?",
+                       (r["begin"], r["einde"], datetime.now().isoformat(" ", "seconds"), r["id"])).lastrowid
+        db.execute("INSERT INTO herhalingen (afspraak, reeks, deel_van) VALUES (?, '', ?)", (n, r["id"]))
+    return {**{k: v for k, v in r.items() if k not in ("reeks", "een", "over")}, "id": n}
+
+
+def voeg_terug(nummer):
+    """De wijziging van één keer gaat niet door: die hoort weer gewoon bij de reeks. Binnen db_slot en een transactie."""
+    if db.execute("DELETE FROM herhalingen WHERE afspraak = ? AND deel_van > 0", (nummer,)).rowcount:
+        db.execute("DELETE FROM nieuweafspraken WHERE id = ?", (nummer,))
+
+
+def knip_reeks(r):
+    """Onthoudt vanaf welke keer de reeks stopt. Wat ervoor komt, blijft in je agenda. Binnen db_slot en een transactie."""
+    db.execute("UPDATE herhalingen SET kap = ? WHERE afspraak = ? AND reeks != ''", (r["begin"], r["id"]))
+
+
+REEKS_WACHT = "De app heeft deze reeks nog niet in je agenda gezet. Probeer het zo dadelijk nog eens."
+
+
+def reeks_klaar(r):
+    """Van een reeks die nog niet geschreven is, kun je nog niet één keer apart wijzigen."""
+    return not r.get("een") or staat_nu(r) != "wacht"
+
+
+def vraag_reeks(r, schrap):
+    dag = noem_dag(date.fromisoformat(r["begin"][:10]))
+    return (f"{'Schrappen: ' if schrap else ''}{noem_bewaarde(r)}. Alleen {dag}, of alle keren vanaf dan? "
+            f"Zeg \"alleen die\" of \"allemaal\"{', of nee om niets te schrappen' if schrap else ''}.")
+
+
+def kies_reeks(tekst):
+    """'een', 'alle' of ''."""
+    een, alle = REEKS_EEN.search(tekst), REEKS_ALLES.search(tekst)
+    return "een" if een and not alle else "alle" if alle and not een else ""
+
+
+def reeks_overlap(w):
+    """Botst een van de latere keren? De eerste is al nagekeken."""
+    if not w.get("reeks") or w["heledag"]:
+        return ""
+    begin, einde = (datetime.fromisoformat(t) for t in afspraak_tijden(w))
+    keren = reeks_momenten(w["reeks"], begin, begin + timedelta(minutes=1), begin + timedelta(days=92))
+    if not keren:
+        return ""
+    alle, oud, mis = zoek_afspraken(keren[0].date(), keren[-1].date()), w.get("oud") or {}, []
+    for m in keren:
+        b, e = m.isoformat(" ", "minutes"), (m + (einde - begin)).isoformat(" ", "minutes")
+        if a := next((a for a in alle if not a["heledag"] and a["begin"] < e and a["einde"] > b and a["titel"] != oud.get("titel")), None):
+            mis.append((m, a["titel"]))
+    if not mis:
+        return ""
+    rest = f", en nog {len(mis) - 1} {'keer' if len(mis) > 1 else ''} in de komende drie maanden" if len(mis) > 1 else ""
+    return f"Let op: op {noem_dag(mis[0][0].date())} heb je dan ook {mis[0][1]}{rest}."
 
 
 def lees_toestelagendas(alleen_gebruikt=False):
@@ -5866,6 +6256,8 @@ def ontleed_afspraak(tekst):
     """Haalt agenda, tijd, duur en adres uit de zin. Wat overblijft is de titel. Alles nog als tekst."""
     uit = {"dag": "", "klok": "", "deel": "", "duur": 0, "heledag": False, "plaats": "", "stad": "", "agenda": None, "titel": "", "geen_adres": False}
     t = " " + re.sub(r"\s+", " ", tekst).strip().rstrip(".!?") + " "
+    herhaling, t = neem_herhaling(t, bool((afspraak_bezig.get(dit_gesprek()) or {}).get("reeks")))
+    uit.update(herhaling)
 
     def neem(patroon, doe, keer=1):
         nonlocal t
@@ -5959,7 +6351,7 @@ def vul_afspraak(w, d, nu, titel=True):
                     w["dag"] = dag
             if d["klok"]:
                 klok = re.sub(r"(?i)^(?:vanaf|van|rond|tegen)\b", "om", d["klok"])
-                if d["dag"] or w.get("dag"):
+                if d["dag"] or w.get("dag") or d["reeks"] or w.get("reeks"):
                     tijd = zoek_uur(f"{klok} {deel}")
                     if tijd:
                         w.update(uur=f"{tijd[0]:02}:{tijd[1]:02}", heledag=False)
@@ -5978,7 +6370,7 @@ def vul_afspraak(w, d, nu, titel=True):
         iets = True
     if titel and d["titel"] and not w["titel"]:
         w["titel"], iets = d["titel"], True
-    return iets
+    return zet_reeks(w, d, nu) or iets
 
 
 def afspraak_verlopen(w, nu):
@@ -6000,6 +6392,11 @@ def noem_nieuwe(w):
     """Dag en uren, om voor te lezen."""
     begin, einde = afspraak_tijden(w)
     dag = noem_dag(w["dag"]).capitalize()
+    if r := w.get("reeks"):
+        uren = "de hele dag" if w["heledag"] else f"van {begin[11:]} tot {einde[11:]}"
+        hoe = noem_reeks(r, w["dag"], False)
+        kort = f" Heeft een maand geen {r['nummer']}ste, dan valt ze die maand weg." if r["soort"] == "maand" and r["nummer"] in (29, 30) else ""
+        return f"{hoe[:1].upper() + hoe[1:]}, {uren}, vanaf {noem_dag(w['dag'])}" + (f" tot en met {noem_dag(date.fromisoformat(r['tot']))}" if r["tot"] else ", zonder einddatum") + (f".{kort[:-1]}" if kort else "")
     if w["heledag"]:
         return f"{dag}, de hele dag"
     return f"{dag} van {begin[11:]} tot {einde[11:]}" + ("" if einde[:10] == begin[:10] else " de dag erna")
@@ -6007,7 +6404,12 @@ def noem_nieuwe(w):
 
 def volgende_vraag(w, nu):
     """De tekst van de volgende vraag, of de samenvatting als alles bekend is."""
-    vooraf = ""
+    vooraf, r = "", w.get("reeks")
+    if r and w["dag"] and r["soort"] != "?" and afspraak_verlopen(w, nu):
+        lijn_uit(w, nu)  # vandaag is te laat, dus de eerste keer is de volgende
+    if r and r["tot"] and w["dag"] and date.fromisoformat(r["tot"]) < w["dag"]:
+        r.update(tot="", keer=0)
+        vooraf = "Die einddatum valt voor de eerste keer, dus die laat ik weg. "
     if afspraak_verlopen(w, nu):
         w.update(dag=None, uur="", heledag=False)
         vooraf = "Dat moment is al voorbij. "
@@ -6019,6 +6421,12 @@ def volgende_vraag(w, nu):
     if not w["titel"]:
         w["vraagt"] = "titel"
         return vooraf + ("Voor wie of wat is de afspraak?" if w["dag"] else "Voor wie of wat is de afspraak, en wanneer?")
+    if r and r["soort"] == "?":
+        w["vraagt"] = "hoe vaak"
+        return vooraf + "Hoe vaak komt ze terug? Zeg bijvoorbeeld: elke dinsdag, om de twee weken of elke maand."
+    if not w["dag"] and r:
+        w["vraagt"] = "dag"
+        return vooraf + ("Op welke dag?" if r["soort"] == "week" else "Wanneer is de eerste keer?") + ("" if w["uur"] or w["heledag"] else " Zeg ook het uur.")
     if not w["dag"]:
         w["vraagt"] = "dag"
         return vooraf + "Wanneer is het? Zeg de dag en het uur."
@@ -6034,6 +6442,9 @@ def volgende_vraag(w, nu):
         namen = [a["roepnaam"] for a in agendas]
         return f"In welke agenda: {', '.join(namen[:-1])} of {namen[-1]}?"
     oud = w.get("oud")
+    niet_herhaald = bool(r) and not kan_herhalen(w["agenda"])
+    if niet_herhaald:
+        w["reeks"] = None
     if oud and zelfde_afspraak(w):
         w["vraagt"] = "anders"
         return vooraf + f"{noem_bewaarde(oud)}. Wat wil je wijzigen? Zeg bijvoorbeeld: naar vrijdag om 3 uur, of het adres is Kerkstraat 5 in Gent."
@@ -6042,7 +6453,7 @@ def volgende_vraag(w, nu):
     agenda = next(a for a in agendas if a["sleutel"] == w["agenda"])
     return vooraf + vat_afspraak_samen(w, agenda, [
         noem_uit_logboek(w),
-        "Herhalen kan ik nog niet, dus ik zet ze er één keer in." if w["herhaalt"] else "",
+        GEEN_HERHAALAPP if niet_herhaald else "",
         "Voegde je er zelf notities of genodigden aan toe, dan vallen die weg." if eerder else ""])
 
 
@@ -6072,7 +6483,8 @@ def afspraak_in_gesprek(tekst):
         begin_wijziging(tekst)
         return True
     if g := NIEUWE_AFSPRAAK.fullmatch(tekst):
-        begin_afspraak(g[1])
+        soort = REEKS_WOORD.search(tekst[:g.start(1)])  # "nieuwe wekelijkse afspraak met Tom"
+        begin_afspraak(g[1], soort[0] if soort else "")
         return True
     w["tijd"] = nu
     if wijziging_verder(w, t, nu):
@@ -6116,15 +6528,19 @@ def afspraak_in_gesprek(tekst):
     return True
 
 
-def begin_afspraak(tekst):
+def begin_afspraak(tekst, soort=""):
     """Start het gesprekje met wat er al gezegd is."""
     if not lees_toestelagendas(True):
         bewaar_bericht("assistent", GEEN_TOESTELAGENDA, "agenda")
         return
     nu = datetime.now()
     w = {"tijd": nu, "titel": "", "dag": None, "uur": "", "duur": 0, "heledag": False, "plaats": "", "adres_af": False,
-         "agenda": "", "vraagt": "", "herhaalt": bool(zoek_herhaling(tekst))}
+         "agenda": "", "vraagt": "", "reeks": None}
+    afspraak_bezig.pop(dit_gesprek(), None)
     vul_afspraak(w, ontleed_afspraak(tekst), nu)
+    if soort and not w["reeks"]:
+        d = neem_herhaling(f" {soort} ")[0]
+        zet_reeks(w, {**d, "dag": ""}, nu) if d["reeks"] else w.update(reeks={"soort": "?", "stap": 1, "dagen": [], "nte": 0, "nummer": 0, "tot": "", "keer": 0})
     afspraak_bezig[dit_gesprek()] = w
     bewaar_bericht("assistent", volgende_vraag(w, nu), "agenda")
 
@@ -6148,11 +6564,12 @@ def bewaar_nieuwe_afspraak(w):
     begin, einde = afspraak_tijden(w)
     roep = next((a["roepnaam"] for a in lees_toestelagendas() if a["sleutel"] == w["agenda"]), "")
     with db_slot:
-        bewaar_bericht("assistent", f"Ik zet ze in je agenda {roep}, {noem_dag(w['dag'])}{'' if w['heledag'] else ' om ' + w['uur']}. Dat gebeurt zodra de app op je telefoon verbinding heeft, meestal binnen een kwartier.", "agenda")
+        bewaar_bericht("assistent", f"Ik zet ze in je agenda {roep}, {noem_reeks(w['reeks'], w['dag'], False) if w.get('reeks') else noem_dag(w['dag'])}{'' if w['heledag'] else ' om ' + w['uur']}. Dat gebeurt zodra de app op je telefoon verbinding heeft, meestal binnen een kwartier.", "agenda")
         bericht = db.execute("SELECT MAX(id) AS id FROM berichten").fetchone()["id"]
         with db:
-            db.execute("INSERT INTO nieuweafspraken (titel, plaats, begin, einde, heledag, sleutel, bericht, gemaakt) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                       (w["titel"], w["plaats"], begin, einde, 1 if w["heledag"] else 0, w["agenda"], bericht, datetime.now().isoformat(" ", "seconds")))
+            nieuw = db.execute("INSERT INTO nieuweafspraken (titel, plaats, begin, einde, heledag, sleutel, bericht, gemaakt) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                               (w["titel"], w["plaats"], begin, einde, 1 if w["heledag"] else 0, w["agenda"], bericht, datetime.now().isoformat(" ", "seconds"))).lastrowid
+            bewaar_reeks(nieuw, w.get("reeks"))
 
 
 def eigen_afspraken(van, tot):
@@ -6161,9 +6578,15 @@ def eigen_afspraken(van, tot):
     with db_slot:
         rijen = db.execute(
             "SELECT n.*, k.roepnaam, k.soort FROM nieuweafspraken n JOIN agendakeuzes k ON k.sleutel = n.sleutel "
-            "WHERE n.staat IN ('wacht', 'bezig', 'bewaard') AND (n.gemaakt > ? OR n.staat != 'bewaard') AND n.begin < ? AND n.einde > ? "
+            "WHERE n.staat IN ('wacht', 'bezig', 'bewaard') AND (n.gemaakt > ? OR n.staat != 'bewaard') AND n.begin < ? AND n.einde > ? AND n.id NOT IN (SELECT afspraak FROM herhalingen) "
             "AND n.id NOT IN (SELECT v.oud FROM afspraakwijzigingen v LEFT JOIN nieuweafspraken x ON x.id = v.nieuw WHERE v.nieuw = 0 OR x.staat != 'mislukt')",
             (grens, f"{tot + timedelta(days=1)} 00:00", f"{van} 00:00")).fetchall()
+        reeksen = db.execute(
+            "SELECT n.*, k.roepnaam, k.soort FROM nieuweafspraken n JOIN agendakeuzes k ON k.sleutel = n.sleutel JOIN herhalingen h ON h.afspraak = n.id AND h.reeks != '' "
+            "WHERE n.staat IN ('wacht', 'bezig', 'bewaard') AND (n.gemaakt > ? OR n.staat != 'bewaard') "
+            "AND n.id NOT IN (SELECT v.oud FROM afspraakwijzigingen v LEFT JOIN nieuweafspraken x ON x.id = v.nieuw WHERE v.nieuw = 0 OR x.staat != 'mislukt')", (grens,)).fetchall()
+    for r in reeksen:
+        rijen += [{**dict(r), "begin": b, "einde": e} for b, e in keren_van(r, lees_reeks(r["id"]), datetime(van.year, van.month, van.day), datetime(tot.year, tot.month, tot.day) + timedelta(days=1))]
     return [{"titel": r["titel"], "plaats": r["plaats"], "begin": r["begin"], "einde": r["einde"], "heledag": r["heledag"],
              "agenda": r["roepnaam"], "soort": r["soort"]} for r in rijen]
 
@@ -6173,17 +6596,29 @@ def eigen_afspraken(van, tot):
 # twee telefoons met dezelfde agenda de afspraak niet allebei maken.
 
 
-def werk_voor(app):
+def werk_voor(app, herhaalt=False):
     with db_slot:
         rijen = db.execute(
-            "SELECT DISTINCT n.id, n.titel, n.plaats, n.begin, n.einde, n.heledag, n.staat, n.gemaakt, "
-            "(SELECT nummer FROM toestelagendas t WHERE t.app = ? AND t.sleutel = n.sleutel LIMIT 1) AS agenda FROM nieuweafspraken n "
+            "SELECT DISTINCT n.id, n.titel, n.plaats, n.begin, n.einde, n.heledag, n.staat, n.gemaakt, COALESCE(h.reeks, '') AS reeks, COALESCE(h.kap, '') AS kap, "
+            "COALESCE(h.deel_van, 0) AS deel_van, (SELECT m.gemaakt FROM nieuweafspraken m WHERE m.id = h.deel_van) AS reeks_gemaakt, "
+            "(SELECT nummer FROM toestelagendas t WHERE t.app = ? AND t.sleutel = n.sleutel LIMIT 1) AS agenda FROM nieuweafspraken n LEFT JOIN herhalingen h ON h.afspraak = n.id "
             "WHERE (n.staat = 'wacht' OR n.staat IN ('bezig', 'weg') AND n.app = ? OR n.staat = 'bewaard' AND n.app = ? AND EXISTS "
             "(SELECT 1 FROM afspraakwijzigingen v JOIN nieuweafspraken x ON x.id = v.nieuw WHERE v.oud = n.id AND x.staat IN ('wacht', 'bezig'))) "
             "ORDER BY n.staat IN ('weg', 'bewaard'), n.id LIMIT 20", (app, app, app)).fetchall()
     # De oude versie van een gewijzigde afspraak staat er al bij, achteraan: app_neemt geeft ze pas vrij als de nieuwe er staat.
-    return [{"id": r["id"], "actie": "weg" if r["staat"] in ("weg", "bewaard") else "zet", "agenda": r["agenda"], "titel": r["titel"], "plaats": r["plaats"],
-             "begin": r["begin"], "einde": r["einde"], "heledag": bool(r["heledag"]), "sleutel": re.sub(r"\D", "", f"{r['id']}{r['gemaakt']}")} for r in rijen if r["agenda"] is not None]
+    # Een app die nog niet kan herhalen, krijgt een reeks niet te zien: ze zou er één afspraak van maken.
+    return [{**reeks_werk(r), "id": r["id"], "actie": "weg" if r["staat"] in ("weg", "bewaard") else "zet", "agenda": r["agenda"], "titel": r["titel"], "plaats": r["plaats"],
+             "begin": r["begin"], "einde": r["einde"], "heledag": bool(r["heledag"]), "sleutel": re.sub(r"\D", "", f"{r['deel_van']}{r['reeks_gemaakt']}" if r["deel_van"] else f"{r['id']}{r['gemaakt']}")}
+            for r in rijen if r["agenda"] is not None and (herhaalt or not r["reeks"] and not r["deel_van"])]
+
+
+def reeks_werk(r):
+    """Wat de app bij een reeks extra moet weten."""
+    if r["deel_van"]:
+        return {"sla_over": r["begin"]}
+    if r["reeks"]:
+        return {"herhaal": volledige_regel(json.loads(r["reeks"]), datetime.fromisoformat(r["begin"]), bool(r["heledag"])), "kap": r["kap"]}
+    return {}
 
 
 def wachtend_werk():
@@ -6212,6 +6647,10 @@ def app_klaar(app, nummer, gelukt, event="", fout=""):
             return ""
         weg, dag = r["staat"] == "weg", date.fromisoformat(r["begin"][:10])
         wanneer = noem_dag(dag) + ("" if r["heledag"] else " om " + r["begin"][11:])
+        h = db.execute("SELECT * FROM herhalingen WHERE afspraak = ?", (nummer,)).fetchone()
+        reeks, los = json.loads(h["reeks"]) if h and h["reeks"] else None, bool(h and h["deel_van"])
+        if reeks:
+            wanneer = noem_reeks(reeks, dag, False) + ("" if r["heledag"] else " om " + r["begin"][11:]) + f", vanaf {noem_dag(dag)}"
         app_haalt_weg.discard(nummer)
         # Bij een wijziging: v is de rij die zegt welke oude afspraak deze nieuwe vervangt.
         v = db.execute("SELECT * FROM afspraakwijzigingen WHERE nieuw > 0 AND ? IN (oud, nieuw) ORDER BY oud = ? DESC", (nummer, nummer)).fetchone()
@@ -6219,7 +6658,7 @@ def app_klaar(app, nummer, gelukt, event="", fout=""):
             tekst = "" if gelukt else f"⚠ De afspraak is gewijzigd, maar de oude versie, {r['titel']} op {wanneer}, kreeg ik niet uit je agenda. Verwijder ze zelf."
             nieuw = "geschrapt"
         elif weg:
-            nieuw, tekst = ("geschrapt", f"✓ {r['titel']} is uit je agenda {r['roepnaam']}.") if gelukt else (
+            nieuw, tekst = ("geschrapt", f"✓ {r['titel']}{' op ' + noem_dag(dag) if los else ''} is uit je agenda {r['roepnaam']}{', vanaf ' + noem_dag(date.fromisoformat(h['kap'][:10])) if reeks and h['kap'] > r['begin'] else ''}.") if gelukt else (
                 "bewaard", f"⚠ Ik kreeg {r['titel']} niet uit je agenda. Verwijder ze zelf.")
             if not gelukt:
                 db.execute("DELETE FROM afspraakwijzigingen WHERE oud = ?", (nummer,))
@@ -6236,6 +6675,10 @@ def app_klaar(app, nummer, gelukt, event="", fout=""):
             nieuw, tekst = ("bewaard", f"✓ {r['titel']} staat in je agenda {r['roepnaam']}, {wanneer}.") if gelukt else (
                 "mislukt", f"⚠ {r['titel']} op {wanneer} staat niet in je agenda. {maak_schoon(fout, 160) or 'Het schrijven lukte niet'}.")
         db.execute("UPDATE nieuweafspraken SET staat = ?, event = ? WHERE id = ?", (nieuw, maak_schoon(event, 40) or r["event"], nummer))
+        if weg and nieuw == "bewaard":
+            voeg_terug(nummer)
+        elif nieuw == "mislukt" and v:
+            voeg_terug(v["oud"])
         if not tekst:  # de app leest de laatste tekst voor, en dat is dan nog altijd die van de wijziging
             return db.execute("SELECT COALESCE(MAX(tekst), '') AS t FROM berichten WHERE id = ?", (r["bericht"],)).fetchone()["t"]
         db.execute("UPDATE berichten SET tekst = ? WHERE id = ?", (tekst, r["bericht"]))
@@ -6299,7 +6742,7 @@ def afspraak_van_antwoord():
     laatste = next((b for b in reversed(lees_berichten(6)) if b["rol"] == "assistent"), None)
     with db_slot:
         r = laatste and db.execute("SELECT * FROM nieuweafspraken WHERE bericht = ? ORDER BY id DESC LIMIT 1", (laatste["id"],)).fetchone()
-    return dict(r) if r and r["staat"] in ("wacht", "bezig", "bewaard") else None
+    return met_reeks(r) if r and r["staat"] in ("wacht", "bezig", "bewaard") else None
 
 
 def ontleed_wijziging(tekst, over_deze):
@@ -6307,6 +6750,15 @@ def ontleed_wijziging(tekst, over_deze):
     if WIJZIG_HULP.fullmatch(tekst):
         return None
     t = re.sub(r"\s+", " ", tekst).strip().rstrip(".!?")
+    if g := REEKS_HERHAAL.fullmatch(t):  # "herhaal de afspraak met Janssens elke week"
+        wat = g["a"] or g["b"] or f"{g['c']} {g['d']}"
+        herhaling, rest = neem_herhaling(f" {wat} ", True)
+        deze = over_deze and re.fullmatch(r"(?i)\W*(?:deze|die|dit|dat|ze|het|hem)?\W*", re.sub(REEKS_ALLES, " ", rest))
+        if herhaling["reeks"] and (deze or re.search(rf"(?i)\b{_AFSPRAAK}\b", rest)):
+            hoe = [x[0] for p in (REEKS_NTE, REEKS_WERKDAG, REEKS_STAP, REEKS_MAAND, REEKS_WEEK, REEKS_JAAR, REEKS_DAG, REEKS_TOT, REEKS_KEER, REEKS_LANG) if (x := p.search(wat))]
+            return False, "" if deze else re.sub(r"\s*¦\s*", " ", rest), "", " ".join(hoe)
+    # Of het om één keer of om de hele reeks gaat, staat los van de rest van de zin.
+    t = re.sub(r"\s+", " ", re.sub(REEKS_ALLES, " ", re.sub(r"(?i)[\s,]+(?:en\s+)?(?:maar\s+)?(?:(?:alleen|enkel)\s+(?:die|deze)(?:\s+(?:ene|keer))*|(?:deze|die)\s+(?:ene\s+)?keer)$", "", t)) if over_deze or re.search(rf"(?i)\b{_AFSPRAAK}", t) else t).strip(" ,")
     if g := WIJZIG_AFSPRAAK.fullmatch(t):
         if g["b"]:
             schrap, rest = bool(g["schrap2"]), f"{g['b']} ¦ {g['c'] or ''}"
@@ -6403,7 +6855,7 @@ def zoek_eigen(bron, nu, binnen=None):
     with db_slot:
         rijen = [dict(r) for r in db.execute(
             "SELECT n.* FROM nieuweafspraken n JOIN agendakeuzes k ON k.sleutel = n.sleutel WHERE n.staat IN ('wacht', 'bezig', 'bewaard') "
-            "AND n.einde > ? AND n.id NOT IN (SELECT oud FROM afspraakwijzigingen) ORDER BY n.begin", (nu.isoformat(" ", "minutes"),))]
+            "AND (n.einde > ? OR n.id IN (SELECT afspraak FROM herhalingen WHERE reeks != '')) AND n.id NOT IN (SELECT oud FROM afspraakwijzigingen) ORDER BY n.begin", (nu.isoformat(" ", "minutes"),))]
     if binnen is not None:
         rijen = [r for r in rijen if r["id"] in binnen]
     bron = re.sub(r"(?i)\b(\w+)afspraak\b", r"\1", bron)  # "de tandartsafspraak"
@@ -6421,6 +6873,7 @@ def zoek_eigen(bron, nu, binnen=None):
                 and all(any(x in n or difflib.SequenceMatcher(None, x, n).ratio() >= .78 for n in namen) for x in woorden))
 
     criteria = bool(dag or uur or woorden)
+    rijen = sorted((r for r in (met_reeks(r, nu, past) for r in rijen) if r.get("over", True)), key=lambda r: r["begin"])
     gevonden = [r for r in rijen if past(r)]
     ander = criteria and not gevonden and binnen is None and any(past(a) for a in zoek_afspraken(nu.date(), nu.date() + timedelta(days=370)))
     return gevonden, criteria, ander
@@ -6432,7 +6885,10 @@ def anders(uur):
 
 
 def noem_bewaarde(r):
-    return f"{r['titel']}, {noem_dag(date.fromisoformat(r['begin'][:10]))}" + ("" if r["heledag"] else f" om {r['begin'][11:]}")
+    dag, uur = date.fromisoformat(r["begin"][:10]), "" if r["heledag"] else f" om {r['begin'][11:]}"
+    if r.get("reeks") and not r.get("een"):
+        return f"{r['titel']}, {noem_reeks(r['reeks'], dag, False)}{uur}"
+    return f"{r['titel']}, {noem_dag(dag)}{uur}"
 
 
 def neem_afspraak(r):
@@ -6440,7 +6896,8 @@ def neem_afspraak(r):
     begin, einde = datetime.fromisoformat(r["begin"]), datetime.fromisoformat(r["einde"])
     return {"titel": r["titel"], "dag": begin.date(), "uur": "" if r["heledag"] else begin.strftime("%H:%M"),
             "duur": round((einde - begin).total_seconds() / 60), "heledag": bool(r["heledag"]), "plaats": r["plaats"], "adres_af": True,
-            "agenda": r["sleutel"], "herhaalt": False, "oud": r}
+            "agenda": r["sleutel"], "oud": r,
+            "reeks": json.loads(json.dumps(r["reeks"])) if r.get("reeks") and not r.get("een") else None}
 
 
 def wijziging_past(tekst):
@@ -6480,7 +6937,8 @@ def begin_wijziging(tekst):
         tekst = NIET_ZELF if ander else ("Ik vind geen afspraak die daarbij past. " if criteria else "Ik heb geen komende afspraken die je met mij maakte. ") + \
             "Ik kan voorlopig alleen afspraken wijzigen of schrappen die je met mij maakte."
         return bewaar_bericht("assistent", tekst, "agenda")
-    w = {"tijd": nu, "vraagt": "welke", "schrap": schrap, "veld": veld, "doel": doel, "keuze": [r["id"] for r in gevonden]}
+    w = {"tijd": nu, "vraagt": "welke", "schrap": schrap, "veld": veld, "doel": doel, "keuze": [r["id"] for r in gevonden],
+         "keren": {r["id"]: (r["begin"], r["einde"]) for r in gevonden if r.get("reeks")}, "bereik": kies_reeks(tekst) or ("alle" if neem_herhaling(f" {doel} ")[0]["reeks"] else "")}
     if len(gevonden) == 1:
         return neem_bewaarde(w, gevonden[0], nu)
     afspraak_bezig[dit_gesprek()] = w
@@ -6508,6 +6966,16 @@ def vraag_welke(rijen):
 
 def neem_bewaarde(w, r, nu):
     """De afspraak is gekend: vraag wat er anders moet, of lees de wijziging voor."""
+    if r.get("reeks"):
+        if keer := w.get("keren", {}).get(r["id"]):
+            r = {**r, "begin": keer[0], "einde": keer[1]}
+        if not w.get("bereik"):
+            afspraak_bezig[dit_gesprek()] = {**w, "tijd": nu, "vraagt": "reeks", "gekozen": r}
+            return bewaar_bericht("assistent", vraag_reeks(r, w["schrap"]), "agenda")
+        r = {**r, "een": w["bereik"] == "een"}
+        if not reeks_klaar(r):
+            afspraak_bezig.pop(dit_gesprek(), None)
+            return bewaar_bericht("assistent", REEKS_WACHT, "agenda")
     nieuw = {**neem_afspraak(r), "tijd": nu, "vraagt": "", "schrap": w["schrap"]}
     afspraak_bezig[dit_gesprek()] = nieuw
     if w["schrap"]:
@@ -6524,11 +6992,32 @@ def wijziging_verder(w, t, nu):
         for i, woorden in enumerate(("eerste", "tweede", "derde", "vierde", "vijfde")):
             if i < len(w["keuze"]) and re.fullmatch(rf"(?i)\W*(?:de |die )?{woorden}(?: afspraak)?\W*", t):
                 rijen, criteria = zoek_eigen("", nu, [w["keuze"][i]])[0], True
+        if len(rijen) != 1 and (neem_herhaling(f" {t} ")[0]["reeks"] or re.search(r"(?i)\breeks\b", t)):  # "die van elke dinsdag"
+            rijen = [r for r in zoek_eigen("", nu, w["keuze"])[0] if r.get("reeks")] or rijen
         if len(rijen) == 1:
             neem_bewaarde(w, rijen[0], nu)
         else:
             rijen = rijen or zoek_eigen("", nu, w["keuze"])[0]
             bewaar_bericht("assistent", ("Dat begreep ik niet. " if not criteria else "") + vraag_welke(rijen), "agenda")
+        return True
+    if w["vraagt"] == "reeks":
+        bereik = kies_reeks(t) or ("een" if re.fullmatch(r"(?i)\W*(?:de |die |deze )?(?:ene|eerste|alleen|enkel|deze|die|ene keer|keer)\W*", t) else "")
+        if not bereik and (NEE.fullmatch(t) or not JA.fullmatch(t) and vlugge_opdracht(t) is not None):
+            stop_afspraak(w)
+            return True
+        if not bereik:
+            bewaar_bericht("assistent", "Dat begreep ik niet. " + vraag_reeks(w["gekozen"], w["schrap"]), "agenda")
+            return True
+        w["bereik"] = bereik
+        if w["schrap"]:  # je hoorde al welke afspraak en vanaf wanneer: dit was de bevestiging
+            r = {**w["gekozen"], "een": bereik == "een"}
+            if reeks_klaar(r):
+                schrap_afspraak(r)
+            else:
+                afspraak_bezig.pop(dit_gesprek(), None)
+                bewaar_bericht("assistent", REEKS_WACHT, "agenda")
+        else:
+            neem_bewaarde(w, w["gekozen"], nu)
         return True
     if w["vraagt"] == "schrap":
         if JA.fullmatch(t):
@@ -6542,7 +7031,14 @@ def wijziging_verder(w, t, nu):
 
 def zelfde_afspraak(w):
     r = w["oud"]
-    return (w["titel"], w["plaats"], w["agenda"], *afspraak_tijden(w)) == (r["titel"], r["plaats"], r["sleutel"], r["begin"], r["einde"])
+    vast = lambda x: x and {k: v for k, v in x.items() if k != "keer"}
+    return (w["titel"], w["plaats"], w["agenda"], *afspraak_tijden(w), vast(w.get("reeks"))) == (
+        r["titel"], r["plaats"], r["sleutel"], r["begin"], r["einde"], vast(None if r.get("een") else r.get("reeks")))
+
+
+def losse_keer(nummer):
+    """Is dit één keer uit een reeks?"""
+    return db.execute("SELECT 1 FROM herhalingen WHERE afspraak = ? AND deel_van > 0", (nummer,)).fetchone() is not None
 
 
 def zet_antwoord(tekst):
@@ -6571,6 +7067,8 @@ def schrap_afspraak(r):
         afspraak_bezig.pop(dit_gesprek(), None)
         if not staat:
             return bewaar_bericht("assistent", AL_ANDERS, "agenda")
+        if r.get("een"):
+            r = maak_los(r)
         if staat == "wacht" and (v := db.execute("SELECT oud FROM afspraakwijzigingen WHERE nieuw = ?", (r["id"],)).fetchone()):
             # Een wijziging die nog niet geschreven is: laat ze vallen en schrap wat er al in de agenda staat.
             with db:
@@ -6578,9 +7076,11 @@ def schrap_afspraak(r):
                 db.execute("UPDATE nieuweafspraken SET staat = 'geschrapt' WHERE id = ?", (r["id"],))
             r = {**r, "id": v["oud"]}
             staat = db.execute("SELECT staat FROM nieuweafspraken WHERE id = ?", (r["id"],)).fetchone()["staat"].replace("geschrapt", "wacht")
+        wat = r["titel"] + ("" if not r.get("reeks") and not losse_keer(r["id"]) else f"{' vanaf' if r.get('reeks') else ' op'} {noem_dag(date.fromisoformat(r['begin'][:10]))}")
         bericht = zet_antwoord(f"{r['titel']} is geschrapt." if staat == "wacht" else
-                               f"Ik haal {r['titel']} uit je agenda. Dat gebeurt zodra de app op je telefoon verbinding heeft, meestal binnen een kwartier.")
+                               f"Ik haal {wat} uit je agenda. Dat gebeurt zodra de app op je telefoon verbinding heeft, meestal binnen een kwartier.")
         with db:
+            knip_reeks(r)
             db.execute("UPDATE nieuweafspraken SET staat = ?, bericht = ? WHERE id = ?", ("geschrapt" if staat == "wacht" else "weg", bericht, r["id"]))
             db.execute("INSERT INTO afspraakwijzigingen (oud, nieuw, tijd) VALUES (?, 0, ?)", (r["id"], datetime.now().isoformat(" ", "seconds")))
 
@@ -6597,10 +7097,14 @@ def bewaar_wijziging(w, tekst=""):
         afspraak_bezig.pop(dit_gesprek(), None)
         if not staat:
             return bewaar_bericht("assistent", AL_ANDERS, "agenda")
+        if w["oud"].get("een"):
+            w["oud"] = maak_los(w["oud"])
         bericht = zet_antwoord((tekst or "Ik pas de afspraak aan.") + " Dat gebeurt zodra de app op je telefoon verbinding heeft, meestal binnen een kwartier.")
         with db:
             nieuw = db.execute("INSERT INTO nieuweafspraken (titel, plaats, begin, einde, heledag, sleutel, bericht, gemaakt) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                                (w["titel"], w["plaats"], begin, einde, 1 if w["heledag"] else 0, w["agenda"], bericht, nu)).lastrowid
+            bewaar_reeks(nieuw, w.get("reeks"))
+            knip_reeks(w["oud"])
             if not db.execute("UPDATE afspraakwijzigingen SET nieuw = ?, tijd = ? WHERE nieuw = ? AND ? = 'wacht'", (nieuw, nu, w["oud"]["id"], staat)).rowcount:
                 db.execute("INSERT INTO afspraakwijzigingen (oud, nieuw, tijd) VALUES (?, ?, ?)", (w["oud"]["id"], nieuw, nu))
             # Anders was de vorige wijziging nog niet geschreven: dan vervangt deze meteen wat er al in de agenda staat.
@@ -6614,7 +7118,10 @@ def draai_wijziging_terug(r):
         v = db.execute("SELECT * FROM afspraakwijzigingen WHERE nieuw = ? OR oud = ? AND nieuw = 0 ORDER BY nieuw", (r["id"], r["id"])).fetchone()
         if not v:
             return None
-        oud = dict(db.execute("SELECT * FROM nieuweafspraken WHERE id = ?", (v["oud"],)).fetchone())
+        oud = met_reeks(db.execute("SELECT * FROM nieuweafspraken WHERE id = ?", (v["oud"],)).fetchone())
+        kap = db.execute("SELECT kap FROM herhalingen WHERE afspraak = ?", (v["oud"],)).fetchone()
+        if oud.get("reeks") and kap["kap"] > oud["begin"]:  # tot daar staat ze er nog
+            oud = met_reeks(db.execute("SELECT * FROM nieuweafspraken WHERE id = ?", (v["oud"],)).fetchone(), datetime.fromisoformat(kap["kap"]))
         if r["staat"] == "bezig" or r["id"] in app_haalt_weg:
             return NU_BEZIG
         if r["staat"] == "wacht" or v["nieuw"] == 0 and r["staat"] == "weg":
@@ -6624,15 +7131,17 @@ def draai_wijziging_terug(r):
                 if v["nieuw"]:
                     db.execute("UPDATE nieuweafspraken SET staat = 'geschrapt' WHERE id = ?", (v["nieuw"],))
                 db.execute("UPDATE nieuweafspraken SET staat = ? WHERE id = ?", ("wacht" if nooit else "bewaard", oud["id"]))
+                voeg_terug(oud["id"])
             return f"↩ {noem_bewaarde(oud)} blijft zoals ze was."
         if v["nieuw"] == 0 and r["staat"] == "geschrapt":  # is al uit de agenda, dus opnieuw maken
             bericht = zet_antwoord(f"Ik zet {oud['titel']} terug in je agenda, zodra de app verbinding heeft.")
             with db:
-                db.execute("INSERT INTO nieuweafspraken (titel, plaats, begin, einde, heledag, sleutel, bericht, gemaakt) SELECT titel, plaats, begin, einde, heledag, sleutel, ?, ? "
-                           "FROM nieuweafspraken WHERE id = ?", (bericht, datetime.now().isoformat(" ", "seconds"), oud["id"]))
+                terug = db.execute("INSERT INTO nieuweafspraken (titel, plaats, begin, einde, heledag, sleutel, bericht, gemaakt) SELECT titel, plaats, ?, ?, heledag, sleutel, ?, ? "
+                                   "FROM nieuweafspraken WHERE id = ?", (oud["begin"], oud["einde"], bericht, datetime.now().isoformat(" ", "seconds"), oud["id"])).lastrowid
+                bewaar_reeks(terug, oud.get("reeks"))
             return "*"
     if r["staat"] == "bewaard":
-        bewaar_wijziging({**neem_afspraak(oud), "oud": r}, "Ik zet de afspraak terug zoals ze was.")
+        bewaar_wijziging({**neem_afspraak(oud), "oud": met_reeks(r)}, "Ik zet de afspraak terug zoals ze was.")
         return "*"
     return None
 
@@ -6641,9 +7150,17 @@ def verborgen_afspraken():
     """Wat je net wijzigde of schrapte, staat nog een tijdje in de agendalink. Dat tonen we niet meer."""
     grens = (datetime.now() - AFSPRAAK_TOON).isoformat(" ", "seconds")
     with db_slot:
-        return {(r["titel"], r["plaats"], r["begin"], r["einde"]) for r in db.execute(
+        rijen = db.execute(
             "SELECT o.* FROM afspraakwijzigingen v JOIN nieuweafspraken o ON o.id = v.oud LEFT JOIN nieuweafspraken n ON n.id = v.nieuw "
-            "WHERE v.tijd > ? AND (v.nieuw = 0 OR n.staat != 'mislukt')", (grens,))}
+            "WHERE v.tijd > ? AND (v.nieuw = 0 OR n.staat != 'mislukt')", (grens,)).fetchall()
+        uit = set()
+        for r in rijen:
+            if reeks := lees_reeks(r["id"]):
+                kap = datetime.fromisoformat(db.execute("SELECT kap FROM herhalingen WHERE afspraak = ?", (r["id"],)).fetchone()["kap"] or r["begin"])
+                uit |= {(r["titel"], r["plaats"], b, e) for b, e in keren_van(r, reeks, kap, kap + timedelta(days=REEKS_VOORUIT + 35))}
+            else:
+                uit.add((r["titel"], r["plaats"], r["begin"], r["einde"]))
+    return uit
 
 
 # --- Timer, uren, rijtijd, navigeren en bellen ---
@@ -7574,6 +8091,10 @@ def noem_voorstel_moment(w):
 def vat_afspraak_samen(w, agenda, extra):
     """De laatste vraag voor het bewaren. Ken je de afspraak al, of verbeterde je iets, dan alleen het korte deel."""
     let_op, oud = keur_moment(w), w.get("oud")
+    if w.get("reeks"):
+        if w["voorstel"] and w["voorstel"].date() != w["dag"]:
+            w["voorstel"] = None  # een andere dag is een andere reeks: dat kies je zelf
+        let_op += filter(None, [reeks_overlap(w)])
     nu = {"titel": w["titel"], "moment": noem_nieuwe(w), "plaats": w["plaats"] or "Zonder adres", "agenda": f"Agenda: {agenda['roepnaam']}"}
     vorig, w["voorgelezen"] = w.get("voorgelezen"), nu
     if vorig and vorig != nu:
@@ -7588,7 +8109,7 @@ def vat_afspraak_samen(w, agenda, extra):
     if w["voorstel"]:
         vraag = f"{noem_voorstel_moment(w)[:1].upper() + noem_voorstel_moment(w)[1:]} past wel. Zal ik dat nemen? Zeg ja, \"toch zo\" om je eigen uur te houden, of \"ander moment\"."
     elif let_op:
-        vraag = "Ik vind de komende week geen beter moment. Toch zo bewaren?"
+        vraag = "Toch zo bewaren?" if w.get("reeks") else "Ik vind de komende week geen beter moment. Toch zo bewaren?"
     else:
         vraag = "Goed?" if kort else "Klopt dat? Zeg ja, of zeg wat er anders moet."
     return "\n".join(filter(None, [*regels, *let_op, *([] if kort else extra), vraag]))
@@ -9826,7 +10347,7 @@ class Pagina(BaseHTTPRequestHandler):
         elif self.path.split("?")[0] == "/api/app-werk":
             # Alleen lezen, zodat dit niet telt als gebruik en bijwerken overdag blijft werken.
             vraag = urllib.parse.parse_qs(self.path.partition("?")[2])
-            self.stuur(200, {"werk": werk_voor(vraag.get("app", [""])[0])})
+            self.stuur(200, {"werk": werk_voor(vraag.get("app", [""])[0], meld_herhaalapp(vraag.get("app", [""])[0], "herhaal" in vraag.get("kan", [""])[0].split(",")))})
         elif self.path == "/api/timers":
             # De app kijkt hier vlak voor het alarm of je de timer niet op een ander toestel stopte.
             self.stuur(200, {"weg": [t["id"] for t in lees_timers("weg")][-50:]})

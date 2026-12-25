@@ -84,6 +84,15 @@ public class KernTest {
         assertEquals(java.time.Instant.parse("2026-12-29T13:00:00Z").toEpochMilli(), Tekst.moment("2026-12-29 14:00", false, brussel));
         assertEquals(java.time.Instant.parse("2026-07-01T12:00:00Z").toEpochMilli(), Tekst.moment("2026-07-01 14:00", false, brussel));
         assertEquals(java.time.Instant.parse("2026-12-29T00:00:00Z").toEpochMilli(), Tekst.moment("2026-12-29 00:00", true, brussel));
+        long dinsdag = Tekst.moment("2027-01-19 19:00", false, brussel);
+        assertEquals("P5400S", Tekst.duurVan(dinsdag, dinsdag + 90 * 60_000L, false));
+        assertEquals("P1D", Tekst.duurVan(0, 86_400_000L, true));
+        assertEquals("FREQ=WEEKLY;WKST=MO;BYDAY=TU;UNTIL=20270119T175959Z", Tekst.regelTot("FREQ=WEEKLY;WKST=MO;BYDAY=TU;UNTIL=20270630T215959Z", dinsdag, false));
+        assertEquals("FREQ=WEEKLY;BYDAY=TU;UNTIL=20270119T175959Z", Tekst.regelTot("FREQ=WEEKLY;COUNT=5;BYDAY=TU", dinsdag, false));
+        assertEquals("20270119T180000Z", Tekst.metUitzondering("", dinsdag));
+        assertEquals("20270112T180000Z,20270119T180000Z", Tekst.metUitzondering("20270112T180000Z", dinsdag));
+        assertEquals("20270119T180000Z", Tekst.metUitzondering("20270119T180000Z", dinsdag));
+        assertEquals("FREQ=MONTHLY;BYMONTHDAY=-1;UNTIL=20270130", Tekst.regelTot("FREQ=MONTHLY;BYMONTHDAY=-1", Tekst.moment("2027-01-31 00:00", true, brussel), true));
         assertTrue(new Server.Antwoord("Ik zet ze in je agenda Werk.", false, true).overAgenda());
         assertFalse(new Server.Antwoord("Ik zet ze in je agenda Werk.", false, false).overAgenda());
     }
