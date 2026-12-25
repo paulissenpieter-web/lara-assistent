@@ -25,6 +25,7 @@ import org.json.JSONObject;
 
 /**
  * Op tijd vertrekken. De server rekent; de app meet af en toe een keer de locatie en toont de waarschuwing.
+ * Dezelfde metingen vertellen haar wanneer je op een bekende plaats aankomt en vertrekt.
  * Er loopt dus geen dienst: een alarm start een korte taak, en die zet het volgende alarm.
  */
 final class Vertrek {
@@ -56,6 +57,8 @@ final class Vertrek {
         k.zetVertrek(aan);
         if (aan) { k.zetVertrekStand("Nog niet gekeken."); VertrekTaak.start(c); return; }
         k.zetVertrekStand("");
+        k.zetPlaatsen(false);
+        k.zetPunten("[]");
         plan(c, null);
         c.getSystemService(AlarmManager.class).cancel(tik(c, KIJK));
     }
@@ -100,26 +103,44 @@ final class Vertrek {
         GesprekDienst.zegInAuto(m.spreek);
     }
 
+    private static JSONObject vraag(Context c, Keuzes k) throws JSONException {
+        return new JSONObject().put("recht", recht(c)).put("toestel", k.toestel()).put("thuis", k.thuis());
+    }
+
+    private static double nauwkeurig(Location l) { return l.hasAccuracy() ? l.getAccuracy() : 1000; }
+    private static String tijd(Location l) { return Instant.ofEpochMilli(l.getTime()).atZone(ZoneId.systemDefault()).toOffsetDateTime().toString(); }
+
+    /** Zonder verbinding wacht de meting op dit toestel. */
+    private static boolean bewaarPunt(Context c, Keuzes k, Location l) {
+        if (l == null) l = meet(c);
+        if (l == null) return false;
+        try { k.zetPunten(Punten.voegToe(k.punten(), l.getLatitude(), l.getLongitude(), nauwkeurig(l), l.getTime(), tijd(l))); return true; }
+        catch (JSONException e) { return false; }
+    }
+
     /** Eén ronde. Niet op de hoofddraad. */
     static void kijk(Context c) {
         Keuzes k = new Keuzes(c);
         if (!k.vertrek()) return;
         planKijk(c, OPNIEUW);  // gaat er hieronder iets mis, dan proberen we het later vanzelf opnieuw
         String stand;
+        // Met "bij gebruik van de app" kan meten alleen terwijl de app openstaat.
+        boolean magNu = magAltijd(c) || magLocatie(c) && App.zichtbaar();
+        Location l = null;
         try {
-            // Met "bij gebruik van de app" kan meten alleen terwijl de app openstaat.
-            boolean magNu = magAltijd(c) || magLocatie(c) && App.zichtbaar();
             Server server = new Server(c);
-            VertrekAntwoord a = server.vertrek(new JSONObject().put("recht", recht(c)));
+            VertrekAntwoord a = server.vertrek(vraag(c, k).put("punten", Punten.lees(k.punten())));
+            k.zetPunten("[]");
+            k.zetPlaatsen(a.plaatsen && !k.thuis());
             boolean gemeten = true;
             boolean nodig = a.aan && a.locatieNodig;
             if (nodig) {
-                Location l = magNu ? meet(c) : null;
+                l = magNu ? meet(c) : null;
                 gemeten = l != null;
-                if (l != null) a = server.vertrek(new JSONObject().put("recht", recht(c)).put("lat", l.getLatitude()).put("lon", l.getLongitude())
-                        .put("nauwkeurig", l.hasAccuracy() ? l.getAccuracy() : 1000)
-                        .put("tijd", Instant.ofEpochMilli(l.getTime()).atZone(ZoneId.systemDefault()).toOffsetDateTime().toString()));
+                if (l != null) a = server.vertrek(vraag(c, k).put("lat", l.getLatitude()).put("lon", l.getLongitude())
+                        .put("nauwkeurig", nauwkeurig(l)).put("tijd", tijd(l)));
             }
+            if (a.nieuws) MeldingTaak.start(c);
             synchronized (slot) {
                 if (!k.vertrek()) return;  // net uitgezet
                 if (a.melding != null) toon(c, a.melding);
@@ -129,10 +150,11 @@ final class Vertrek {
             }
             stand = !a.aan ? "Staat nog uit bij Instellingen van je assistent." : !magNu ? "Ik mag je locatie nu niet gebruiken. Kies \"Altijd toestaan\"."
                     : !gemeten ? "Je locatie was niet te vinden. Staat de locatie van je telefoon aan?"
-                    : nodig ? "Gelukt, ik heb je locatie." : "Gelukt. Er komt geen afspraak met een adres aan, dus ik hoefde je locatie niet te meten.";
+                    : nodig ? "Gelukt, ik heb je locatie." : a.plaatsen ? "Gelukt." : "Gelukt. Er komt geen afspraak met een adres aan, dus ik hoefde je locatie niet te meten.";
             if (a.aan && magNu && !magAltijd(c)) stand += " Let op: ik kijk nu enkel als de app openstaat. Kies \"Altijd toestaan\" om vanzelf gewaarschuwd te worden.";
         } catch (IOException | JSONException e) {
             stand = "Niet gelukt: " + e.getMessage();
+            if (k.plaatsen() && k.vertrek() && magNu && bewaarPunt(c, k, l)) stand += " Waar je bent, geef ik door zodra er weer verbinding is.";
         }
         k.zetVertrekStand("Laatst gekeken om " + LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm")) + ". " + stand);
     }

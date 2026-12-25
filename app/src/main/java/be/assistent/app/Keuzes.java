@@ -59,6 +59,11 @@ final class Keuzes {
     void zetVertrekGepland(String s) { p.edit().putString("vertrek_gepland", s).apply(); }
     String vertrekStand() { return p.getString("vertrek_stand", ""); }
     void zetVertrekStand(String s) { p.edit().putString("vertrek_stand", s).apply(); }
+    /** Vroeg de assistent de vorige keer ook om je plaatsen? Dan meten we door als ze even niet te bereiken is. */
+    boolean plaatsen() { return p.getBoolean("plaatsen", false); }
+    void zetPlaatsen(boolean aan) { p.edit().putBoolean("plaatsen", aan).apply(); }
+    String punten() { return p.getString("punten", "[]"); }
+    void zetPunten(String s) { p.edit().putString("punten", s).commit(); }
     /** Waar als deze waarschuwing nog niet getoond is; onthoudt ze meteen. */
     boolean nieuweVertrekMelding(String id) {
         List<String> gezien = new ArrayList<>(List.of(p.getString("vertrek_gezien", "").split(" ")));

@@ -28,13 +28,15 @@ final class VertrekAntwoord {
         boolean verlopen(long nu) { return nu - om > GELDIG; }
     }
 
-    final boolean aan, locatieNodig;
+    final boolean aan, locatieNodig, plaatsen, nieuws;  // plaatsen: ook aankomst en vertrek onthouden. nieuws: er staat een melding klaar
     final long wacht;  // milliseconden tot de volgende keer
     final Melding melding, gepland;
 
     VertrekAntwoord(JSONObject j, long nu) throws IOException {
         aan = j.optBoolean("aan");
         locatieNodig = j.optBoolean("locatie_nodig");
+        plaatsen = j.optBoolean("plaatsen");
+        nieuws = j.optBoolean("nieuws");
         // Android laat in slaapstand ongeveer om de 9 minuten een alarm toe.
         wacht = Math.max(600, Math.min(j.optLong("volgende", 3600), 6 * 3600)) * 1000;
         JSONObject m = j.optJSONObject("melding"), g = j.optJSONObject("gepland");

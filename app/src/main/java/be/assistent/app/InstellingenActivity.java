@@ -106,9 +106,9 @@ public class InstellingenActivity extends Activity {
         });
         Scherm.tekst(l, "Herinneringen aan taken en timers die je op je pc zette. Ze komen rechtstreeks van je assistent, zonder andere dienst. De app kijkt om het kwartier en telkens als je haar opent. Wat al klaarstaat, komt ook zonder verbinding op tijd.", 14);
 
-        Scherm.kop(l, "Op tijd vertrekken");
-        vertrek = schakel(l, "Waarschuw me op dit toestel", k.vertrek(), aan -> { if (!aan) { Vertrek.zetAan(this, false); toonVertrek(); } else if (!k.vertrek()) vraagLocatie(); });
-        Scherm.tekst(l, "Voor de telefoon die je bij je hebt. De app meet af en toe je locatie, alleen als er een afspraak met een adres aankomt. Je assistent vraagt daarmee de rijtijd aan een routedienst. Zet het ook aan bij Instellingen van je assistent zelf.", 14);
+        Scherm.kop(l, "Op tijd vertrekken en plaatsen");
+        vertrek = schakel(l, "Gebruik mijn locatie op dit toestel", k.vertrek(), aan -> { if (!aan) { Vertrek.zetAan(this, false); toonVertrek(); } else if (!k.vertrek()) vraagLocatie(); });
+        Scherm.tekst(l, "Voor de telefoon die je bij je hebt. De app meet om de tien tot dertig minuten waar je bent. Je assistent waarschuwt je zo op tijd voor een afspraak, en onthoudt wanneer je op een bekende plaats aankomt en vertrekt, geen route. Uitzetten kan ook apart in je assistent zelf: bij Agenda en vertrekken, of bij \"Wat ik over je weet\".", 14);
         vertrekStand = Scherm.tekst(l, k.vertrekStand(), 14);
         altijd = Scherm.knop(l, "Locatie altijd toestaan", this::vraagLocatie);
 
@@ -347,7 +347,7 @@ public class InstellingenActivity extends Activity {
         if (nr == LOCATIE || nr == ALTIJD) {
             if (nr == ALTIJD) naAltijd();
             else if (Vertrek.magLocatie(this)) vraagLocatie();
-            else { vertrek.setChecked(false); toon("Zonder je exacte locatie kan ik je niet waarschuwen."); }
+            else { vertrek.setChecked(false); toon("Zonder je exacte locatie lukt dit niet."); }
         } else if (nr == MELDINGEN) {
             if (!Meldingen.mag(this)) toon("Sta de meldingen van deze app toe in Android, anders zie je niets.");
         } else if (nr == AGENDA) {

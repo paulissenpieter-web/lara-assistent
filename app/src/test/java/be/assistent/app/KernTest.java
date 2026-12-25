@@ -148,6 +148,27 @@ public class KernTest {
             try { new VertrekAntwoord(new org.json.JSONObject(fout), nu); fail(fout); } catch (java.io.IOException verwacht) { }
     }
 
+    @Test public void punten() throws Exception {
+        String s = "[]";
+        for (int i = 0; i < 10; i++) s = Punten.voegToe(s, 51.0 + i * 0.00001, 4.0, 20, 1000L * (i + 1), "t" + i);
+        assertEquals(2, Punten.lees(s).length());  // eerste en laatste van een plaats
+        assertEquals("t9", Punten.lees(s).getJSONObject(1).getString("tijd"));
+        s = Punten.voegToe(s, 51.1, 4.0, 20, 20_000, "weg");
+        s = Punten.voegToe(s, 51.1, 4.0, 20, 20_000, "dubbel");
+        assertEquals("[t0, t9, dubbel]", tijden(s));
+        s = Punten.voegToe(s, 51.2, 4.0, 20, 20_000 + Punten.GELDIG, "later");
+        assertEquals("[later]", tijden(s));
+        for (int i = 0; i < 400; i++) s = Punten.voegToe(s, 40 + i * 0.01, 4.0, 20, 400_000_000L + i, "x");
+        assertEquals(Punten.MAX, Punten.lees(s).length());
+        assertEquals(0, Punten.lees("rommel").length());
+        assertTrue(new VertrekAntwoord(new org.json.JSONObject("{\"plaatsen\":true,\"nieuws\":true}"), 0).plaatsen);
+    }
+    private static String tijden(String s) throws Exception {
+        java.util.List<String> uit = new java.util.ArrayList<>();
+        for (int i = 0; i < Punten.lees(s).length(); i++) uit.add(Punten.lees(s).getJSONObject(i).getString("tijd"));
+        return uit.toString();
+    }
+
     @Test public void stroom() {
         Stroom s = new Stroom();
         assertFalse(s.heeftZin());
