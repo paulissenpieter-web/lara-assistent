@@ -30,7 +30,7 @@ import android.window.OnBackInvokedDispatcher;
 /** Toont de pagina van de assistent. */
 public class HoofdActivity extends Activity {
     static final String LUISTER = "be.assistent.scherm.LUISTER", VERSLAG = "be.assistent.scherm.VERSLAG";
-    private static final int VRAAG_MIC = 1, KIES_BESTAND = 2;
+    private static final int VRAAG_MIC = 1, KIES_BESTAND = 2, VRAAG_MELDINGEN = 3;
 
     private static long paginaWeg;
 
@@ -128,6 +128,11 @@ public class HoofdActivity extends Activity {
             if (vertrouwd && !mislukt) web.evaluateJavascript("location.hash = ''; location.hash = 'verslag'", null);
             else anker = "#verslag";
         }
+        String naar = i == null ? null : i.getStringExtra("naar");  // na een tik op een melding
+        if (naar != null && naar.matches("[a-z][a-z0-9-]{0,30}")) {
+            if (vertrouwd && !mislukt) web.evaluateJavascript("location.hash = ''; location.hash = '" + naar + "'", null);
+            else anker = "#" + naar;
+        }
         // LUISTER hoeft hier niets: onResume zet de thuisluisteraar aan.
         setIntent(new Intent(this, HoofdActivity.class));
     }
@@ -139,6 +144,13 @@ public class HoofdActivity extends Activity {
         Keuzes k = new Keuzes(this);
         if (k.adressen().isEmpty()) { startActivity(new Intent(this, InstellingenActivity.class)); return; }
         if (!geladenVoor.equals(k.adressen().toString()) || mislukt || basis == null) laad();
+        MeldingTaak.start(this);
+        // Mag de locatie enkel als de app openstaat, dan is dit het moment om te kijken.
+        if (k.vertrek() && !Vertrek.magAltijd(this) && System.currentTimeMillis() - k.vertrekOpen() > 5 * 60_000L) { k.zetVertrekOpen(System.currentTimeMillis()); VertrekTaak.start(this); }
+        if (k.meldingen() && !Meldingen.mag(this) && !k.meldingenGevraagd()) {
+            k.zetMeldingenGevraagd();
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, VRAAG_MELDINGEN);
+        }
         // Thuisluisteraar: nu is de app zichtbaar, dus mag de microfoon aan.
         if (k.thuis() && (!GesprekDienst.luistert() || GesprekDienst.isDoof()) && magOpnemen()) GesprekDienst.start(this, GesprekDienst.LUISTER);
     }

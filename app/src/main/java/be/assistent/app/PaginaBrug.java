@@ -141,6 +141,13 @@ final class PaginaBrug {
         new Thread(() -> { try { Agenda.werk(scherm, server); } catch (IOException e) { /* de volgende keer opnieuw */ } }, "agenda").start();
     }
 
+    /** Een taak of timer veranderde: haal de meldingen meteen op. Met "test" ook als ze hier nog uit staan. */
+    @JavascriptInterface public void meldingWerk(boolean test) {
+        if (!scherm.vertrouwd()) return;
+        if (test && !new Keuzes(scherm).meldingen()) { scherm.runOnUiThread(scherm::instellingen); return; }
+        MeldingTaak.start(scherm);
+    }
+
     void stopAlles() { beurt++; spreker.stop(); GesprekDienst.pauze = false; }
     void sluit() { stopAlles(); spreker.sluit(); }
 }

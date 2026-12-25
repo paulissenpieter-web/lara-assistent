@@ -33,7 +33,8 @@ final class Server {
     private final Keuzes keuzes;
     private volatile String basis;
 
-    Server(Context c) { keuzes = new Keuzes(c); }
+    private final Context c;
+    Server(Context c) { this.c = c.getApplicationContext(); keuzes = new Keuzes(c); }
 
     /** Zoekt het eerste adres dat antwoordt. Null als er geen is. Niet op de hoofddraad. */
     String zoek() {
@@ -98,6 +99,7 @@ final class Server {
             JSONObject a = r.optJSONObject("antwoord");
             if (a == null) throw new Fout("Ik kreeg geen antwoord.");
             String melding = a.isNull("melding") ? "" : a.optString("melding");
+            MeldingTaak.start(c);  // misschien vroeg je net een herinnering
             Antwoord uit = new Antwoord(a.optString("tekst") + (melding.isEmpty() ? "" : "\n" + melding), "gestopt".equals(a.optString("bron")), r.optInt("app_werk") > 0);
             uit.opdrachten = a.optJSONArray("opdrachten");
             uit.wie = a.optString("wie");

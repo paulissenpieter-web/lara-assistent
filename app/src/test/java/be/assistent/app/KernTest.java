@@ -253,4 +253,17 @@ public class KernTest {
         v.leeg();
         assertEquals(0, v.lees("", "", nu, x -> "").aantal);
     }
+
+    @Test public void meldingenVanDeServer() throws Exception {
+        org.json.JSONArray l = AppMeldingen.lees(new org.json.JSONArray("[{\"id\":\"taak-1\",\"titel\":\"Herinnering\",\"tekst\":\"Garage\",\"om\":\"2026-12-25T09:00:00+01:00\"},"
+                + "{\"id\":\"\",\"titel\":\"x\",\"om\":\"2026-12-25T09:00:00+01:00\"},{\"id\":\"b\",\"titel\":\"x\",\"om\":\"straks\"},7]"));
+        assertEquals(1, l.length());
+        assertEquals(1798185600000L, l.getJSONObject(0).getLong("ms"));
+        assertEquals(0, AppMeldingen.lees(null).length());
+        long om = 1798185600000L;
+        assertFalse(AppMeldingen.rijp(om, om - 5000));
+        assertTrue(AppMeldingen.rijp(om, om - 1000));
+        assertTrue(AppMeldingen.rijp(om, om + 3600_000));
+        assertFalse(AppMeldingen.rijp(om, om + AppMeldingen.GELDIG));
+    }
 }

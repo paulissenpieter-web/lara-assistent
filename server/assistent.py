@@ -13,7 +13,7 @@ Agenda's: koppelen op de pagina zelf, tabblad Agenda
 Modellen: ollama pull qwen3.5:4b   (of gemma4:e4b), daarna kiezen op de pagina
 Back-up:  elke dag vanzelf in ~/assistent/backups, ophalen op de pagina bij het tandwiel
 
-Nodig: Python en Ollama. Voor spraak komt daar whisper.cpp bij; de opdracht
+Nodig: Python en Ollama. Voor spraak komt daar whisper.cpp of parakeet.cpp bij; de opdracht
 'spraak' installeert dat zelf in ~/assistent/spraak.
 
 Opbouw:
@@ -22,9 +22,9 @@ Opbouw:
   3. Actielaag: de enige plek waar de boodschappenlijst gewijzigd wordt.
      De AI stelt acties voor; deze laag controleert, voert uit en registreert.
   4. Agenda's: Google, Outlook en Smartschool lezen via hun geheime agendalink
-  5. Taken en herinneringen, met meldingen op de telefoon via ntfy, en het geheugen
+  5. Taken en herinneringen, met meldingen in de eigen app, en het geheugen
   6. AI: Aurora voor je eigen gegevens (op de telefoon, met Ollama) en Barbara voor gewone vragen (online)
-  7. Spraak: opnames omzetten naar tekst, op de telefoon zelf (whisper.cpp)
+  7. Spraak: opnames omzetten naar tekst, op de telefoon zelf (Parakeet of Whisper)
   8. Toegang: wachtwoord en aangemelde toestellen
   9. Back-up: dagelijkse kopie, ophalen en terugzetten
  10. Webserver
@@ -33,11 +33,14 @@ Opbouw:
 """
 
 import calendar
+import concurrent.futures
 import difflib
 import getpass
 import hashlib
 import hmac
+import html.parser
 import http.client
+import http.cookiejar
 import io
 import ipaddress
 import json
@@ -67,7 +70,7 @@ from zoneinfo import ZoneInfo
 
 # ---------------------------------------------------------------- 1. Instellingen
 
-UITGAVE = 31  # het updateprogramma leest deze regel
+UITGAVE = 32  # het updateprogramma leest deze regel
 MAP = Path(__file__).resolve().parent
 DATABASE = Path(os.environ.get("ASSISTENT_DB", MAP / "assistent.db"))
 CLOUD_BESTAND = Path(os.environ.get("ASSISTENT_CLOUD", MAP / "cloud.json"))
@@ -245,6 +248,14 @@ def open_database():
         CREATE TABLE IF NOT EXISTS vertrek_gemeld (
             sleutel TEXT PRIMARY KEY,
             tijd TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS app_meldingen (
+            id TEXT PRIMARY KEY,
+            soort TEXT NOT NULL,
+            titel TEXT NOT NULL,
+            tekst TEXT NOT NULL,
+            om TEXT NOT NULL,
+            naar TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS wachtrij (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1457,18 +1468,13 @@ def noem_uren(a):
 # De AI herkent de taak en de woorden over het tijdstip. Dit deel rekent de datum en het
 # uur zelf uit en meldt altijd terug wat er bewaard is. Taken gaan nooit naar de cloud.
 
-MELDING_BESTAND = Path(os.environ.get("ASSISTENT_MELDINGEN", MAP / "meldingen.json"))
-NTFY_URL = "https://ntfy.sh/"
 STANDAARD_UUR = "08:00"  # herinnering op een dag zonder uur
-MAX_POGINGEN = 60  # een per minuut, als het internet even weg is
 
 TAAK_SOORTEN = ("nieuw", "klaar", "verzetten", "verwijderen")
 GETALLEN = {w: i for i, w in enumerate(
     "nul een twee drie vier vijf zes zeven acht negen tien elf twaalf".split())}
 GETALLEN |= {"één": 1, "vijftien": 15, "twintig": 20, "dertig": 30, "veertig": 40, "vijfenveertig": 45}
 GETAL = r"(\d{1,3}|" + "|".join(sorted(GETALLEN, key=len, reverse=True)) + ")"
-
-melding_fout = ""  # laatste probleem met meldingen, voor op de pagina
 
 
 def getal(woord):
@@ -1817,52 +1823,69 @@ def antwoord_taken(tekst):
     return "Je hebt geen open taken" + (" voor die periode." if periode else ".")
 
 
-# --- Meldingen ---
+# --- Meldingen in de eigen app ---
+# De app op je telefoon haalt hier op wat ze moet tonen en zet het zelf klaar als alarm. Er komt geen andere dienst
+# aan te pas, en een melding die al klaarstaat komt ook zonder verbinding. De app kijkt om het kwartier en telkens als
+# je haar gebruikt. Een nieuw soort melding maak je met zet_melding().
+
+MELDING_BEWAAR = timedelta(hours=12)  # zo lang kan een toestel een gemiste melding nog ophalen
+MELDING_VOORUIT = timedelta(hours=48)
+MELDING_KIJK = 15 * 60  # seconden tot de app opnieuw kijkt
+app_melders = {}  # toestel: (wanneer het keek, of Android meldingen toelaat)
 
 
-def lees_meldingen():
-    """Instellingen voor meldingen op de telefoon, of None als ze uit staan."""
-    try:
-        m = json.loads(MELDING_BESTAND.read_text(encoding="utf-8"))
-        return m if re.fullmatch(r"[\w-]{10,64}", m["kanaal"]) else None
-    except (OSError, ValueError, KeyError, TypeError):
-        return None
+def zet_melding(soort, titel, tekst="", om=None, id="", naar=""):
+    """Zet een melding klaar voor de app. Roep dit aan buiten db_slot.
+
+    soort: vrij woord, bv. "herinnering". titel staat ook op een vergrendeld scherm, tekst niet.
+    om: tijdstip, of None voor nu. id: vast kenmerk, zodat elk toestel ze een keer toont. naar: '' of een deel van
+    de pagina dat na een tik opengaat, bv. "verslag"."""
+    om = om or datetime.now()
+    with db_slot, db:
+        db.execute("INSERT OR REPLACE INTO app_meldingen (id, soort, titel, tekst, om, naar) VALUES (?, ?, ?, ?, ?, ?)",
+                   (id or f"{soort}-{secrets.token_hex(6)}", soort, maak_schoon(titel, 80), maak_schoon(tekst, 300), om.isoformat(" ", "seconds"), naar))
+        db.execute("DELETE FROM app_meldingen WHERE om < ?", ((datetime.now() - timedelta(days=2)).isoformat(" ", "seconds"),))
 
 
-def zet_meldingen(aan, toon_taak):
-    global melding_fout
-    melding_fout = ""
-    if not aan:
-        MELDING_BESTAND.unlink(missing_ok=True)
-        return
-    m = lees_meldingen()
-    if not m:  # een geheime naam die niemand kan raden
-        tekens = "abcdefghjkmnpqrstuvwxyz23456789"
-        m = {"kanaal": "assistent-" + "-".join("".join(secrets.choice(tekens) for _ in range(4)) for _ in range(4))}
-    schrijf_geheim(MELDING_BESTAND, {**m, "toon_taak": bool(toon_taak)})
+def haal_melding_weg(id):
+    with db_slot, db:
+        db.execute("DELETE FROM app_meldingen WHERE id = ?", (id,))
 
 
-def stuur_melding(titel):
-    """Stuurt een melding via ntfy. Geeft '' of een foutmelding."""
-    m = lees_meldingen()
-    if not m:
-        return ""
-    open_tonen = m.get("toon_taak") and not is_prive({}, titel)
-    verzoek = urllib.request.Request(NTFY_URL, data=json.dumps({
-        "topic": m["kanaal"], "title": "Herinnering", "priority": 4, "tags": ["alarm_clock"],
-        "message": titel if open_tonen else "Open je assistent om te zien waarover het gaat.",
-    }).encode(), headers={"Content-Type": "application/json", "User-Agent": "assistent/1.0"})
-    try:
-        with urllib.request.urlopen(verzoek, timeout=20):
-            return ""
-    except urllib.error.HTTPError as fout:
-        return "De meldingendienst heeft zijn limiet bereikt." if fout.code == 429 else f"De meldingendienst gaf fout {fout.code}."
-    except (OSError, http.client.HTTPException):
-        return "De meldingendienst is niet bereikbaar."
+def app_meldingen(gegevens):
+    """Wat de app moet tonen, nu of de komende twee dagen."""
+    nu = datetime.now()
+    toestel = str(gegevens.get("toestel") or "")[:60]
+    if toestel:
+        app_melders[toestel] = (nu, bool(gegevens.get("mag")))
+        zet_instelling("app_keek", nu.isoformat(" ", "minutes"))
+    van, tot = (nu - MELDING_BEWAAR).isoformat(" ", "seconds"), (nu + MELDING_VOORUIT).isoformat(" ", "seconds")
+    with db_slot:
+        rijen = [dict(r) for r in db.execute("SELECT * FROM app_meldingen WHERE om >= ? AND om <= ?", (van, tot))]
+        for t in db.execute("SELECT * FROM taken WHERE klaar = 0 AND herinner != '' AND herinner <= ?", (tot,)):
+            rijen.append(taak_melding(t))
+        for t in db.execute("SELECT * FROM timers WHERE staat = 'loopt' AND app = 0 AND eind <= ?", (tot,)):
+            rijen.append(timer_melding(t))
+    uit = {r["id"]: {**r, "om": datetime.fromisoformat(r["om"]).astimezone().isoformat(timespec="seconds")} for r in rijen}
+    return {"meldingen": sorted(uit.values(), key=lambda r: r["om"])[-60:] if len(uit) > 60 else sorted(uit.values(), key=lambda r: r["om"]), "volgende": MELDING_KIJK}
+
+
+def taak_melding(t):
+    return {"id": f"taak-{t['id']}-{t['herinner']}", "soort": "herinnering", "titel": "Herinnering", "tekst": t["titel"], "om": t["herinner"], "naar": ""}
+
+
+def timer_melding(t):
+    return {"id": f"timer-{t['id']}", "soort": "timer", "titel": "Je timer is af", "tekst": t["naam"], "om": t["eind"], "naar": ""}
+
+
+def stand_melders():
+    """Voor de pagina: wanneer de app laatst meldingen ophaalde."""
+    return {"keek": lees_instelling("app_keek")[11:], "vandaag": lees_instelling("app_keek")[:10] == str(date.today()), "ooit": bool(lees_instelling("app_keek")),
+            "geblokkeerd": bool(app_melders) and not any(mag for _, mag in app_melders.values())}
 
 
 def controleer_herinneringen(nu=None):
-    """Zet herinneringen waarvan het uur gekomen is in de chat en in de wachtrij."""
+    """Zet herinneringen waarvan het uur gekomen is in de chat en klaar voor de app."""
     nu = nu or datetime.now()
     grens = nu.isoformat(" ", "minutes")
     with db_slot, db:
@@ -1880,36 +1903,16 @@ def controleer_herinneringen(nu=None):
             db.execute("UPDATE taken SET herinner = ?, gemeld = ? WHERE id = ?",
                        (volgende, nu.isoformat(" ", "seconds"), rij["id"]))
             db.execute("INSERT INTO berichten (rol, tekst, bron) VALUES ('herinnering', ?, 'agenda')", (tekst,))
-            if lees_meldingen():
-                db.execute("INSERT INTO wachtrij (titel) VALUES (?)", (rij["titel"],))
+    for rij in rijen:
+        m = taak_melding(rij)
+        zet_melding(m["soort"], m["titel"], m["tekst"], datetime.fromisoformat(m["om"]), m["id"])
     return len(rijen)
 
 
-def verstuur_wachtrij():
-    global melding_fout
-    with db_slot:
-        rijen = db.execute("SELECT * FROM wachtrij ORDER BY id").fetchall()
-    for rij in rijen:
-        fout = stuur_melding(rij["titel"])
-        melding_fout = fout
-        with db_slot, db:
-            if not fout or rij["pogingen"] + 1 >= MAX_POGINGEN:
-                db.execute("DELETE FROM wachtrij WHERE id = ?", (rij["id"],))
-            else:
-                db.execute("UPDATE wachtrij SET pogingen = pogingen + 1 WHERE id = ?", (rij["id"],))
-        if fout:
-            return False
-    return True
-
-
 def herinner_lus():
-    wacht_tot = 0
     while True:
         try:
-            if controleer_herinneringen():
-                wacht_tot = 0
-            if time.time() >= wacht_tot and not verstuur_wachtrij():
-                wacht_tot = time.time() + 60
+            controleer_herinneringen()
         except Exception as fout:  # deze lus mag nooit stoppen
             print(f"Herinneringen: {type(fout).__name__}", flush=True)
         time.sleep(5)
@@ -3963,7 +3966,7 @@ def klaar_lus():
 
 
 # --- Opzoeken op internet ---
-# Alleen de zoekvraag gaat naar Tavily. Ze bestaat enkel uit woorden die je zelf in de vraag gebruikte,
+# Alleen de zoekvraag gaat naar buiten: naar DuckDuckGo en Yahoo, en naar Tavily als die niets geven. Ze bestaat enkel uit woorden die je zelf in de vraag gebruikte,
 # de datum en eventueel de gemeente die je bij Instellingen invulde. Agenda, taken, geheugen en verslagen
 # gaan nooit mee. Wat op een website staat, is alleen leesstof: het kan niets aan je gegevens wijzigen.
 # Eigen sleutel (gratis, 1.000 per maand) instellen:  assistent sleutel tavily
@@ -4118,6 +4121,263 @@ def zoek_op_web(vraag):
         raise ZoekFout("De zoekdienst gaf een onleesbaar antwoord. Probeer het later opnieuw.") from fout
 
 
+# --- Zelf zoeken ---
+# Lara vraagt de zoekpagina van DuckDuckGo op, en die van Yahoo als dat te weinig geeft, en leest daarna zelf de
+# beste websites. Weigert een zoekmachine, dan slaan we haar een uur over: een controle voor mensen omzeilen we nooit.
+# Vinden ze samen niets, dan gaat de vraag vanzelf naar Tavily.
+
+DDG_URL = os.environ.get("ASSISTENT_DDGURL", "https://html.duckduckgo.com/html/")
+YAHOO_URL = os.environ.get("ASSISTENT_YAHOOURL", "https://be.search.yahoo.com/search")
+WEB_KOPPEN = {"User-Agent": "Mozilla/5.0 (compatible; assistent/1.0)", "Accept": "text/html", "Accept-Language": "nl-BE,nl;q=0.9,en;q=0.5"}
+GENOEG = 3  # zoveel resultaten volstaan
+zoek_pauze = {}  # zoekmachine: (tot wanneer we haar overslaan, waarom)
+LEGE_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
+BLOKKEN = {"p", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "div", "section", "article", "main", "table", "ul", "ol", "dl", "dt", "dd", "br", "blockquote", "body"}
+GEEN_TEKST = {"script", "style", "noscript", "template", "svg", "nav", "header", "footer", "aside", "form", "button", "select", "iframe", "head"}
+
+
+class Geweigerd(Exception):
+    """De zoekmachine wil dit verzoek niet beantwoorden."""
+
+
+class Boom(html.parser.HTMLParser):
+    """Een webpagina als boom van [tag, kenmerken, kinderen]; tekst is een gewone string."""
+
+    def __init__(self, tekst):
+        super().__init__(convert_charrefs=True)
+        self.top = ["", {}, []]
+        self.pad = [self.top]
+        self.feed(tekst)
+        self.close()
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("p", "li", "tr", "option") and self.pad[-1][0] == tag:
+            self.pad.pop()  # vergeten af te sluiten
+        knoop = [tag, {k: v or "" for k, v in attrs}, []]
+        self.pad[-1][2].append(knoop)
+        if tag not in LEGE_TAGS and len(self.pad) < 400:
+            self.pad.append(knoop)
+
+    def handle_startendtag(self, tag, attrs):
+        self.pad[-1][2].append([tag, {k: v or "" for k, v in attrs}, []])
+
+    def handle_endtag(self, tag):
+        for i in range(len(self.pad) - 1, 0, -1):
+            if self.pad[i][0] == tag:
+                del self.pad[i:]
+                break
+
+    def handle_data(self, data):
+        self.pad[-1][2].append(data)
+
+
+def zoek_knopen(knoop, past):
+    """Alle knopen onder deze knoop die passen, in volgorde. Kijkt niet verder in een knoop die past."""
+    uit, stapel = [], list(reversed(knoop[2]))
+    while stapel:
+        k = stapel.pop()
+        if isinstance(k, str):
+            continue
+        if past(k):
+            uit.append(k)
+        else:
+            stapel.extend(reversed(k[2]))
+    return uit
+
+
+def knooptekst(knoop):
+    uit, stapel = [], [knoop]
+    while stapel:
+        k = stapel.pop()
+        if isinstance(k, str):
+            uit.append(k)
+        elif k[0] not in ("script", "style"):
+            stapel.extend(reversed(k[2]))
+    return re.sub(r"\s+", " ", "".join(uit)).strip()
+
+
+def heeft_klas(k, stuk):
+    return stuk in k[1].get("class", "")
+
+
+def is_publiek(adres):
+    """Alleen gewone websites: nooit een toestel in je eigen netwerk."""
+    try:
+        deel = urllib.parse.urlsplit(adres)
+        if deel.scheme not in ("http", "https") or not deel.hostname or deel.username:
+            return False
+        return all(ipaddress.ip_address(i[4][0].partition("%")[0]).is_global for i in socket.getaddrinfo(deel.hostname, deel.port or 443, type=socket.SOCK_STREAM))
+    except (OSError, ValueError):
+        return False
+
+
+class VeiligVolgen(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not is_publiek(newurl):
+            raise urllib.error.URLError("geen gewone website")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def haal_webpagina(adres, data=None, wacht=6, koppen=None, volger=None):
+    """Geeft (status, eindadres, tekst) van een webpagina."""
+    bouw = [urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())] + ([volger] if volger else [])
+    verzoek = urllib.request.Request(adres, data=urllib.parse.urlencode(data).encode() if data else None, headers={**WEB_KOPPEN, **(koppen or {})})
+    with urllib.request.build_opener(*bouw).open(verzoek, timeout=wacht) as antwoord:
+        soort = antwoord.headers.get_content_type()
+        if soort not in ("text/html", "application/xhtml+xml"):
+            raise ValueError("geen webpagina")
+        inhoud = antwoord.read(1_500_000)
+        tekens = antwoord.headers.get_content_charset() or (g[1].decode() if (g := re.search(rb"(?i)<meta[^>]{0,80}charset=[\"']?([\w-]+)", inhoud[:3000])) else "utf-8")
+        try:
+            return antwoord.status, antwoord.geturl(), inhoud.decode(tekens, "replace")
+        except LookupError:
+            return antwoord.status, antwoord.geturl(), inhoud.decode("utf-8", "replace")
+
+
+def zoek_ddg(vraag, nieuws):
+    status, _, pagina = haal_webpagina(DDG_URL, {"q": vraag[:490], "b": "", "kl": "be-nl", **({"df": "w"} if nieuws else {})}, koppen={"Referer": DDG_URL})
+    boom = Boom(pagina).top
+    if status == 202 or zoek_knopen(boom, lambda k: k[1].get("id") == "challenge-form"):
+        raise Geweigerd
+    uit = []
+    for r in zoek_knopen(boom, lambda k: k[0] == "div" and heeft_klas(k, "web-result") and not heeft_klas(k, "result--ad")):
+        kop = next((a for h in zoek_knopen(r, lambda k: k[0] == "h2") for a in zoek_knopen(h, lambda k: k[0] == "a")), None)
+        if not kop:
+            continue
+        adres = kop[1].get("href", "")
+        if "uddg=" in adres:  # soms loopt de link eerst langs DuckDuckGo
+            adres = urllib.parse.parse_qs(urllib.parse.urlsplit(adres).query).get("uddg", [""])[0]
+        stuk = next(iter(zoek_knopen(r, lambda k: heeft_klas(k, "result__snippet"))), None)
+        uit.append((knooptekst(kop), adres, knooptekst(stuk) if stuk else ""))
+    return uit, bool(uit) or "no-results" in pagina or "No results" in pagina
+
+
+def zoek_yahoo(vraag, nieuws):
+    _, eind, pagina = haal_webpagina(YAHOO_URL + "?" + urllib.parse.urlencode({"p": vraag, **({"btf": "w"} if nieuws else {})}))
+    if re.search(r"//(?:consent|guce)\.", eind):  # een scherm dat om toestemming vraagt: dat beantwoorden we niet zelf
+        raise Geweigerd
+    uit = []
+    boom = Boom(pagina).top
+    for r in zoek_knopen(boom, lambda k: k[0] == "div" and heeft_klas(k, "algo-sr")):
+        kop = next((a for t in zoek_knopen(r, lambda k: heeft_klas(k, "compTitle")) for a in zoek_knopen(t, lambda k: k[0] == "a")), None)
+        if not kop:
+            continue
+        adres = kop[1].get("href", "")
+        if g := re.search(r"/RU=([^/]+)/R[KS]", adres):
+            adres = urllib.parse.unquote(g[1])
+        h3 = next(iter(zoek_knopen(r, lambda k: k[0] == "h3")), None)
+        stuk = next(iter(zoek_knopen(r, lambda k: heeft_klas(k, "compText"))), None)
+        uit.append((knooptekst(h3) if h3 else kop[1].get("aria-label", ""), adres, knooptekst(stuk) if stuk else ""))
+    return uit, bool(uit) or bool(zoek_knopen(boom, lambda k: k[1].get("id") == "results"))
+
+
+ZOEKMACHINES = (("DuckDuckGo", zoek_ddg), ("Yahoo", zoek_yahoo))
+
+
+def woorden_van(vraag):
+    return {w[:7] for w in re.findall(r"\w{3,}", vraag.casefold()) if w not in KLEINE_WOORDEN}
+
+
+def lees_website(adres, vraag, hoeveel=1200):
+    """De stukken van een website die het best bij de vraag passen. Geeft '' als het niet lukt."""
+    try:
+        if not is_publiek(adres):
+            return ""
+        _, _, pagina = haal_webpagina(adres, wacht=4, volger=VeiligVolgen())
+        regels, nu, stapel = [], [], [Boom(pagina).top]
+        while stapel:  # leest de pagina van boven naar beneden en begint bij elk blok een nieuwe regel
+            k = stapel.pop()
+            if k is None:
+                regels.append(re.sub(r"\s+", " ", "".join(nu)).strip())
+                nu = []
+            elif isinstance(k, str):
+                nu.append(k)
+            elif k[0] not in GEEN_TEKST:
+                if k[0] in BLOKKEN:
+                    stapel.append(None)
+                stapel.extend(reversed(k[2]))
+                if k[0] in BLOKKEN:
+                    stapel.append(None)
+                elif k[0] in ("td", "th", "span"):
+                    nu.append(" ")
+        regels = [r for r in dict.fromkeys(regels) if len(r) > 2]
+    except Exception:  # een kapotte website mag het zoeken nooit doen mislukken
+        return ""
+    zoek = woorden_van(vraag)
+    punten = [sum(w in r.casefold() for w in zoek) + (.5 if re.search(r"\d", r) else 0) - (1 if len(r) < 25 else 0) for r in regels]
+    # Het antwoord staat vaak net onder de regel met de juiste woorden.
+    punten = [p + max(0, *(punten[max(0, i - 3):i] or [0])) * .6 for i, p in enumerate(punten)]
+    kies, lengte = set(), 0
+    for i in sorted(range(len(regels)), key=lambda i: -punten[i]):
+        if punten[i] <= 0 or lengte >= hoeveel:
+            break
+        kies.add(i)
+        lengte += min(len(regels[i]), 500)
+    return " ".join(regels[i][:500] for i in sorted(kies))[:hoeveel]
+
+
+def tel_zoeken(wie):
+    lijst = json.loads(lees_instelling("zoek_via", "[]"))
+    zet_instelling("zoek_via", json.dumps([*lijst, wie][-50:]))
+
+
+def zoek_zelf(vraag):
+    """Zoekt met DuckDuckGo en Yahoo. Geeft (lijst zoals zoek_op_web, naam van de zoekmachines)."""
+    nieuws = bool(re.search(r"\bnieuws\b", vraag.casefold()))
+    gevonden, wie = {}, []
+    for naam, zoek in ZOEKMACHINES:
+        if time.monotonic() < zoek_pauze.get(naam, (0, ""))[0]:
+            continue
+        try:
+            lijst, herkend = zoek(vraag, nieuws)
+            if not herkend:
+                raise ValueError("onbekende pagina")
+            zoek_pauze.pop(naam, None)
+        except Exception as fout:
+            code = getattr(fout, "code", 0)
+            weigert = isinstance(fout, (Geweigerd, ValueError)) or code in (401, 403, 429, 999)
+            zoek_pauze[naam] = (time.monotonic() + (3600 if weigert else 120), "weigerde" if weigert else "was niet bereikbaar")
+            print(f"Zoeken via {naam} lukte niet ({code or type(fout).__name__}).", flush=True)
+            continue
+        for titel, adres, tekst in lijst:
+            deel = urllib.parse.urlsplit(adres)
+            if deel.scheme in ("http", "https") and deel.hostname and titel and not re.search(r"(?:^|\.)(?:duckduckgo|yahoo|bing)\.com$", deel.hostname):
+                gevonden.setdefault(adres.split("#")[0].rstrip("/"), {"titel": maak_schoon(titel, 120), "url": adres[:500], "tekst": tekst, "datum": ""})
+                if naam not in wie:
+                    wie.append(naam)
+        if len(gevonden) >= GENOEG:
+            break
+    uit = list(gevonden.values())[:5]
+    if uit:
+        with concurrent.futures.ThreadPoolExecutor(5) as ploeg:
+            for r, tekst in zip(uit, ploeg.map(lambda r: lees_website(r["url"], vraag), uit)):
+                r["tekst"] = " … ".join(t for t in (r["tekst"], tekst) if t) or r["titel"]
+    return uit, " en ".join(wie)
+
+
+def zoek_ergens(vraag):
+    """Eerst zelf zoeken, en alleen als dat niets geeft vanzelf via Tavily. Geeft (lijst, via wie)."""
+    try:
+        uit, wie = zoek_zelf(vraag)
+    except Exception as fout:  # zelf zoeken mag nooit in de weg staan van de reserve
+        print(f"Zelf zoeken lukte niet ({type(fout).__name__}).", flush=True)
+        uit, wie = [], ""
+    if not uit:
+        uit, wie = zoek_op_web(vraag), "Tavily"
+    tel_zoeken(wie)
+    return uit, wie
+
+
+def stand_zoeken():
+    lijst = json.loads(lees_instelling("zoek_via", "[]"))
+    if not lijst:
+        return ""
+    tavily = lijst.count("Tavily")
+    pauze = [f"{n} {waarom} me daarnet, dus die sla ik even over." for n, (tot, waarom) in list(zoek_pauze.items()) if time.monotonic() < tot]
+    return " ".join([f"Van de laatste {len(lijst)} keer zocht ik {len(lijst) - tavily} keer zelf en {tavily} keer via Tavily."
+                     if len(lijst) > 1 else f"De laatste keer zocht ik via {lijst[0]}.", *pauze])
+
+
 def ontleed_web(inhoud, aantal):
     gegevens = json.loads(inhoud[inhoud.find("{") : inhoud.rfind("}") + 1])
     antwoord = re.sub(r"https?://\S+", "", str(gegevens["antwoord"])).replace("**", "").strip()
@@ -4169,8 +4429,9 @@ def zoek_antwoord(tekst, zoek, modus):
     melding = f'gezocht naar "{vraag}"'
     try:
         begin = time.monotonic()
-        stukjes = wacht_op(lambda: zoek_op_web(vraag))
+        stukjes, via = wacht_op(lambda: zoek_ergens(vraag))
         meet(zoeken=time.monotonic() - begin)
+        melding += f" via {via}"
         if not stukjes:
             return "assistent", "Daar vond ik niets over op internet.", "internet", melding, []
         antwoord, nummers, wie = vat_samen(tekst, stukjes)
@@ -4234,6 +4495,7 @@ ritten = {}  # per afspraak het laatste resultaat van de routedienst
 route_teller = [None, 0]
 route_fout = ""
 app_gezien = None  # wanneer de app voor het laatst keek
+app_recht = ""  # 'altijd', 'gebruik' of 'nee': wanneer de app je locatie mag gebruiken
 vertrek_melding = None  # (tijdstip, melding) voor de app
 vertrek_gepland = None  # de waarschuwing die eraan komt, zodat de app ze ook zonder verbinding kan tonen
 
@@ -4476,9 +4738,9 @@ def kijk_vertrek(nu=None):
                         db.execute("INSERT OR IGNORE INTO vertrek_gemeld (sleutel, tijd) VALUES (?, ?)", (sleutel + f, nu.isoformat(" ", "minutes")))
                     db.execute("DELETE FROM vertrek_gemeld WHERE tijd < ?", ((nu - timedelta(days=7)).isoformat(" ", "minutes"),))
                     db.execute("INSERT INTO berichten (rol, tekst, bron) VALUES ('herinnering', ?, 'agenda')", (f"🚗 {kop}. {uitleg}",))
-                    # Kijkt de app niet mee, dan via ntfy, als dat aanstaat.
-                    if lees_meldingen() and (not app_gezien or nu - app_gezien > timedelta(minutes=10)):
-                        db.execute("INSERT INTO wachtrij (titel) VALUES (?)", (f"{kop}: {a['titel']}",))
+                # Kijkt de app niet mee voor het vertrek, dan als gewone melding.
+                if not app_gezien or nu - app_gezien > timedelta(minutes=30):
+                    zet_melding("vertrek", kop, uitleg, nu)
                 vertrek_melding = (nu, maak_melding(a, rit, moment, fase))
         return max(60, int(wacht.total_seconds()))
 
@@ -4486,12 +4748,13 @@ def kijk_vertrek(nu=None):
 def app_kijkt(gegevens):
     """De app vraagt eerst zonder locatie of ze moet meten. Met een locatie hoort ze of je moet vertrekken,
     welke waarschuwing eraan komt en over hoeveel seconden ze opnieuw moet kijken."""
-    global app_gezien
+    global app_gezien, app_recht
     uit = {"aan": False, "locatie_nodig": False, "volgende": 6 * 3600, "melding": None, "gepland": None}
     if not vertrek_aan():
         return uit
     nu = datetime.now()
     app_gezien = nu
+    app_recht = str(gegevens.get("recht") or app_recht)[:10]
     if gegevens.get("lat") is not None:
         tijd = datetime.fromisoformat(str(gegevens["tijd"]).replace("Z", "+00:00"))
         tijd = tijd.astimezone().replace(tzinfo=None) if tijd.tzinfo else tijd
@@ -4552,7 +4815,24 @@ def vertrek_lus():
 def stand_vertrek():
     return {"aan": lees_instelling("vertrek") == "1", "sleutel": bool(lees_routesleutel()), "fout": route_fout,
             "voor": lees_minuten("vertrek_voor", 15), "marge": lees_minuten("vertrek_marge", 5), "thuis": lees_instelling("thuisadres"),
-            "locatie": locaties[-1][0].strftime("%H:%M") if locaties else ""}
+            "locatie": locaties[-1][0].strftime("%H:%M") if locaties else "", "uitleg": leg_locatie_uit()}
+
+
+def leg_locatie_uit():
+    """Waarom er nog geen locatie is, in een zin."""
+    if not vertrek_aan() or locaties and app_recht in ("", "altijd"):
+        return ""
+    if not app_gezien:
+        return ('De app op je telefoon keek nog niet. Open daar de instellingen van de app, zet bij Op tijd vertrekken '
+                '"Waarschuw me op dit toestel" aan en kies voor je locatie "Altijd toestaan".')
+    keek = f"De app keek om {app_gezien:%H:%M}. "
+    if app_recht == "nee":
+        return keek + 'Ze mag je locatie niet gebruiken. Kies in Android bij de machtigingen van de app "Altijd toestaan".'
+    if app_recht == "gebruik":
+        return keek + 'Ze mag je locatie enkel gebruiken als ze openstaat, dus ze kan je niet vanzelf waarschuwen. Kies in Android bij de machtigingen van de app "Altijd toestaan".'
+    if not komende_ritten(datetime.now()):
+        return keek + "Er is geen afspraak met een adres in de komende 12 uur, dus ze moest je locatie niet meten."
+    return keek + "Je locatie was niet te vinden. Staat de locatie van je telefoon aan?"
 
 
 def stel_routesleutel_in():
@@ -6626,6 +6906,7 @@ def controleer_timers(nu=None):
     """Zet afgelopen timers op Home. Geeft hoeveel seconden het nog duurt tot de volgende, of None."""
     nu = nu or datetime.now()
     grens = nu.isoformat(" ", "milliseconds")
+    af = []
     with db_slot, db:
         for t in db.execute("SELECT * FROM timers WHERE staat = 'loopt' AND eind <= ? ORDER BY eind", (grens,)).fetchall():
             eind = datetime.fromisoformat(t["eind"])
@@ -6634,9 +6915,11 @@ def controleer_timers(nu=None):
                 kop += f"\nDat was om {eind:%H:%M}, maar toen draaide ik niet."
             db.execute("UPDATE timers SET staat = 'af' WHERE id = ?", (t["id"],))
             db.execute("INSERT INTO berichten (rol, tekst, bron, gesprek) VALUES ('herinnering', ?, 'agenda', ?)", (kop, HOME))
-            if lees_meldingen() and not t["app"]:  # in de app gaat er al een alarm af
-                db.execute("INSERT INTO wachtrij (titel) VALUES (?)", ("Timer is af" + (f": {t['naam']}" if t["naam"] else ""),))
+            if not t["app"]:  # zette de app hem zelf, dan gaat daar al een alarm af
+                af.append(timer_melding(t))
         volgende = db.execute("SELECT MIN(eind) AS e FROM timers WHERE staat = 'loopt'").fetchone()["e"]
+    for m in af:
+        zet_melding(m["soort"], m["titel"], m["tekst"], datetime.fromisoformat(m["om"]), m["id"])
     return max(0, (datetime.fromisoformat(volgende) - nu).total_seconds()) if volgende else None
 
 
@@ -6926,7 +7209,47 @@ NAVIGEER = re.compile(r"(?i)(?:(?:navigeer|rij|breng me|breng mij|gids me|leid m
 NAVIGEER_VOLGENDE = re.compile(rf"(?i)(?:navigeer|breng me|breng mij|start (?:de )?navigatie)(?: (?:me|mij))? naar {_VOLGENDE}")
 
 
+# "Naar huis" zonder werkwoord. Dat is navigeren, behalve als het gesprek over rijtijd ging of Aurora iets anders vroeg.
+NAAR_KORT = re.compile(r"(?i)(?:(?:en|dan|nu|ok[eé]?|toch|graag|we|ik|wil|willen|moet|moeten)\s+)*(?:terug\s+)?naar\s+(?P<doel>.+?)(?:\s+(?:gaan|rijden|toe|nu|graag))*")
+HUIS_DOEL = re.compile(r"(?i)(?:huis|thuis|mijn (?:huis|thuis|adres))")
+OVER_ROUTE = re.compile(r"Ik start de navigatie naar |Dit is de route naar |Ik ken je thuisadres nog niet|Ik zie de komende twee weken geen afspraak met een adres|Ik vind de komende twee weken geen afspraak ")
+
+
+def korte_rit(t):
+    """Geeft ("navigeer" of "rijtijd", doel) uit "naar huis" of, na een route of rijtijd, uit "en naar Gent". Anders None."""
+    g = NAAR_KORT.fullmatch(t.rstrip(" ?.!"))
+    if not g or len(t.split()) > 8 or dit_gesprek() in afspraak_bezig or dit_gesprek() in hulp_bezig:
+        return None
+    vorige = lees_berichten(8) if getattr(lopend, "vang", None) is None else []
+    antwoord = next((b for b in reversed(vorige) if b["rol"] == "assistent"), None)
+    eerder = next((b["tekst"] for b in reversed(vorige) if b["rol"] == "ik"), "")
+    soort = ""
+    if antwoord and vers_antwoord(antwoord):
+        if laatste_zin_vraagt(antwoord):
+            return None  # een antwoord op haar vraag
+        if OVER_ROUTE.search(antwoord["tekst"]):
+            soort = "navigeer"
+        elif antwoord["bron"] == "agenda" and (RIJTIJD_ANTWOORD.search(antwoord["tekst"]) or vaste_rijtijd(kale_opdracht(eerder))):
+            soort = "rijtijd"
+    if HUIS_DOEL.fullmatch(g["doel"]):
+        return soort or "navigeer", g["doel"]
+    # Andere plaatsen alleen als het net over een rit ging: "naar vrijdag" of "naar de lijst" is iets anders.
+    dag, uur, _ = lees_wanneer(g["doel"], datetime.now())
+    if not soort or dag or uur or re.match(r"(?i)(?:ik|we)\b", t) or re.search(r"(?i)\b(?:lijst|agenda|taken)\b", g["doel"]):
+        return None
+    return soort, g["doel"]
+
+
+RIJTIJD_ANTWOORD = re.compile(r"Het is nu ongeveer .+ rijden |Ik kijk even waar je bent\.|Je bent er al\.")
+
+
 def rijtijd_past(t):
+    if rit := korte_rit(t):
+        return {"van": "", "naar": rit[1]} if rit[0] == "rijtijd" else None
+    return vaste_rijtijd(t)
+
+
+def vaste_rijtijd(t):
     """Geeft (van, naar) uit "hoelang is het rijden van Gent naar Brugge", of None."""
     t = zoals_rijtijd(t)
     g = RIJTIJD.fullmatch(t)
@@ -6952,6 +7275,8 @@ def rijtijd_past(t):
 
 
 def navigeer_past(t):
+    if rit := korte_rit(t):
+        return {"naar": rit[1]} if rit[0] == "navigeer" else None
     g = NAVIGEER.fullmatch(t.rstrip(" ?.!")) or re.fullmatch(r"(?i)(?:(?:me|mij)\s+)?naar\s+(?P<doel>.+?)\s+(?:navigeren|brengen)", t.rstrip(" ?.!"))
     if not g:
         return None
@@ -7520,11 +7845,17 @@ SPRAAK_WACHTTIJD = 180
 WHISPER_VERSIE = "1.9.6"
 WHISPER_BRON = f"https://github.com/ggml-org/whisper.cpp/archive/refs/tags/v{WHISPER_VERSIE}.tar.gz"
 MODEL_BRON = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/"
+# Parakeet van NVIDIA (CC-BY-4.0), met parakeet.cpp (MIT): veel sneller dan Whisper, maar je kunt geen namen meegeven.
+PARAKEET_VERSIE = "01abde80dd018570f7590bf59fcb46a495e8c0c2"
+PARAKEET_BRON = f"https://github.com/mudler/parakeet.cpp/archive/{PARAKEET_VERSIE}.tar.gz"
+GGML_VERSIE = "e705c5fed490514458bdd2eaddc43bd098fcce9b"
+GGML_BRON = f"https://github.com/ggml-org/ggml/archive/{GGML_VERSIE}.tar.gz"
+PARAKEET_MODEL = "https://huggingface.co/mudler/parakeet-cpp-gguf/resolve/07a08a3a405d20c5434b9a1442f6e6cf571f57ad/"
 SPRAAKMODELLEN = {  # bestand, controlegetal (sha1), grootte in MB
+    "snel": ("tdt-0.6b-v3-q4_k.gguf", "e754cb1b3cbfc8adb7b1b84d7d02809ec2d35725", 675),
     "groot": ("ggml-large-v3-turbo-q8_0.bin", "01bf15bedffe9f39d65c1b6ff9b687ea91f59e0e", 874),
     "klein": ("ggml-small-q8_0.bin", "bcad8a2083f4e53d648d586b7dbc0cd673d8afad", 264),
 }
-TE_TRAAG = 8  # seconden voor een korte zin; duurt het langer, dan kiezen we het kleine model
 # Voorbeeldzinnen helpen het model om de juiste woorden te herkennen.
 SPRAAK_HINT = ("Zet melk, choco en wc-papier op de boodschappenlijst. Haal de boter van de lijst. "
                "Herinner me morgen om 9 uur aan de garage. Wat staat er vrijdag op mijn agenda? "
@@ -7536,6 +7867,7 @@ spraak_slot = threading.Lock()
 SPRAAK_RUST = 5 * 60  # seconden zonder spraak, daarna geven we het werkgeheugen weer vrij; langer als er genoeg is
 spraak_beheer = threading.Lock()
 spraak_proces, spraak_gebruikt = None, 0.0
+spraak_soort = "whisper"  # welk programma nu draait
 
 
 class SpraakFout(Exception):
@@ -7590,12 +7922,18 @@ def blijft_hier(toestel):
     return verslag_verwacht() or time.monotonic() < alleen_hier.get(toestel, 0) or toestel in lokale_toestellen()
 
 
-def lees_spraak():
+def is_parakeet(programma):
+    return programma.name.startswith("parakeet")
+
+
+def lees_spraak(reserve=False):
     """Instellingen van de spraakherkenning, of None als ze niet geinstalleerd is."""
     try:
         gegevens = json.loads(SPRAAK_BESTAND.read_text(encoding="utf-8"))
-        programma, model = Path(gegevens["programma"]), Path(gegevens["model"])
-        return (programma, model) if programma.is_file() and model.is_file() else None
+        for g in (gegevens.get("reserve"),) if reserve else (gegevens, gegevens.get("reserve")):
+            if g and Path(g["programma"]).is_file() and Path(g["model"]).is_file():
+                return Path(g["programma"]), Path(g["model"])
+        return None
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
@@ -7609,11 +7947,14 @@ def spraak_draait():
 
 
 def start_spraak(programma, model, wacht=60):
-    """Start whisper-server, alleen bereikbaar vanaf de telefoon zelf."""
+    """Start de spraakherkenning, alleen bereikbaar vanaf de telefoon zelf."""
+    global spraak_soort
+    spraak_soort = "parakeet" if is_parakeet(programma) else "whisper"
+    kernen = str(min(4, os.cpu_count() or 4))
     with open(SPRAAK_MAP / "spraak.log", "w") as logboek:
         proces = subprocess.Popen(
-            [str(programma), "-m", str(model), "--host", "127.0.0.1", "--port", str(SPRAAK_POORT),
-             "-l", "nl", "-t", str(min(4, os.cpu_count() or 4))],
+            [str(programma), "--model" if is_parakeet(programma) else "-m", str(model), "--host", "127.0.0.1", "--port", str(SPRAAK_POORT),
+             *(["--threads", kernen] if is_parakeet(programma) else ["-l", "nl", "-t", kernen])],
             stdout=logboek, stderr=logboek, start_new_session=True,
         )
     for _ in range(wacht * 2):
@@ -7638,6 +7979,9 @@ def maak_spraak_klaar():
             return False
         stop_spraak_proces()
         spraak_proces = start_spraak(*spraak)
+        if not spraak_proces and (reserve := lees_spraak(reserve=True)):
+            print("De snelle spraakherkenning start niet. Whisper neemt over.", flush=True)
+            spraak_proces = start_spraak(*reserve)
         return spraak_proces is not None
 
 
@@ -7713,10 +8057,33 @@ def herken_cloud(cloud, opname):
         return None
 
 
+KORT_ANDERS = {"yeah": "Ja", "yes": "Ja", "yep": "Ja", "ya": "Ja", "jā": "Ja", "yah": "Ja", "no": "Nee", "top": "Stop", "hello": "Hallo"}
+
+
+def verbeter_namen(tekst):
+    """Parakeet raadt zelf de taal en kent je klanten niet. Zet heel korte woorden recht, en namen die bijna juist zijn."""
+    kaal = tekst.strip(" .!?,").casefold()
+    if kaal in KORT_ANDERS:
+        return KORT_ANDERS[kaal] + "."
+    tekst = re.sub(r"^Hello\b", "Hallo", tekst)
+    if not db:
+        return tekst
+    namen = {w for n in [*klantnamen(datetime.now()), *lees_namen().values(), lees_zoekplaats()] for w in re.findall(r"[^\W\d_][\w'’-]{4,}", n) if w[0].isupper()}
+
+    def zet_recht(g):
+        if g[0] in namen:
+            return g[0]
+        beste = max((n for n in namen if n[0] == g[0][0].upper()), key=lambda n: difflib.SequenceMatcher(None, n.casefold(), g[0].casefold()).ratio(), default="")
+        gelijk = difflib.SequenceMatcher(None, beste.casefold(), g[0].casefold()).ratio() if beste else 0
+        return beste if gelijk >= (.85 if g[0][0].isupper() else 1) else g[0]
+    return re.sub(r"[^\W\d_][\w'’-]{4,}", zet_recht, tekst)
+
+
 def herken(opname, weg=lambda: False):
     """Zet een opname om naar tekst, op de telefoon zelf. Geeft Afgebroken zodra weg() waar is."""
     duur = meet_opname(opname)
-    velden = {"language": "nl", "response_format": "json", "temperature": "0", "no_timestamps": "true",
+    snel = spraak_soort == "parakeet"
+    velden = {"response_format": "json"} if snel else {"language": "nl", "response_format": "json", "temperature": "0", "no_timestamps": "true",
               "prompt": SPRAAK_HINT + (eigen_woorden() if db else ""), "suppress_nst": "true",
               # Korte opnames hoeven niet met 30 seconden stilte aangevuld te worden: veel sneller.
               "audio_ctx": str(audio_venster(duur))}
@@ -7726,7 +8093,7 @@ def herken(opname, weg=lambda: False):
             raise Afgebroken
     verbinding = http.client.HTTPConnection("127.0.0.1", SPRAAK_POORT, timeout=SPRAAK_WACHTTIJD)
     try:
-        verbinding.request("POST", "/inference", inhoud, {"Content-Type": soort})
+        verbinding.request("POST", "/v1/audio/transcriptions" if snel else "/inference", inhoud, {"Content-Type": soort})
         einde = time.monotonic() + SPRAAK_WACHTTIJD
         while not select.select([verbinding.sock], [], [], .1)[0]:
             if weg():
@@ -7739,7 +8106,7 @@ def herken(opname, weg=lambda: False):
     finally:
         verbinding.close()
         spraak_slot.release()
-    return maak_leesbaar(tekst)
+    return verbeter_namen(maak_leesbaar(tekst)) if snel else maak_leesbaar(tekst)
 
 
 def maak_leesbaar(tekst):
@@ -7860,51 +8227,66 @@ def installeer_spraak():
         sys.exit("De assistent draait nog. Stop hem eerst met CTRL + C en probeer opnieuw.")
     keuze = sys.argv[2] if len(sys.argv) > 2 else ""
     if keuze and keuze not in SPRAAKMODELLEN:
-        sys.exit("Kies uit: groot of klein. Of laat het weg, dan kies ik zelf.")
+        sys.exit("Kies uit: snel, groot of klein. Of laat het weg, dan kies ik zelf.")
     SPRAAK_MAP.mkdir(parents=True, exist_ok=True)
     print("Ik installeer de spraakherkenning. Dat duurt 10 tot 30 minuten.")
     print("Gebruik wifi, steek de lader in en laat Termux open.\n")
     if shutil.which("termux-wake-lock"):
         subprocess.run(["termux-wake-lock"], check=False)
 
-    programma = SPRAAK_MAP / f"whisper-server-{WHISPER_VERSIE}"
+    # Zonder keuze: het snelle programma. "groot" en "klein" zijn Whisper.
+    snel = keuze in ("", "snel")
+    naam, doel = ("parakeet.cpp", "parakeet-server") if snel else ("whisper.cpp", "whisper-server")
+    programma = SPRAAK_MAP / f"{doel}-{PARAKEET_VERSIE[:8] if snel else WHISPER_VERSIE}"
     if not programma.is_file():
         print("Stap 1 van 4: hulpprogramma's")
         if not all(shutil.which(p) for p in ("cmake", "clang", "make")):
             if not shutil.which("pkg"):
                 sys.exit("Installeer eerst cmake, clang en make.")
             voer_uit(["pkg", "install", "-y", "-o", "Dpkg::Options::=--force-confold", "cmake", "clang", "make"])
-        print("\nStap 2 van 4: whisper.cpp ophalen en bouwen (5 tot 15 minuten)")
-        pak = SPRAAK_MAP / "whisper.tar.gz"
-        download(WHISPER_BRON, pak, naam="whisper.cpp")
-        bron = SPRAAK_MAP / f"whisper.cpp-{WHISPER_VERSIE}"
+        print(f"\nStap 2 van 4: {naam} ophalen en bouwen (5 tot 15 minuten)")
+
+        def pak_uit(link, naam):
+            pak = SPRAAK_MAP / "bron.tar.gz"
+            pak.unlink(missing_ok=True)
+            download(link, pak, naam=naam)
+            with tarfile.open(pak) as archief:
+                archief.extractall(SPRAAK_MAP, filter="data")
+            pak.unlink(missing_ok=True)
+
+        bron = SPRAAK_MAP / f"{naam}-{PARAKEET_VERSIE if snel else WHISPER_VERSIE}"
         shutil.rmtree(bron, ignore_errors=True)
-        with tarfile.open(pak) as archief:
-            archief.extractall(SPRAAK_MAP, filter="data")
+        pak_uit(PARAKEET_BRON if snel else WHISPER_BRON, naam)
+        if snel:
+            shutil.rmtree(SPRAAK_MAP / f"ggml-{GGML_VERSIE}", ignore_errors=True)
+            pak_uit(GGML_BRON, "rekenhulp")
+            shutil.rmtree(bron / "third_party" / "ggml", ignore_errors=True)
+            shutil.move(SPRAAK_MAP / f"ggml-{GGML_VERSIE}", bron / "third_party" / "ggml")
+        keuzes = ["-DPARAKEET_WITH_CED=OFF", "-DPARAKEET_WITH_VOICEDETECT=OFF", "-DPARAKEET_BUILD_CLI=OFF"] if snel else ["-DWHISPER_BUILD_TESTS=OFF"]
         voer_uit(["cmake", "-S", str(bron), "-B", str(bron / "build"), "-DCMAKE_BUILD_TYPE=Release",
-                  "-DBUILD_SHARED_LIBS=OFF", "-DWHISPER_BUILD_TESTS=OFF", "-DGGML_OPENMP=OFF"],
-                 stdout=subprocess.DEVNULL)
-        voer_uit(["cmake", "--build", str(bron / "build"), "--target", "whisper-server", "-j", "4"])
-        shutil.copy2(bron / "build" / "bin" / "whisper-server", programma)
+                  "-DBUILD_SHARED_LIBS=OFF", "-DGGML_OPENMP=OFF", *keuzes], stdout=subprocess.DEVNULL, **({"stderr": subprocess.DEVNULL} if snel else {}))
+        voer_uit(["cmake", "--build", str(bron / "build"), "--target", doel, "-j", "4"])
+        shutil.copy2(bron / "build" / ("examples/server" if snel else "bin") / doel, programma)
         shutil.rmtree(bron, ignore_errors=True)
-        pak.unlink(missing_ok=True)
     else:
         print("Stap 1 en 2 van 4: al in orde")
 
-    for soort in [keuze] if keuze else ["groot", "klein"]:
+    for soort in [keuze] if keuze else ["snel"]:
         bestand, controle, mb = SPRAAKMODELLEN[soort]
         print(f"\nStap 3 van 4: spraakmodel ophalen ({mb} MB)")
         model = SPRAAK_MAP / bestand
-        download(MODEL_BRON + bestand, model, controle, "spraakmodel")
+        download((PARAKEET_MODEL if soort == "snel" else MODEL_BRON) + bestand, model, controle, "spraakmodel")
         print("\nStap 4 van 4: testen hoe snel het gaat...")
         tijd = meet_snelheid(programma, model)
         if tijd is None:
-            sys.exit("De spraakherkenning start niet. Maak een schermafbeelding, het logboek staat in spraak/spraak.log.")
-        print(f"  Een korte zin duurt ongeveer {tijd:.0f} seconden.")
-        if keuze or soort == "klein" or tijd <= TE_TRAAG:
-            break
-        print("  Dat is te traag. Ik neem het kleinere model, dat is iets minder nauwkeurig.")
-    schrijf_geheim(SPRAAK_BESTAND, {"programma": str(programma), "model": str(model)})
+            sys.exit(("Je vorige spraakherkenning blijft in gebruik. " if lees_spraak() else "") + "De spraakherkenning start niet. Maak een schermafbeelding, het logboek staat in spraak/spraak.log.")
+        print(f"  Een korte zin duurt ongeveer {tijd:.1f} seconden.".replace(".", ",", 1))
+    # Stond Whisper er al, dan blijft het de reserve voor als het snelle programma niet start.
+    oud = lees_spraak()
+    if oud and is_parakeet(oud[0]):
+        oud = lees_spraak(reserve=True)
+    schrijf_geheim(SPRAAK_BESTAND, {"programma": str(programma), "model": str(model),
+                                    **({"reserve": {"programma": str(oud[0]), "model": str(oud[1])}} if oud and is_parakeet(programma) else {})})
     print("\nGelukt! Start de assistent nu opnieuw met: assistent")
 
 
@@ -8033,7 +8415,7 @@ def stel_wachtwoord_in():
 # ---------------------------------------------------------------- 9. Back-up
 #
 # Een back-up bevat je boodschappen, taken, gesprekken, verslagen en geheugen. Geheimen gaan bewust niet mee:
-# geen wachtwoord, geen cloudsleutel, geen agendalinks, geen meldingenkanaal en geen
+# geen wachtwoord, geen cloudsleutel, geen agendalinks en geen
 # gesprekken waarin een wachtwoord voorkomt. Zo is een zwervend back-upbestand minder erg.
 # De kopie op deze telefoon helpt bij een vergissing, niet als de telefoon stukgaat.
 # Daarom kun je ze ook ophalen op je pc of een andere telefoon.
@@ -8313,7 +8695,7 @@ class Pagina(BaseHTTPRequestHandler):
         finally:
             with drukte_slot:
                 drukte["lopend"] -= 1
-                if self.path != "/api/vertrek":  # de locatie komt vanzelf van de app, dat is geen gebruik
+                if self.path not in ("/api/vertrek", "/api/app-meldingen"):  # dat doet de app vanzelf, het is geen gebruik
                     drukte["laatst"] = time.monotonic()
 
     def verwerk_post(self):
@@ -8477,10 +8859,10 @@ class Pagina(BaseHTTPRequestHandler):
             elif self.path == "/api/taken-wissen":
                 with db_slot, db:
                     db.execute("DELETE FROM taken WHERE klaar = 1")
-            elif self.path == "/api/meldingen":
-                zet_meldingen(bool(gegevens["aan"]), bool(gegevens["toon_taak"]))
+            elif self.path == "/api/app-meldingen":
+                return self.stuur(200, app_meldingen(gegevens))
             elif self.path == "/api/melding-test":
-                return self.stuur(200, {**stand(gegevens), "fout": stuur_melding("Dit is een test van je assistent")})
+                zet_melding("test", "Test", "Zo komt een herinnering binnen.")
             elif self.path == "/api/spraak-klaar":
                 merk_toestel(code_afdruk(self.code())[:16], gegevens)
                 threading.Thread(target=zet_klaar, args=(code_afdruk(self.code())[:16], int(gegevens.get("gesprek", 0))), daemon=True).start()
@@ -8618,20 +9000,20 @@ def stand(vraag=None):
     berichten = lees_berichten(aantal + 1, bekijk)
     return {
         "bekijk": bekijk, "gesprekken": lees_gesprekken(), "ouder": len(berichten) > aantal, "herinneringen": lees_herinneringen(),
-        "internet": {"aan": internet_aan(), "sleutel": bool(lees_zoeksleutel()), "plaats": lees_zoekplaats()},
+        "internet": {"aan": internet_aan(), "sleutel": bool(lees_zoeksleutel()), "plaats": lees_zoekplaats(), "stand": stand_zoeken()},
         "vertrek": stand_vertrek(), "commandos": lees_commandos(), "toestelagendas": lees_toestelagendas(), "app_werk": wachtend_werk(),
         "timers": toon_timers(), "uren": toon_uren(),
         "logboek": [{**v, "uitleg": noem_vaste(v).partition(": ")[2]} for v in lees_logboek()],
         "naam": lees_naam(), "namen": lees_namen(), "vorige_afspraak": (vorige_afspraak(datetime.now()) or {}).get("titel", ""),
         "versie": VERSIE, "lijst": lees_lijst(), "berichten": berichten[-aantal:], "bezig": bezig_in == bekijk, "bezig_in": bezig_in, "spraak": bool(lees_spraak() or spraak_via_cloud()),
-        "spraak_cloud": bool(spraak_via_cloud()), "spraak_keuze": lees_instelling("spraak_cloud", "1") == "1", "klaarhouden": lees_klaarhouden(), "bijwerken": lees_bijwerken(), "wegwijzer": lees_instelling("wegwijzer", "1") == "1",
+        "spraak_cloud": bool(spraak_via_cloud()), "spraak_keuze": lees_instelling("spraak_cloud", "1") == "1", "spraak_traag": bool((sp := lees_spraak()) and not is_parakeet(sp[0])), "klaarhouden": lees_klaarhouden(), "bijwerken": lees_bijwerken(), "wegwijzer": lees_instelling("wegwijzer", "1") == "1",
         "cloud": cloud["aanbieder"].capitalize() if cloud else "",
         "taken": [
             {"id": t["id"], "titel": t["titel"], "klaar": t["klaar"], "soort": t["soort"], "moment": noem_moment(t),
              "telaat": bool(t["dag"]) and t["dag"] < str(vandaag), "melding": bool(t["herinner"])}
             for t in lees_taken(ook_klaar=True)
         ],
-        "meldingen": lees_meldingen(), "meldingfout": melding_fout,
+        "meldingen": stand_melders(),
         "toestellen": len((lees_toegang() or {}).get("toestellen", ())),
         "modellen": [{"id": n, "naam": noem_model(n) + (" (gewone vragen)" if n in DENKMODELLEN else "")} for n in lees_modellen()], "lokaal_model": gekozen_model(),
         "ophalen": [{"id": n, "naam": naam, "grootte": mb} for n, (naam, mb) in BEKENDE_MODELLEN.items()
@@ -9238,21 +9620,10 @@ nav .let-op { color: var(--fout); }
   <div>
     <button type="button" class="knop" id="taken-wis" hidden>Afgewerkte taken wissen</button>
     <h2>Meldingen op je telefoon</h2>
-    <div id="m-uit">
-      <p>Zonder meldingen zie je een herinnering alleen op deze pagina. Met de gratis app ntfy krijg je ze ook op je telefoon.</p>
-      <button type="button" class="knop" id="m-aan">Meldingen inschakelen</button>
-    </div>
-    <div id="m-in" hidden>
-      <ol>
-        <li>Installeer <b>ntfy</b> uit de Play Store op je telefoon.</li>
-        <li>Open deze pagina op die telefoon en tik op <a id="m-link">kanaal openen in ntfy</a>. Of tik in ntfy op + en typ dit kanaal: <span id="kanaal"></span></li>
-        <li>Stuur een test.</li>
-      </ol>
-      <label class="vink"><input type="checkbox" id="m-taak"><span>Toon de taak in de melding. De tekst gaat dan via ntfy en Google. Staat dit uit, dan zegt de melding alleen dat er een herinnering is.</span></label>
-      <div class="mis" id="m-fout" role="status"></div>
-      <button type="button" class="knop" id="m-test">Test sturen</button>
-      <button type="button" class="knop" id="m-stop">Uitschakelen</button>
-    </div>
+    <p>Herinneringen en timers komen via de app van je assistent, zonder andere dienst. Zet daar bij Instellingen "Meldingen op dit toestel" aan. Op een vergrendeld scherm staat niet waarover het gaat.</p>
+    <p class="zacht" id="m-stand" role="status"></p>
+    <button type="button" class="knop" id="m-test">Test sturen</button>
+    <p id="m-uitslag" role="status"></p>
   </div>
 </section>
 <section id="meer">
@@ -9301,6 +9672,7 @@ nav .let-op { color: var(--fout); }
   <label class="vink" id="sn-rij"><input type="checkbox" id="sn-groq"><span>Groq zet mijn stem om naar tekst. Dat gaat veel sneller. Je opname gaat dan naar servers in de VS, gratis tot ongeveer 100 opnames per dag. Daarna doet de telefoon het weer zelf. Een ingesproken verslag blijft op de telefoon.</span></label>
   <label class="vink" id="sn-hierrij"><input type="checkbox" id="sn-hier"><span>Behalve op dit toestel: hier verstaat de telefoon mij altijd zelf. Dat duurt langer.</span></label>
   <label class="vink" id="sn-wegrij"><input type="checkbox" id="sn-weg"><span><span class="nb"></span> kiest zelf welke vragen voor <span class="na"></span> zijn. Dat scheelt veel wachttijd. De tekst van je vraag en van je vorige vraag gaat dan naar Groq, op servers in de VS, maar nooit wat in je agenda, taken, lijst, geheugen en verslagen staat. Staat dit uit, dan kijkt altijd eerst je telefoon. Wat je rechtstreeks aan <span class="na"></span> vraagt, gaat hier nooit langs.</span></label>
+  <p class="zacht" id="sn-traag" hidden>Je telefoon verstaat je nu met Whisper. Sneller kan met Parakeet: stop de assistent in Termux met CTRL + C, typ <code>assistent spraak snel</code> en start hem daarna opnieuw. Whisper blijft dan de reserve.</p>
   <p class="zacht" id="sn-geen" hidden>Spraak via Groq kan pas als je sleutel van Groq ingesteld is. Nu verstaat de telefoon je zelf.</p>
   <label for="sn-klaar">Zo lang blijf ik klaarstaan na je laatste vraag. Langer kost meer werkgeheugen en batterij.</label>
   <select id="sn-klaar"><option value="30">30 minuten</option><option value="120">2 uur</option><option value="altijd">Altijd</option></select>
@@ -9313,15 +9685,16 @@ nav .let-op { color: var(--fout); }
   <button type="button" class="knop" id="sn-kopie" hidden>Kopieer deze metingen</button>
   <p id="sn-uitslag" role="status"></p>
   <h2>Opzoeken op internet</h2>
-  <label class="vink"><input type="checkbox" id="i-aan"><span>Ik mag dingen opzoeken, zoals het weer, openingsuren en nieuws. Alleen je zoekvraag gaat dan naar de zoekdienst Tavily. Je agenda, taken, geheugen en verslagen gaan nooit mee.</span></label>
+  <label class="vink"><input type="checkbox" id="i-aan"><span>Ik mag dingen opzoeken, zoals het weer, openingsuren en nieuws. Ik zoek zelf met DuckDuckGo en Yahoo en lees de websites die ze vinden. Alleen als dat niets geeft, gaat je zoekvraag naar de zoekdienst Tavily. Je agenda, taken, geheugen en verslagen gaan nooit mee.</span></label>
   <form id="i-form" autocomplete="off">
     <label for="i-plaats">Je gemeente, voor het weer en winkels in de buurt (mag leeg)</label>
     <input id="i-plaats" maxlength="60" placeholder="Bv. Gent">
     <button>Bewaar</button>
     <p id="i-uitslag" role="status"></p>
   </form>
+  <p class="zacht" id="i-stand"></p>
   <div id="i-sleutel">
-    <p>Het werkt zonder account, maar dan mag het minder vaak en mag Tavily je zoekvragen gebruiken om zijn dienst te verbeteren. Met een gratis sleutel kun je 1.000 keer per maand zoeken en dat gebruik uitzetten:</p>
+    <p>Tavily is de reserve. Ze werkt zonder account, maar dan mag het minder vaak en mag Tavily je zoekvragen gebruiken om zijn dienst te verbeteren. Met een gratis sleutel kun je 1.000 keer per maand zoeken en dat gebruik uitzetten:</p>
     <ol>
       <li>Maak een gratis account op <a href="https://app.tavily.com" target="_blank" rel="noopener noreferrer">app.tavily.com</a>.</li>
       <li>Zet daar bij Settings "Allow use of query data" uit en kopieer je sleutel.</li>
@@ -9380,7 +9753,7 @@ nav .let-op { color: var(--fout); }
   </div>
   <h2>Back-up</h2>
   <p id="b-stand"></p>
-  <p class="zacht">Hierin zitten je boodschappen, taken, gesprekken, verslagen en geheugen. Je wachtwoord, de sleutels van Groq en Tavily, agendalinks en meldingenkanaal zitten er niet in. Die stel je op een nieuwe telefoon opnieuw in.</p>
+  <p class="zacht">Hierin zitten je boodschappen, taken, gesprekken, verslagen en geheugen. Je wachtwoord, de sleutels van Groq en Tavily en je agendalinks zitten er niet in. Die stel je op een nieuwe telefoon opnieuw in.</p>
   <button type="button" class="knop" id="b-haal">Back-up ophalen op dit toestel</button>
   <label class="vink"><input type="checkbox" id="b-auto"><span>Elke week vanzelf ophalen op dit toestel, als deze pagina openstaat. Handig op je pc.</span></label>
   <h2>Terugzetten</h2>
@@ -9468,7 +9841,7 @@ function toonTaken(s) {
   const nieuwste = Math.max(0, ...s.herinneringen.map(b => b.id));
   if (laatsteMelding !== null && nieuwste > laatsteMelding && s.herinneringen.some(b => b.id > laatsteMelding && !b.tekst.startsWith("⏱"))) { piep(); document.title = "⏰ Herinnering"; }
   laatsteMelding = nieuwste;
-  const sleutel = JSON.stringify([s.taken, s.meldingen, s.meldingfout]);
+  const sleutel = JSON.stringify([s.taken, s.meldingen]);
   if (sleutel === vorigeTaken) return;
   vorigeTaken = sleutel;
   $("taaklijst").replaceChildren(...s.taken.map(t => {
@@ -9490,9 +9863,7 @@ function toonTaken(s) {
   $("taken-leeg").hidden = s.taken.length > 0;
   $("taken-wis").hidden = open === s.taken.length;
   const m = s.meldingen;
-  $("m-uit").hidden = !!m; $("m-in").hidden = !m;
-  if (m) { $("kanaal").textContent = m.kanaal; $("m-link").href = "ntfy://ntfy.sh/" + m.kanaal; $("m-taak").checked = !!m.toon_taak; }
-  $("m-fout").textContent = s.meldingfout || ""; $("m-fout").className = "mis";
+  $("m-stand").textContent = m.geblokkeerd ? "Android houdt de meldingen van de app tegen. Sta ze toe bij de instellingen van je telefoon." : !m.ooit ? "De app haalde nog geen meldingen op. Heb je app 2.0 of nieuwer?" : m.vandaag ? `De app haalde de meldingen laatst op om ${m.keek}.` : "De app haalde vandaag nog geen meldingen op.";
 }
 let geluid = null;
 document.addEventListener("pointerdown", () => { document.title = laatste.naam || "Assistent"; try { geluid ??= new AudioContext(); geluid.resume(); } catch {} });
@@ -9591,9 +9962,10 @@ function toon(s) {
   if (s.naam && s.naam !== naam) { if (document.title === (naam || "Assistent")) document.title = s.naam; naam = s.naam; if (document.activeElement !== $("n-naam")) $("n-naam").value = naam; }
   if (s.vertrek) toonVertrek(s.vertrek);
   toonCommandos(s); toonToestelagendas(s); toonTimers(s); toonUren(s); toonLogboek(s);
+  if (s.internet) $("i-stand").textContent = s.internet.stand || "";
   if (s.internet) { $("i-aan").checked = s.internet.aan; $("i-sleutel").hidden = s.internet.sleutel; $("i-klaar").hidden = !s.internet.sleutel; if (document.activeElement !== $("i-plaats") && !$("i-plaats").dataset.vuil) $("i-plaats").value = s.internet.plaats; }
   toonBijwerken(s);
-  if (s.klaarhouden) { $("sn-groq").checked = s.spraak_keuze; $("sn-rij").hidden = $("sn-hierrij").hidden = $("sn-wegrij").hidden = !s.cloud; $("sn-weg").checked = s.wegwijzer; $("sn-geen").hidden = !!s.cloud; if (document.activeElement !== $("sn-klaar")) $("sn-klaar").value = s.klaarhouden; }
+  if (s.klaarhouden) { $("sn-groq").checked = s.spraak_keuze; $("sn-rij").hidden = $("sn-hierrij").hidden = $("sn-wegrij").hidden = !s.cloud; $("sn-weg").checked = s.wegwijzer; $("sn-geen").hidden = !!s.cloud; $("sn-traag").hidden = !s.spraak_traag; if (document.activeElement !== $("sn-klaar")) $("sn-klaar").value = s.klaarhouden; }
   $("h-bij").textContent = s.vorige_afspraak && !verborgen ? "bij " + s.vorige_afspraak : "";
   toonMeer(s);
   toonAgenda(s);
@@ -9750,6 +10122,7 @@ async function verstuurNu(tekst, gesprek, opDeel, gelezen = !!opDeel) {
 const spraak = {fase: "", beurt: 0, stop: null};
 // In de Android-app doet de app zelf de opname en het voorlezen. Ze meldt met vanApp() wat er gebeurt.
 const app = window.AssistentApp;
+let vorigeWekken = "";
 let opStart = null, appKlaar = null, appGelezen = null;  // wachten op de tekst, of op het einde van het voorlezen
 window.vanApp = ({soort, tekst = "", waarde = 0}) => {
   const rond = uitslag => { const k = appKlaar; appKlaar = null; k?.(uitslag); };
@@ -10148,15 +10521,12 @@ function kies(tab) {
 }
 document.querySelectorAll("nav button").forEach(k => k.onclick = () => kies(k.dataset.naar));
 $("taken-wis").onclick = () => doe("/api/taken-wissen", {});
-$("m-aan").onclick = () => doe("/api/meldingen", {aan: true, toon_taak: false});
-$("m-stop").onclick = () => doe("/api/meldingen", {aan: false, toon_taak: false});
-$("m-taak").onchange = () => doe("/api/meldingen", {aan: true, toon_taak: $("m-taak").checked});
 $("m-test").onclick = async () => {
-  $("m-test").disabled = true; $("m-fout").textContent = "";
+  $("m-test").disabled = true;
   const gelukt = await haal("/api/melding-test", {});
   $("m-test").disabled = false;
-  $("m-fout").textContent = !gelukt ? "Geen verbinding met de assistent." : laatsteFout || "Verstuurd. Kijk op je telefoon.";
-  $("m-fout").className = gelukt && !laatsteFout ? "" : "mis";
+  if (gelukt) app?.meldingWerk?.(true);
+  $("m-uitslag").textContent = !gelukt ? "Geen verbinding met de assistent." : app?.meldingWerk ? "De melding komt nu op dit toestel." : "De app toont ze zodra je haar opent, en anders binnen het kwartier.";
 };
 $("open").onclick = () => { $("koppel").hidden = !$("koppel").hidden; if (!$("koppel").hidden) { $("koppel").scrollIntoView({block: "end"}); $("k-link").focus(); } };
 $("bijwerken").onclick = async () => {
@@ -11315,6 +11685,8 @@ function toonCommandos(s) {
 function toonToestelagendas(s) {
   if (!s.toestelagendas) return;
   if (s.app_werk && app?.agendaWerk) app.agendaWerk();
+  const wekken = JSON.stringify([s.taken?.map(t => [t.id, t.klaar, t.titel, t.moment]), s.timers]);
+  if (wekken !== vorigeWekken) { vorigeWekken = wekken; app?.meldingWerk?.(false); }
   const sleutel = JSON.stringify([s.toestelagendas, s.app_werk]);
   if (sleutel === vorigeToestel || document.activeElement?.closest("#ta-lijst")) return;
   vorigeToestel = sleutel;
@@ -11475,7 +11847,7 @@ function toonVertrek(r) {
   if (!document.activeElement?.closest("#r-voor, #r-marge")) { $("r-voor").value = r.voor; $("r-marge").value = r.marge; }
   if (document.activeElement !== $("r-thuis")) $("r-thuis").value = r.thuis || "";
   $("r-aan").checked = r.aan; $("r-sleutel").hidden = r.sleutel;
-  $("r-stand").textContent = !r.aan ? "" : !r.sleutel ? "Er is nog geen sleutel van TomTom." : r.fout || (r.locatie ? `Laatste locatie gekregen om ${r.locatie}.` : "Ik kreeg nog geen locatie. Zet ze aan in de app op je telefoon.");
+  $("r-stand").textContent = !r.aan ? "" : !r.sleutel ? "Er is nog geen sleutel van TomTom." : r.fout || [r.locatie && `Laatste locatie gekregen om ${r.locatie}.`, r.uitleg].filter(Boolean).join(" ");
 }
 for (const id of ["r-aan", "r-voor", "r-marge", "r-thuis"]) $(id).onchange = () => doe("/api/vertrek-instellen", {aan: $("r-aan").checked, voor: +$("r-voor").value, marge: +$("r-marge").value, thuis: $("r-thuis").value});
 $("i-plaats").oninput = () => { $("i-plaats").dataset.vuil = "1"; };

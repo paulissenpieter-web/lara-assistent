@@ -16,3 +16,4 @@ Stand 1.8 (code 9): uitgegeven met server 31. Nieuw: het gezicht op Home beweegt
 Ook nieuw in 1.8: "stop" en "nee" onderbreken terwijl de assistent praat (Trigger.hoorTijdensSpreken). "Stop" sluit het gesprek dan niet meer af. Vraagt server 31.
 Weg in 1.8: bellen met de assistent zelf (belscherm, snelknop, instellingen). Een klant bellen met de stem blijft (Contacten, opdracht "bel").
 Nieuw in 1.9 (code 10): alleen "hallo Aurora" geeft "Ja, ik luister." Geeft Android geen geluid (gedempte microfoon), dan meldt de app dat en herstelt ze bij een tik of als je haar opent.
+Nieuw in 2.0 (code 11): herinneringen en andere meldingen via de app zelf (AppMeldingen, server 32, /api/app-meldingen), en duidelijke uitleg bij de locatie. "Bij gebruik van de app" volstaat nu om te meten terwijl de app openstaat.

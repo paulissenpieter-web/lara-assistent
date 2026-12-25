@@ -80,6 +80,8 @@
         <service android:name=".AgendaTaak" android:exported="false" android:permission="android.permission.BIND_JOB_SERVICE" />
         <receiver android:name=".KlokOntvanger" android:exported="false" />
         <receiver android:name=".VertrekOntvanger" android:exported="false" />
+        <service android:name=".MeldingTaak" android:exported="false" android:permission="android.permission.BIND_JOB_SERVICE" />
+        <receiver android:name=".MeldingOntvanger" android:exported="false" />
         <receiver android:name=".InstallatieOntvanger" android:exported="false" />
     </application>
 </manifest>

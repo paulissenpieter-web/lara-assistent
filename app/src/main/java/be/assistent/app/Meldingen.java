@@ -35,6 +35,21 @@ final class Meldingen {
                 .setVisibility(Notification.VISIBILITY_PRIVATE).setPublicVersion(kort).setContentIntent(tik).setAutoCancel(true));
     }
 
+    static boolean mag(Context c) { return c.getSystemService(NotificationManager.class).areNotificationsEnabled(); }
+
+    /** Een melding van de assistent: id, soort, titel, tekst en naar. Op een vergrendeld scherm staat alleen de titel. */
+    static void app(Context c, org.json.JSONObject m) {
+        String id = m.optString("id"), titel = m.optString("titel"), tekst = m.optString("tekst"), naar = m.optString("naar");
+        Intent open = new Intent(c, HoofdActivity.class).setData(android.net.Uri.parse("melding:" + android.net.Uri.encode(id)));
+        if (naar.matches("[a-z][a-z0-9-]{0,30}")) open.putExtra("naar", naar);
+        PendingIntent tik = PendingIntent.getActivity(c, 50, open, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        String kanaal = "timer".equals(m.optString("soort")) ? App.TIMER : App.HERINNER;
+        Notification kort = new Notification.Builder(c, kanaal).setSmallIcon(R.drawable.melding).setContentTitle(titel).build();
+        c.getSystemService(NotificationManager.class).notify("app:" + id, 1, new Notification.Builder(c, kanaal).setSmallIcon(R.drawable.melding)
+                .setContentTitle(titel).setContentText(tekst).setStyle(new Notification.BigTextStyle().bigText(tekst)).setCategory(Notification.CATEGORY_REMINDER)
+                .setWhen(m.optLong("ms")).setShowWhen(true).setVisibility(Notification.VISIBILITY_PRIVATE).setPublicVersion(kort).setContentIntent(tik).setAutoCancel(true).build());
+    }
+
     /** Een ander scherm openen vraagt een tik als de app niet openstaat. */
     static void open(Context c, String titel, Intent wat) {
         PendingIntent tik = PendingIntent.getActivity(c, 40, wat, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);

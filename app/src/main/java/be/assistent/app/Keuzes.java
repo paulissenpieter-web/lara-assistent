@@ -53,6 +53,8 @@ final class Keuzes {
     void zetVertrek(boolean aan) { p.edit().putBoolean("vertrek", aan).apply(); }
     long vertrekKijk() { return p.getLong("vertrek_kijk", 0); }
     void zetVertrekKijk(long t) { p.edit().putLong("vertrek_kijk", t).apply(); }
+    long vertrekOpen() { return p.getLong("vertrek_open", 0); }
+    void zetVertrekOpen(long t) { p.edit().putLong("vertrek_open", t).apply(); }
     String vertrekGepland() { return p.getString("vertrek_gepland", ""); }
     void zetVertrekGepland(String s) { p.edit().putString("vertrek_gepland", s).apply(); }
     String vertrekStand() { return p.getString("vertrek_stand", ""); }
@@ -65,6 +67,25 @@ final class Keuzes {
         p.edit().putString("vertrek_gezien", String.join(" ", gezien.subList(Math.max(0, gezien.size() - 20), gezien.size()))).apply();
         return true;
     }
+
+    // Herinneringen en andere meldingen van de assistent. Niet op de vaste luisteraar thuis, tenzij je dat zelf kiest.
+    boolean meldingen() { return p.getBoolean("meldingen", !thuis()); }
+    void zetMeldingen(boolean aan) { p.edit().putBoolean("meldingen", aan).apply(); }
+    String meldingenKlaar() { return p.getString("meldingen_klaar", "[]"); }
+    void zetMeldingenKlaar(String s) { p.edit().putString("meldingen_klaar", s).apply(); }
+    boolean meldingenBegonnen() { return p.getBoolean("meldingen_begonnen", false); }
+    void zetMeldingenBegonnen() { p.edit().putBoolean("meldingen_begonnen", true).apply(); }
+    boolean isGetoond(String id) { return List.of(p.getString("meldingen_getoond", "").split("\n")).contains(id); }
+    /** Waar als deze melding nog niet getoond is; onthoudt ze meteen. */
+    boolean nieuweMelding(String id) {
+        if (isGetoond(id)) return false;
+        List<String> al = new ArrayList<>(List.of(p.getString("meldingen_getoond", "").split("\n")));
+        al.add(id);
+        p.edit().putString("meldingen_getoond", String.join("\n", al.subList(Math.max(0, al.size() - 200), al.size()))).commit();
+        return true;
+    }
+    boolean meldingenGevraagd() { return p.getBoolean("meldingen_gevraagd", false); }
+    void zetMeldingenGevraagd() { p.edit().putBoolean("meldingen_gevraagd", true).apply(); }
 
     // Afspraken in de agenda van dit toestel
     boolean agenda() { return p.getBoolean("agenda", false); }

@@ -13,7 +13,7 @@ import java.io.PrintWriter;
 import java.io.StringWriter;
 
 public class App extends Application {
-    static final String LUISTER = "luister", VRAAG = "vraag", UPDATE = "update", VERTREK = "vertrek", TIMER = "timer";
+    static final String LUISTER = "luister", VRAAG = "vraag", UPDATE = "update", VERTREK = "vertrek", TIMER = "timer", HERINNER = "herinner";
     static final int NR_GESPREK = 1, NR_VRAAG = 2, NR_UPDATE = 3, NR_VERTREK = 4, NR_OPEN = 5;
     private static volatile int open;
 
@@ -36,6 +36,7 @@ public class App extends Application {
         m.createNotificationChannel(new NotificationChannel(VRAAG, "Auto en starten", NotificationManager.IMPORTANCE_HIGH));
         m.createNotificationChannel(new NotificationChannel(UPDATE, "Updates", NotificationManager.IMPORTANCE_DEFAULT));
         m.createNotificationChannel(new NotificationChannel(VERTREK, "Op tijd vertrekken", NotificationManager.IMPORTANCE_HIGH));
+        m.createNotificationChannel(new NotificationChannel(HERINNER, "Herinneringen", NotificationManager.IMPORTANCE_HIGH));
         NotificationChannel timer = new NotificationChannel(TIMER, "Timer", NotificationManager.IMPORTANCE_HIGH);
         timer.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM), new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build());
@@ -53,6 +54,7 @@ public class App extends Application {
         UpdateTaak.plan(this);
         Vertrek.herstel(this);
         Klok.herstel(this);
+        AppMeldingen.herstel(this);
         AgendaTaak.plan(this);
     }
 

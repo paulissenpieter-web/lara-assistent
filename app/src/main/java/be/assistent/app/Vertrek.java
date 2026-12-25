@@ -40,6 +40,8 @@ final class Vertrek {
         return magLocatie(c) && c.checkSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION) == PackageManager.PERMISSION_GRANTED;
     }
 
+    static String recht(Context c) { return magAltijd(c) ? "altijd" : magLocatie(c) ? "gebruik" : "nee"; }
+
     /** Alarmen verdwijnen bij een herstart, een update of een gedwongen stop. Daarom zetten we ze bij elke start opnieuw. */
     static void herstel(Context c) {
         Keuzes k = new Keuzes(c);
@@ -105,14 +107,16 @@ final class Vertrek {
         planKijk(c, OPNIEUW);  // gaat er hieronder iets mis, dan proberen we het later vanzelf opnieuw
         String stand;
         try {
-            if (!magAltijd(c)) throw new IOException("de locatie staat niet op \"Altijd toestaan\"");
+            // Met "bij gebruik van de app" kan meten alleen terwijl de app openstaat.
+            boolean magNu = magAltijd(c) || magLocatie(c) && App.zichtbaar();
             Server server = new Server(c);
-            VertrekAntwoord a = server.vertrek(new JSONObject());
+            VertrekAntwoord a = server.vertrek(new JSONObject().put("recht", recht(c)));
             boolean gemeten = true;
-            if (a.aan && a.locatieNodig) {
-                Location l = meet(c);
+            boolean nodig = a.aan && a.locatieNodig;
+            if (nodig) {
+                Location l = magNu ? meet(c) : null;
                 gemeten = l != null;
-                if (l != null) a = server.vertrek(new JSONObject().put("lat", l.getLatitude()).put("lon", l.getLongitude())
+                if (l != null) a = server.vertrek(new JSONObject().put("recht", recht(c)).put("lat", l.getLatitude()).put("lon", l.getLongitude())
                         .put("nauwkeurig", l.hasAccuracy() ? l.getAccuracy() : 1000)
                         .put("tijd", Instant.ofEpochMilli(l.getTime()).atZone(ZoneId.systemDefault()).toOffsetDateTime().toString()));
             }
@@ -123,7 +127,10 @@ final class Vertrek {
                 if (a.gepland != null || gemeten || !a.aan) plan(c, a.gepland);
                 planKijk(c, a.wacht);
             }
-            stand = !a.aan ? "Staat nog uit bij Instellingen van je assistent." : gemeten ? "Gelukt." : "Je locatie was niet te vinden.";
+            stand = !a.aan ? "Staat nog uit bij Instellingen van je assistent." : !magNu ? "Ik mag je locatie nu niet gebruiken. Kies \"Altijd toestaan\"."
+                    : !gemeten ? "Je locatie was niet te vinden. Staat de locatie van je telefoon aan?"
+                    : nodig ? "Gelukt, ik heb je locatie." : "Gelukt. Er komt geen afspraak met een adres aan, dus ik hoefde je locatie niet te meten.";
+            if (a.aan && magNu && !magAltijd(c)) stand += " Let op: ik kijk nu enkel als de app openstaat. Kies \"Altijd toestaan\" om vanzelf gewaarschuwd te worden.";
         } catch (IOException | JSONException e) {
             stand = "Niet gelukt: " + e.getMessage();
         }

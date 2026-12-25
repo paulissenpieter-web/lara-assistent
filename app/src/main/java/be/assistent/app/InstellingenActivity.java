@@ -26,12 +26,12 @@ import java.util.List;
 
 /** Instellingen van dit toestel. Dient ook als eerste scherm en als veilige stand na herhaalde fouten. */
 public class InstellingenActivity extends Activity {
-    private static final int MIC_THUIS = 1, AUTO = 2, ALGEMEEN = 3, LOCATIE = 4, ALTIJD = 5, AGENDA = 6, CONTACTEN = 7;
+    private static final int MIC_THUIS = 1, AUTO = 2, ALGEMEEN = 3, LOCATIE = 4, ALTIJD = 5, AGENDA = 6, CONTACTEN = 7, MELDINGEN = 8;
     private Keuzes k;
     private Spreker spreker;
     private EditText adres1, adres2, trigger, trigger2;
     private TextView updateStand, vertrekStand, agendaStand;
-    private Button auto;
+    private Button auto, altijd;
     private Switch thuis, vertrek, agenda, contacten, berichten;
 
     @Override protected void onCreate(Bundle b) {
@@ -92,10 +92,18 @@ public class InstellingenActivity extends Activity {
         Scherm.tekst(l, "Zodra je telefoon met je auto verbindt, krijg je een melding. Eén tik en ik luister tot je uitstapt.", 14);
         Scherm.knop(l, "Nu luisteren naar de triggerwoorden", () -> { if (magMic()) GesprekDienst.start(this, GesprekDienst.LUISTER); else vraagMic(ALGEMEEN); });
 
+        Scherm.kop(l, "Meldingen");
+        schakel(l, "Meldingen op dit toestel", k.meldingen(), aan -> {
+            AppMeldingen.zetAan(this, aan);
+            if (aan && !Meldingen.mag(this)) requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, MELDINGEN);
+        });
+        Scherm.tekst(l, "Herinneringen aan taken en timers die je op je pc zette. Ze komen rechtstreeks van je assistent, zonder andere dienst. De app kijkt om het kwartier en telkens als je haar opent. Wat al klaarstaat, komt ook zonder verbinding op tijd.", 14);
+
         Scherm.kop(l, "Op tijd vertrekken");
         vertrek = schakel(l, "Waarschuw me op dit toestel", k.vertrek(), aan -> { if (!aan) { Vertrek.zetAan(this, false); toonVertrek(); } else if (!k.vertrek()) vraagLocatie(); });
         Scherm.tekst(l, "Voor de telefoon die je bij je hebt. De app meet af en toe je locatie, alleen als er een afspraak met een adres aankomt. Je assistent vraagt daarmee de rijtijd aan een routedienst. Zet het ook aan bij Instellingen van je assistent zelf.", 14);
         vertrekStand = Scherm.tekst(l, k.vertrekStand(), 14);
+        altijd = Scherm.knop(l, "Locatie altijd toestaan", this::vraagLocatie);
 
         Scherm.kop(l, "Afspraken");
         agenda = schakel(l, "Afspraken in mijn agenda zetten", Agenda.aan(this), aan -> {
@@ -231,7 +239,11 @@ public class InstellingenActivity extends Activity {
 
     // --- Op tijd vertrekken ---
 
-    private void toonVertrek() { if (vertrekStand != null) vertrekStand.setText(k.vertrekStand()); }
+    private void toonVertrek() {
+        if (vertrekStand == null) return;
+        vertrekStand.setText(k.vertrekStand());
+        altijd.setVisibility(k.vertrek() && !Vertrek.magAltijd(this) ? android.view.View.VISIBLE : android.view.View.GONE);
+    }
 
     /** Android vraagt dit in twee stappen: eerst de locatie, daarna apart "Altijd toestaan". */
     private void vraagLocatie() {
@@ -240,12 +252,19 @@ public class InstellingenActivity extends Activity {
         } else if (!Vertrek.magAltijd(this)) {
             new AlertDialog.Builder(this).setMessage("Kies in het volgende scherm \"Altijd toestaan\". Anders kan ik je locatie niet meten als de app dicht is.")
                     .setPositiveButton("Verder", (d, w) -> requestPermissions(new String[]{Manifest.permission.ACCESS_BACKGROUND_LOCATION}, ALTIJD))
-                    .setOnCancelListener(d -> vertrek.setChecked(false)).show();
+                    .setOnCancelListener(d -> naAltijd()).show();
         } else {
             Vertrek.zetAan(this, true);
             toonVertrek();
             if (!getSystemService(NotificationManager.class).areNotificationsEnabled()) toon("Zet ook de meldingen van deze app aan, anders zie je de waarschuwing niet.");
         }
+    }
+
+    /** Zonder "Altijd toestaan" kijkt de app enkel als je haar opent. Dat zeggen we, en de schakelaar blijft aan. */
+    private void naAltijd() {
+        if (!k.vertrek()) Vertrek.zetAan(this, true); else VertrekTaak.start(this);
+        toonVertrek();
+        if (!Vertrek.magAltijd(this)) toon("Ik kijk nu enkel als de app openstaat. Voor waarschuwingen vanzelf is \"Altijd toestaan\" nodig.");
     }
 
     // --- Afspraken ---
@@ -303,8 +322,11 @@ public class InstellingenActivity extends Activity {
     @Override public void onRequestPermissionsResult(int nr, String[] w, int[] u) {
         super.onRequestPermissionsResult(nr, w, u);
         if (nr == LOCATIE || nr == ALTIJD) {
-            if (nr == LOCATIE ? Vertrek.magLocatie(this) : Vertrek.magAltijd(this)) vraagLocatie();
-            else { vertrek.setChecked(false); toon(nr == LOCATIE ? "Zonder je exacte locatie kan ik je niet waarschuwen." : "Dit werkt alleen met \"Altijd toestaan\"."); }
+            if (nr == ALTIJD) naAltijd();
+            else if (Vertrek.magLocatie(this)) vraagLocatie();
+            else { vertrek.setChecked(false); toon("Zonder je exacte locatie kan ik je niet waarschuwen."); }
+        } else if (nr == MELDINGEN) {
+            if (!Meldingen.mag(this)) toon("Sta de meldingen van deze app toe in Android, anders zie je niets.");
         } else if (nr == AGENDA) {
             if (Agenda.mag(this)) zetAgenda(true);
             else { agenda.setChecked(false); toon("Zonder die toestemming kan ik niets in je agenda zetten."); }
