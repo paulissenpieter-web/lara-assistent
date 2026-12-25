@@ -43,8 +43,8 @@ public class App extends Application {
         timer.enableVibration(true);
         m.createNotificationChannel(timer);
         registerActivityLifecycleCallbacks(new ActivityLifecycleCallbacks() {
-            @Override public void onActivityStarted(Activity a) { open++; }
-            @Override public void onActivityStopped(Activity a) { open--; }
+            @Override public void onActivityStarted(Activity a) { if (a instanceof HologramActivity) return; open++; Hologram.verberg(); }
+            @Override public void onActivityStopped(Activity a) { if (!(a instanceof HologramActivity)) open--; }
             @Override public void onActivityCreated(Activity a, Bundle b) {}
             @Override public void onActivityResumed(Activity a) {}
             @Override public void onActivityPaused(Activity a) {}

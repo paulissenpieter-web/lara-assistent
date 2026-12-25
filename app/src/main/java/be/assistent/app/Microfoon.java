@@ -16,6 +16,9 @@ final class Microfoon implements Opname.Bron {
     static final double MS = STUK * 1000.0 / Wav.HZ;
     private static final short[] EINDE = new short[0];
 
+    /** Hoe luid het nu is, voor het beeld dat meeluistert. */
+    static volatile double luid;
+
     private final AudioRecord rec;
     private final AcousticEchoCanceler echo;
     private final NoiseSuppressor ruis;
@@ -55,9 +58,11 @@ final class Microfoon implements Opname.Bron {
                 if (k <= 0) { open = false; break; }
                 n += k;
             }
+            if (n == STUK) luid = Stem.niveau(s, n);
             if (n == STUK) while (!rij.offer(s)) rij.poll();  // te traag verwerkt: het oudste weg
         }
         while (!rij.offer(EINDE)) rij.poll();
+        luid = 0;
         ruimOp();
     }
 

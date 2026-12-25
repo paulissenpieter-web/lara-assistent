@@ -37,6 +37,8 @@ public class GesprekDienst extends Service {
     private static final int GROET_NA = 1500;  // milliseconden stilte na de piep
     private static final int VOORAF = 40;  // stukjes van 32 ms, samen 1,3 seconde
 
+    private static final String LUISTERT = "Ik luister", SCHRIJFT = "Ik schrijf op wat je zei…", DENKT = "Ik denk na…";
+
     private static volatile GesprekDienst huidig;
     /** De pagina gebruikt zelf even de microfoon. */
     static volatile boolean pauze;
@@ -89,9 +91,9 @@ public class GesprekDienst extends Service {
         spreker = new Spreker(this);
         // Staat de pagina open, dan beweegt het gezicht op Home ook mee met "Hallo Aurora".
         spreker.volger = new Spreker.Volger() {
-            @Override public void zin(String t) { Spreker.Volger v = meekijker; if (v != null) v.zin(t); }
-            @Override public void woord(int plaats) { Spreker.Volger v = meekijker; if (v != null) v.woord(plaats); }
-            @Override public void stil() { Spreker.Volger v = meekijker; if (v != null) v.stil(); }
+            @Override public void zin(String t) { Spreker.Volger v = meekijker; if (v != null) v.zin(t); Hologram.VOLGER.zin(t); }
+            @Override public void woord(int plaats) { Spreker.Volger v = meekijker; if (v != null) v.woord(plaats); Hologram.VOLGER.woord(plaats); }
+            @Override public void stil() { Spreker.Volger v = meekijker; if (v != null) v.stil(); Hologram.VOLGER.stil(); }
         };
         audio = getSystemService(AudioManager.class);
         wakker = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "assistent:gesprek");
@@ -211,6 +213,7 @@ public class GesprekDienst extends Service {
 
     private void naTrigger(Microfoon mic, Stem stem, Trigger trigger, List<short[]> uiting) throws InterruptedException {
         vraagFocus();
+        if (!auto) Hologram.begin(this);  // tijdens de rit leidt ze af en staat ze voor de navigatie
         try {
             server.maakSpraakKlaar();
             List<short[]> opname = null;
@@ -227,7 +230,7 @@ public class GesprekDienst extends Service {
                 // Neem verder op, vanaf het triggerwoord. Wat ervoor gezegd werd, hoort er niet bij.
                 int vanaf = uiting.size() - (int) Math.ceil((na + trigger.duur() + 200) / Microfoon.MS);
                 List<short[]> begin = new ArrayList<>(uiting.subList(Math.max(0, vanaf), uiting.size()));
-                zet("Ik luister");
+                zet(LUISTERT);
                 opname = Opname.neem(mic, stem, begin, 6000, Opname.STILTE, () -> luister && !weg, () -> false, null, vroeg());
                 if (opname == null) return;
             }
@@ -237,7 +240,7 @@ public class GesprekDienst extends Service {
                     groet = false;
                     piep(ToneGenerator.TONE_PROP_ACK);
                     mic.leeg();
-                    zet("Ik luister");
+                    zet(LUISTERT);
                     // Praat je na de piep meteen verder, dan zwijgt ze.
                     opname = Opname.neem(mic, stem, null, GROET_NA, Opname.STILTE, () -> luister && !weg, () -> false, null, vroeg());
                     if (opname == null) groet(mic);
@@ -246,7 +249,7 @@ public class GesprekDienst extends Service {
                 if (opname == null) {
                     piep(ToneGenerator.TONE_PROP_ACK);
                     mic.leeg();
-                    zet("Ik luister");
+                    zet(LUISTERT);
                     opname = Opname.neem(mic, stem, null, wachtOpVerslag() ? 15_000 : 6000, wachtOpVerslag() ? Opname.STILTE_VERSLAG : Opname.STILTE, () -> luister && !weg, () -> false, null, vroeg());
                     if (opname == null) { piep(ToneGenerator.TONE_PROP_NACK); return; }
                 }
@@ -257,11 +260,12 @@ public class GesprekDienst extends Service {
                 if (alleenNaam) { alleenNaam = false; groet(mic); }
                 opname = null;
                 if (nee != null) {  // "nee, karnemelk" terwijl ze praatte: dat is je volgende zin
-                    zet("Ik luister");
+                    zet(LUISTERT);
                     opname = Opname.neem(mic, stem, nee, 6000, 900, () -> luister && !weg, () -> false, null, vroeg());
                 }
             }
         } finally {
+            Hologram.einde();
             gezegd = "";
             spreker.stop();
             laatFocus();
@@ -286,7 +290,7 @@ public class GesprekDienst extends Service {
     private List<short[]> beurt(Microfoon mic, Stem stem, List<short[]> opname, Trigger trigger, boolean metTrigger) throws InterruptedException {
         long woord = System.nanoTime() - (long) (stem.stilMs() * 1e6);  // toen klonk het laatste woord
         try {
-            zet("Ik schrijf op wat je zei…");
+            zet(SCHRIJFT);
             gezegd = "…";
             VroegVerstaan v = vroeg;
             vroeg = null;
@@ -307,7 +311,7 @@ public class GesprekDienst extends Service {
                 einde = true;
                 return null;
             }
-            zet("Ik denk na…");
+            zet(DENKT);
             String nummer = UUID.randomUUID().toString(), met = wie;
             Future<Server.Antwoord> vraag = pool.submit(() -> metOpdracht(metAgenda(server.zeg(tekst, nummer, met))));
             Stroom stroom = new Stroom();
@@ -556,6 +560,8 @@ public class GesprekDienst extends Service {
 
     private void zet(String t) {
         toestand = t;
+        if (t.equals(LUISTERT)) Hologram.fase("luister");
+        else if (t.equals(SCHRIJFT) || t.equals(DENKT)) Hologram.fase("denk");
         getSystemService(NotificationManager.class).notify(App.NR_GESPREK, melding(t));
     }
 

@@ -112,6 +112,17 @@ final class Keuzes {
     boolean berichten() { return p.getBoolean("berichten", false); }
     void zetBerichten(boolean aan) { p.edit().putBoolean("berichten", aan).apply(); }
 
+    // Haar tonen als je haar roept en de app niet openstaat. Vraagt "Weergeven over andere apps".
+    boolean hologram() { return p.getBoolean("hologram", true); }
+    void zetHologram(boolean aan) { p.edit().putBoolean("hologram", aan).apply(); }
+    boolean hologramDonker() { return p.getBoolean("hologram_donker", true); }
+    void zetHologramDonker(boolean aan) { p.edit().putBoolean("hologram_donker", aan).apply(); }
+    boolean hologramGevraagd() { return p.getBoolean("hologram_gevraagd", false); }
+    void zetHologramGevraagd() { p.edit().putBoolean("hologram_gevraagd", true).apply(); }
+    /** De tekenstijl van Home. Strip en kat hebben nog geen armen, dan wordt het Tekenfilm. */
+    String gezicht() { return "aquarel".equals(p.getString("gezicht", "")) ? "aquarel" : "tekenfilm"; }
+    void zetGezicht(String s) { p.edit().putString("gezicht", s).apply(); }
+
     boolean zelfBijwerken() { return p.getBoolean("bijwerken", true); }
     void zetZelfBijwerken(boolean aan) { p.edit().putBoolean("bijwerken", aan).apply(); }
     String updateStand() { return p.getString("update_stand", ""); }

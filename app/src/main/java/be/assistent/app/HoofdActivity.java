@@ -104,7 +104,7 @@ public class HoofdActivity extends Activity {
             if (r.isForMainFrame()) { mislukt = true; toonFout("De verbinding met je assistent viel weg."); }
         }
         @Override public void onPageFinished(WebView w, String link) {
-            if (!mislukt && vertrouwd) { melding.setVisibility(View.GONE); web.setVisibility(View.VISIBLE); }
+            if (!mislukt && vertrouwd) { melding.setVisibility(View.GONE); web.setVisibility(View.VISIBLE); leesGezicht(); }
         }
         @Override public boolean onRenderProcessGone(WebView w, android.webkit.RenderProcessGoneDetail d) {
             // Android ruimde de pagina op, bv. door weinig geheugen. Een keer vanzelf herstellen; daarna niet blijven herhalen.
@@ -150,13 +150,29 @@ public class HoofdActivity extends Activity {
         if (k.meldingen() && !Meldingen.mag(this) && !k.meldingenGevraagd()) {
             k.zetMeldingenGevraagd();
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, VRAAG_MELDINGEN);
-        }
+        } else vraagHologram(k);
         // Thuisluisteraar: nu is de app zichtbaar, dus mag de microfoon aan.
         if (k.thuis() && (!GesprekDienst.luistert() || GesprekDienst.isDoof()) && magOpnemen()) GesprekDienst.start(this, GesprekDienst.LUISTER);
     }
 
-    @Override protected void onPause() { super.onPause(); CookieManager.getInstance().flush(); }
+    @Override protected void onPause() { super.onPause(); if (vertrouwd && !mislukt) leesGezicht(); CookieManager.getInstance().flush(); }
     @Override protected void onStop() { super.onStop(); if (brug != null) { brug.kijkMee(false); brug.stopAlles(); } }
+
+    /** Welke tekenstijl je op Home koos, zodat ze er boven andere apps hetzelfde uitziet. */
+    private void leesGezicht() {
+        web.evaluateJavascript("localStorage.getItem('gezicht')", s -> { if (s != null && s.matches("\"[a-z]{2,20}\"")) new Keuzes(this).zetGezicht(s.substring(1, s.length() - 1)); });
+    }
+
+    /** Eén keer, zodra de app haar gewone werk kan doen. Later kan het nog bij Instellingen van de app. */
+    private void vraagHologram(Keuzes k) {
+        if (k.hologramGevraagd() || !magOpnemen() || !(k.hologram() || k.hologramDonker())) return;
+        k.zetHologramGevraagd();
+        if (Hologram.mag(this)) return;
+        new android.app.AlertDialog.Builder(this).setTitle("Mag " + k.naam(Keuzes.AURORA) + " in beeld komen?")
+                .setMessage("Als je haar roept, kan ze verschijnen boven de app die openstaat, en je scherm laten oplichten als het uit is. Zet in het volgende scherm \"Weergeven over andere apps\" aan voor Assistent.")
+                .setPositiveButton("Verder", (d, w) -> startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()))))
+                .setNegativeButton("Niet nu", null).show();
+    }
 
     private void laad() {
         if (zoekt) return;

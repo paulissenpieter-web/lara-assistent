@@ -13,7 +13,7 @@
     <!-- Zichzelf bijwerken. -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" />
-    <!-- Alleen voor de vaste luisteraar thuis: na een herstart of update zelf weer openen. -->
+    <!-- Haar tonen boven andere apps als je haar roept, en de vaste luisteraar thuis na een herstart zelf weer openen. -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <!-- Op tijd vertrekken: af en toe een losse meting, alleen als je het aanzet. -->
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
@@ -55,6 +55,10 @@
             <meta-data android:name="android.app.shortcuts" android:resource="@xml/snel" />
         </activity>
         <activity android:name=".InstellingenActivity" android:exported="false" android:windowSoftInputMode="adjustResize" />
+
+        <activity android:name=".HologramActivity" android:exported="false" android:theme="@style/Hologram" android:label="@string/hologram_naam"
+            android:taskAffinity="be.assistent.app.hologram" android:excludeFromRecents="true" android:launchMode="singleInstance"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|uiMode" />
 
         <service android:name=".GesprekDienst" android:exported="false" android:foregroundServiceType="microphone" />
         <!-- WhatsApp en sms voorlezen, alleen als je het aanzet en Android er toestemming voor geeft. -->

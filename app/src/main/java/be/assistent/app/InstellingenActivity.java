@@ -32,7 +32,8 @@ public class InstellingenActivity extends Activity {
     private EditText adres1, adres2, trigger, trigger2;
     private TextView updateStand, vertrekStand, agendaStand;
     private Button auto, altijd;
-    private Switch thuis, vertrek, agenda, contacten, berichten;
+    private Switch thuis, vertrek, agenda, contacten, berichten, beeld, donker;
+    private int naarBeeld;  // welke schakelaar op de toestemming wacht: 1 of 2
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -86,6 +87,12 @@ public class InstellingenActivity extends Activity {
                 startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()))));
         Scherm.tekst(l, "Zet daar \"Weergeven over andere apps\" aan. Anders krijg je een melding waar je op moet tikken.", 14);
 
+        Scherm.kop(l, aurora + " in beeld");
+        beeld = schakel(l, "Toon haar boven andere apps", k.hologram() && Hologram.mag(this), aan -> { k.zetHologram(aan); if (aan) vraagBeeld(1); });
+        donker = schakel(l, "Laat het scherm oplichten als het uit is", k.hologramDonker() && Hologram.mag(this), aan -> { k.zetHologramDonker(aan); if (aan) vraagBeeld(2); });
+        Scherm.tekst(l, "Je ziet haar als je een triggerwoord zegt en deze app niet openstaat. Tik op haar om haar te verbergen; het gesprek gaat dan gewoon verder. Haar antwoord hoor je, maar het staat nooit op het scherm. In de auto blijft ze uit beeld. Android vraagt hiervoor \"Weergeven over andere apps\". Daardoor kan ze ook de navigatie openen zonder dat je op een melding tikt.", 14);
+        Scherm.knop(l, "Lukt het aanzetten niet?", () -> beperkt("Toon haar boven andere apps"));
+
         Scherm.kop(l, "Auto");
         auto = Scherm.knop(l, "", this::kiesAuto);
         toonAuto();
@@ -129,10 +136,7 @@ public class InstellingenActivity extends Activity {
             else vraagBerichten();
         });
         Scherm.tekst(l, "Zeg \"lees mijn berichten voor\" of \"lees de berichten van\" met een naam. Ik lees dan de nieuwe WhatsApp-berichten en sms'en van de laatste dag. Android geeft de app daarvoor toegang tot al je meldingen; ze gebruikt alleen WhatsApp en sms. Je berichten blijven op deze telefoon en worden niet bewaard.", 14);
-        Scherm.knop(l, "Lukt het aanzetten niet?", () -> new AlertDialog.Builder(this)
-                .setMessage("Is de schakelaar in Android grijs, of staat er \"Beperkte instelling\"? Open dan de app-info, tik rechtsboven op de drie puntjes en kies \"Beperkte instellingen toestaan\". Zet daarna \"Berichten voorlezen\" opnieuw aan.")
-                .setPositiveButton("Open app-info", (d, w) -> startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName()))))
-                .setNegativeButton("Sluiten", null).show());
+        Scherm.knop(l, "Lukt het aanzetten niet?", () -> beperkt("Berichten voorlezen"));
 
         Scherm.kop(l, "Updates");
         Scherm.tekst(l, "Versie " + BuildConfig.VERSION_NAME, 16);
@@ -148,6 +152,20 @@ public class InstellingenActivity extends Activity {
             new Thread(() -> { String s = Bijwerker.kijk(getApplicationContext(), true); runOnUiThread(() -> updateStand.setText(s)); }).start();
         });
         Scherm.knop(l, "Terug naar je assistent", this::finish);
+    }
+
+    /** Android houdt sommige toestemmingen tegen voor apps die niet uit de Play Store komen. */
+    private void beperkt(String schakelaar) {
+        new AlertDialog.Builder(this)
+                .setMessage("Is de schakelaar in Android grijs, of staat er \"Beperkte instelling\"? Open dan de app-info, tik rechtsboven op de drie puntjes en kies \"Beperkte instellingen toestaan\". Zet daarna \"" + schakelaar + "\" opnieuw aan.")
+                .setPositiveButton("Open app-info", (d, w) -> startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName()))))
+                .setNegativeButton("Sluiten", null).show();
+    }
+
+    private void vraagBeeld(int nr) {
+        if (Hologram.mag(this)) return;
+        naarBeeld = nr;
+        startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName())));
     }
 
     private EditText invoer(LinearLayout l, String hint, String waarde, boolean adres) {
@@ -302,6 +320,11 @@ public class InstellingenActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         toonVertrek();
+        if (naarBeeld > 0) {
+            int nr = naarBeeld;
+            naarBeeld = 0;
+            if (!Hologram.mag(this)) { (nr == 1 ? beeld : donker).setChecked(false); toon("Zonder die toestemming kan ik niet boven andere apps verschijnen."); }
+        }
         if (berichten == null || !k.berichten()) return;
         if (Berichten.mag(this)) { berichten.setChecked(true); Berichten.zetAan(this, true); }
         else berichten.setChecked(false);

@@ -4,6 +4,13 @@
     <string name="app_naam">Assistent</string>
     <string name="berichten_naam">Berichten voorlezen</string>
     <string name="snel_verslag">Nieuw verslag</string>
+    <string name="hologram_naam">In beeld</string>
+    <style name="Hologram" parent="@android:style/Theme.DeviceDefault.NoActionBar">
+        <item name="android:windowBackground">@color/hologram_achter</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:windowAnimationStyle">@null</item>
+    </style>
     <style name="Thema" parent="@android:style/Theme.DeviceDefault.DayNight">
         <item name="android:windowActionBar">false</item>
         <item name="android:windowLightStatusBar">@bool/licht</item>

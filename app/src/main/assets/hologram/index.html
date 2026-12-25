@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="nl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Hologram</title>
+<style>
+*{box-sizing:border-box}html,body{margin:0;height:100%;overflow:hidden;background:transparent;font:500 17px/1.3 Roboto,sans-serif}
+#fig{position:absolute;inset:18px 0 18px;transform:translateY(40px) scale(.94);opacity:0;transition:transform .45s cubic-bezier(.2,.8,.3,1),opacity .35s;mask-image:linear-gradient(#000 82%,transparent 99%)}
+#gloed{position:absolute;left:4%;right:4%;bottom:0;height:62%;background:radial-gradient(closest-side at 50% 72%,#6fcbb68c,#6fcbb600);opacity:0;transition:opacity .4s}
+.er #fig{transform:none;opacity:1}.er #gloed{opacity:1}
+canvas{position:absolute;inset:0;width:100%;height:100%}
+#golf{position:absolute;left:0;right:0;bottom:80px;height:90px;display:flex;gap:7px;align-items:center;justify-content:center}
+#golf i{width:8px;height:80px;border-radius:4px;background:#6fcbb6;transform:scaleY(.1)}
+#wat{position:absolute;left:50%;bottom:8px;transform:translateX(-50%);padding:7px 16px;border-radius:18px;background:#0c2f29eb;color:#fff;white-space:nowrap;opacity:0;transition:opacity .3s}.er #wat{opacity:1}#wat:empty{display:none}
+[hidden]{display:none!important}
+@media(prefers-reduced-motion:reduce){#fig,#gloed,#wat{transition:none}}
+</style></head><body>
+<div id="gloed"></div><div id="fig"></div><div id="golf" hidden></div><div id="wat" role="status"></div>
+<script type="module">
+// Lara boven andere apps. De app stuurt met window.holo; luid() en stijl() komen van de app.
+import {Plaat} from "./plaat.js";
+import {Spraak} from "./spraak.js";
+import {Armen} from "./armen.js";
+const $ = i => document.getElementById(i), kalm = matchMedia("(prefers-reduced-motion: reduce)"), stem = new Spraak();
+const WAT = {luister: "Ik luister", denk: "Even denken…", spreek: "", groet: "Ik luister"};
+let plaat = null, armen = null, fase = "luister", gewenst = "luister", zwaait = false, t = 0, luid = 0, stilte = 0, knik = -9, volgendeKnik = 9, traag = 0, vorige = 0, loopt = false;
+for (let i = 0; i < 15; i++) $("golf").append(document.createElement("i"));
+
+function toon(f) { fase = f; $("wat").textContent = WAT[f] ?? ""; if (f === "luister") { stilte = 0; volgendeKnik = t + 3; } }
+function zet(f) { if (!(f in WAT)) return; gewenst = f; if (!zwaait || f !== "luister") { zwaait = false; toon(f); } }
+window.holo = {
+  fase: zet,
+  zin(tekst) { zet("spreek"); stem.zeg(tekst); stem.nu.stem = true; },
+  woord(plaats) { stem.woord(plaats); },
+  stil() { stem.klaar(); },
+  weg() { document.body.classList.remove("er"); },
+  // De app zet het tekenen stil zodra ze niet in beeld is.
+  loop(aan) { if (aan && !loopt) { loopt = true; vorige = performance.now(); requestAnimationFrame(lus); } else if (!aan) loopt = false; },
+};
+
+const gemikt = {h: [0, 0, 0], l: 0, w: 0};
+function stap(dt) {
+  t += dt; const s = stem.stap(dt), nu = fase === "luister" ? Math.min(1, app.luid() * 9) : 0; luid += (nu - luid) * .3;
+  if (!plaat) return;
+  const L = plaat.leven, r = kalm.matches ? .25 : 1;
+  if (fase === "luister") {
+    // Zwijg je even, dan knikt ze.
+    if (nu > .22) stilte = 0; else { const was = stilte; stilte += dt; if (was < .55 && stilte >= .55 && t > 2) volgendeKnik = t; }
+    if (t >= volgendeKnik) { knik = t; volgendeKnik = t + 5; }
+    L.oogdoel = [.05 * Math.sin(t), 0]; L.sprong = t + 99 + L.t; plaat.kijk = [0, 0];
+    gemikt.h = [.05, .03, .085 + .02 * Math.sin(t * .7)]; gemikt.l = .045 + .01 * Math.sin(t * .9); gemikt.w = .35 + .8 * luid;
+  } else {
+    if (L.sprong > L.t + 50) L.sprong = L.t; plaat.kijk = fase === "denk" ? [.6, -.8] : [0, 0];
+    gemikt.h = fase === "denk" ? [.03, -.045, -.06] : fase === "groet" ? [0, 0, -.05] : [0, 0, .025 * Math.sin(t * 1.3) * s.praat]; gemikt.l = fase === "spreek" ? .015 : 0; gemikt.w = fase === "denk" ? .55 : fase === "groet" ? .6 : 0;
+  }
+  const f = 1 - Math.exp(-dt * 4.5), k = t - knik, b = k < .9 ? Math.sin(k / .9 * Math.PI * 2) * .085 * (1 - k) : 0;
+  plaat.h0 = (plaat.h0 || [0, 0, 0]).map((v, i) => v + (gemikt.h[i] * r - v) * f); plaat.hoofd = [plaat.h0[0], plaat.h0[1] + b * r, plaat.h0[2]];
+  plaat.leun += (gemikt.l * r - plaat.leun) * f; plaat.wenk += (gemikt.w - plaat.wenk) * f;
+  L.stap(dt, {...s, rustig: kalm.matches}); armen.stap(dt, kalm.matches && fase !== "luister" ? "rust" : fase, s);
+}
+function lus(nu) {
+  if (!loopt) return; requestAnimationFrame(lus);
+  let dt = Math.min(.15, (nu - vorige) / 1000); if (dt < .022) return; vorige = nu;
+  traag += (dt - traag) * .05; if (armen && traag > .055 && armen.fijn > .5) { armen.fijn -= .15; traag = .03; }
+  for (; dt > 0; dt -= .034) stap(Math.min(dt, .034));
+  if (plaat) { plaat.teken(); if (plaat.schaal) armen.teken(plaat.schaal, plaat.leven.adem * 2.4); }
+  else [...$("golf").children].forEach((e, i) => e.style.transform = `scaleY(${.1 + (fase === "spreek" ? stem.praat * .7 : fase === "denk" ? .15 : luid) * Math.abs(Math.sin(t * 5 + i * .9)) * (1 - Math.abs(i - 7) / 10)})`);
+}
+async function begin() {
+  try {
+    const naam = app.stijl(), doeken = [0, 1].map(() => $("fig").appendChild(document.createElement("canvas")));
+    const p = new Plaat(doeken[0], naam, `./${naam}.webp`), a = new Armen(doeken[1], naam, `./${naam}.webp`); await Promise.all([p.laden, a.laden]); plaat = p; armen = a;
+  } catch (e) { $("fig").hidden = true; $("golf").hidden = false; }  // geen 3D op dit toestel: een geluidsgolf
+  zwaait = true; toon("groet"); app.klaar(); holo.loop(true);
+  requestAnimationFrame(() => document.body.classList.add("er"));
+  setTimeout(() => { if (zwaait) { zwaait = false; toon(gewenst); } }, 1600);
+}
+begin();
+</script></body></html>
