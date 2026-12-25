@@ -73,7 +73,7 @@ from zoneinfo import ZoneInfo
 
 # ---------------------------------------------------------------- 1. Instellingen
 
-UITGAVE = 46  # het updateprogramma leest deze regel
+UITGAVE = 47  # het updateprogramma leest deze regel
 MAP = Path(__file__).resolve().parent
 DATABASE = Path(os.environ.get("ASSISTENT_DB", MAP / "assistent.db"))
 CLOUD_BESTAND = Path(os.environ.get("ASSISTENT_CLOUD", MAP / "cloud.json"))
@@ -4464,7 +4464,7 @@ def ontleed_web(inhoud, aantal):
     return antwoord, [n for n in dict.fromkeys(gegevens.get("bronnen") or []) if isinstance(n, int) and 1 <= n <= aantal]
 
 
-def vat_samen(vraag, stukjes, modus="barbara"):
+def vat_samen(vraag, stukjes, modus="barbara", plaats=""):
     """Laat Groq de stukjes samenvatten, of anders het model op de telefoon. Geeft (antwoord, nummers van de bronnen, wie).
     Zocht Aurora, dan blijft het altijd op de telefoon."""
     if modus == "aurora":
@@ -4474,7 +4474,9 @@ def vat_samen(vraag, stukjes, modus="barbara"):
                         for i, s in enumerate(stukjes, 1))
     berichten = [{"role": "system", "content": SYSTEEM_WEBANTWOORD},
                  {"role": "user", "content": f"Nu is het {DAGEN[nu.weekday()]} {nu.day} {MAANDEN[nu.month - 1]} {nu.year}, {nu:%H:%M}.\n\n"
-                                             f"<stukjes>\n{tekst}\n</stukjes>\n\nVraag: {vraag}"}]
+                                             f"<stukjes>\n{tekst}\n</stukjes>\n\n"
+                                             + (f"De vraag gaat over {plaats}. Gebruik geen gegevens van een andere plaats. Staat er niets over {plaats}, zeg dat dan.\n" if plaats else "")
+                                             + f"Vraag: {vraag}"}]
     cloud = lees_cloud()
     if cloud and modus != "aurora" and not waarom_niet_cloud(cloud, vraag):
         euro, gelukt = kosten(cloud, 8000, MAX_CLOUD_UIT), 0
@@ -4497,12 +4499,205 @@ def vat_samen(vraag, stukjes, modus="barbara"):
         raise AIFout("Ik vond wel iets, maar kon het niet samenvatten. Probeer het opnieuw.") from fout
 
 
+# --- Het weer ---
+# Een zoekmachine geeft vaak een weerpagina van een andere gemeente. Daarom komt het weer rechtstreeks van Open-Meteo
+# (open-meteo.com, gratis voor eigen gebruik, gegevens CC-BY 4.0). Alleen de plaatsnaam gaat naar buiten. Er komt
+# geen AI aan te pas, dus de cijfers en de plaats kloppen altijd met wat Open-Meteo gaf.
+
+WEER_URL = os.environ.get("ASSISTENT_WEERURL", "https://api.open-meteo.com/v1/forecast")
+WEERPLAATS_URL = os.environ.get("ASSISTENT_WEERPLAATSURL", "https://geocoding-api.open-meteo.com/v1/search")
+WEER_VOORUIT = 15  # dagen
+_WEERDAG = rf"(?:vandaag|nu|straks|van(?:avond|nacht|middag|namiddag|morgen|ochtend)|morgen\w*|overmorgen\w*|weekend|week|dagen|(?:{'|'.join(DAGEN)})\w*)"
+WEER_PAST = re.compile(rf"(?i)\bweers?(?:bericht|voorspelling|verwachting)\b"
+                       rf"|\b(?:het|voor|mooi|slecht|goed|welk|wat) weer(?=\W*$|\W+(?:er|in|te|op|aan|bij|rond|voor|van|wordt|worden|is|zijn|doet|gaat|zal|zou|buiten|dit|deze|volgende?|komende?|de|het|{_WEERDAG})\b)"
+                       rf"|^\W*weer (?:in|te|voor|{_WEERDAG}|[A-ZÀ-Ý])"
+                       r"|\bparaplu\b|\b(?:regent|sneeuwt|onweert|vriest|waait) het\b|\bhet\b.*\b(?:regenen|sneeuwen|onweren|vriezen|waaien|opklaren)\b"
+                       r"|\bhoe (?:warm|koud) (?:is|wordt|gaat|zal) het\b|\bhoeveel graden (?:is|wordt|gaat|zal) het\b"
+                       rf"|\b(?:temperatuur|regen|sneeuw|onweer|zonnig|wind)\b.*\b{_WEERDAG}\b|\b{_WEERDAG}\b.*\b(?:temperatuur|regen|sneeuw|onweer|zonnig|wind)\b")
+WEER_NIET = re.compile(r"(?i)\b(?:open|dicht|gesloten|toe|sluit\w*|opent|gisteren|eergisteren|vorige?|afgelopen|geleden|waarom|hoe komt|was|waren|viel|wie|tv|televisie|regen(?:jas|broek|ton|pak|worm)\w*|kook\w*|oven|zeewater|nieuws)\b")
+WEERSOORT = {0: "helder", 1: "overwegend helder", 2: "half bewolkt", 3: "bewolkt", 45: "mistig", 48: "mistig met rijm", 51: "lichte motregen", 53: "motregen", 55: "dichte motregen",
+             56: "aanvriezende motregen", 57: "aanvriezende motregen", 61: "lichte regen", 63: "regen", 65: "zware regen", 66: "ijzel", 67: "zware ijzel", 71: "lichte sneeuw", 73: "sneeuw",
+             75: "zware sneeuw", 77: "korrelsneeuw", 80: "lichte buien", 81: "buien", 82: "zware buien", 85: "lichte sneeuwbuien", 86: "zware sneeuwbuien", 95: "onweer", 96: "onweer met hagel", 99: "onweer met hagel"}
+DAGDELEN = (("vannacht", r"\bvannacht\b|nacht\b", 0, 6), ("voormiddag", r"voormiddag\b|ochtend\b|\bvanmorgen\b|morgenvroeg\b", 6, 12),
+            ("namiddag", r"namiddag\b|(?<!voor)middag\b", 12, 18), ("avond", r"avond\b", 18, 24))
+PLAATSNAAM = r"[A-ZÀ-Ý][\w'’-]+(?: (?:aan (?:de |den )?|op (?:den |de )?)?[A-ZÀ-Ý][\w'’-]+)*"
+GEEN_PLAATS = {*DAGEN, *MAANDEN, "aurora", "barbara", "lara", "kerstmis", "kerst", "kerstdag", "nieuwjaar", "pasen", "wat", "hoe", "weer", "is", "gaat", "wordt", "zal", "moet", "zoek", "en", "ik", "het", "regent", "sneeuwt"}
+weerplaatsen = {}  # naam: gevonden plaats, tot de assistent herstart
+
+
+def genoemde_plaats(tekst):
+    """De plaats in een vraag: "in Sint-Truiden", of een los woord met een hoofdletter. Geeft '' als er geen staat."""
+    for g in re.finditer(rf"\b(?:in|te|bij|rond|naar|voor|aan|[Ii]n|[Tt]e)\s+(?:de |het )?({PLAATSNAAM})", tekst):
+        if g[1].casefold() not in GEEN_PLAATS:
+            return g[1]
+    for g in re.finditer(PLAATSNAAM, tekst):
+        if g.start() and g[0].casefold() not in GEEN_PLAATS and not set(g[0].casefold().split()) & GEEN_PLAATS:
+            return g[0]
+    return ""
+
+
+def weervraag_past(tekst):
+    return bool(WEER_PAST.search(tekst)) and not WEER_NIET.search(tekst)
+
+
+def _haal_json(adres, **velden):
+    verzoek = urllib.request.Request(f"{adres}?{urllib.parse.urlencode(velden)}", headers={"User-Agent": "assistent/1.0"})
+    for poging in range(3):  # de gratis dienst laat het soms een keer afweten
+        try:
+            with urllib.request.urlopen(verzoek, timeout=6) as antwoord:
+                return json.loads(antwoord.read(1_000_000))
+        except OSError as fout:
+            if poging == 2 or getattr(fout, "code", 500) not in (429, 500, 502, 503, 504):
+                raise
+            time.sleep(.5)
+
+
+def zoek_weerplaats(naam):
+    """Geeft {"naam", "streek", "lat", "lon"} of None. Bij gelijke namen gaat België voor."""
+    sleutel = naam.casefold()
+    if sleutel in weerplaatsen:
+        return weerplaatsen[sleutel]
+    gelijk = lambda s: re.sub(r"[\W_]+", " ", str(s)).casefold().strip()
+    lijst = []
+    for taal in ("nl", "fr", "en"):  # "Bastogne" heet in het Nederlands Bastenaken
+        lijst = lijst or [r for r in _haal_json(WEERPLAATS_URL, name=naam, count=30, language=taal, format="json").get("results") or [] if gelijk(r.get("name")) == gelijk(naam)]
+    # Een grote stad in het buitenland wint van een Belgisch gehucht met dezelfde naam.
+    beste = max(lijst, key=lambda r: (r.get("population") or 0) * (50 if r.get("country_code") == "BE" else 1) + (20000 if r.get("country_code") == "BE" else 0), default=None)
+    uit = None
+    if beste:
+        streek = re.sub(r"(?i)^provincie ", "", beste.get("admin2") or "") if beste.get("country_code") == "BE" else beste.get("country") or ""
+        uit = {"naam": beste["name"], "streek": streek if gelijk(streek) != gelijk(beste["name"]) else "", "lat": float(beste["latitude"]), "lon": float(beste["longitude"])}
+    elif lees_routesleutel():  # TomTom kent ook gehuchten
+        try:
+            if adres := zoek_adres(naam):
+                uit = {"naam": naam, "streek": "", "lat": adres[0], "lon": adres[1]}
+        except RouteFout:
+            pass
+    weerplaatsen[sleutel] = uit
+    return uit
+
+
+def _som(getallen):
+    return sum(g for g in getallen if g is not None)
+
+
+def _hoogste(getallen):
+    return max((g for g in getallen if g is not None), default=None)
+
+
+def beschrijf_weer(uren):
+    """Een zin over deze uren. Een uur is (uur, temperatuur, kans, mm, code, wind)."""
+    warmte = [round(u[1]) for u in uren if u[1] is not None]
+    if not warmte:
+        raise ValueError("geen temperaturen")
+    laag, hoog, mm, kans, wind = min(warmte), max(warmte), _som(u[3] for u in uren), _hoogste(u[2] for u in uren), _hoogste(u[5] for u in uren)
+    codes = [u[4] for u in uren if u[4] is not None and (6 <= u[0] < 23 or len(uren) < 20)] or [u[4] for u in uren if u[4] is not None]
+    nat = [c for c in codes if c >= 51]
+    lucht = max(set(codes), key=lambda c: (codes.count(c), c)) if codes else None
+    zin = [WEERSOORT.get(lucht, "wisselvallig")]
+    if nat and WEERSOORT.get(max(nat)) and max(nat) != lucht:
+        zin.append(f"met {'kans op ' if (kans or 0) < 50 else ''}{WEERSOORT[max(nat)]}")
+    zin = " ".join(zin) + (f", {laag} graden" if laag == hoog else f", {laag} tot {hoog} graden")
+    if kans is not None and (kans >= 20 or mm >= .2):
+        zin += f", {kans} procent kans op neerslag" + (f" ({mm:.1f} mm)".replace(".", ",") if mm >= .1 else "")
+    if wind is not None and wind >= 35:
+        zin += f", wind tot {round(wind)} km per uur"
+    return zin, kans or 0, mm
+
+
+def weer_antwoord(vraag, extra=""):
+    """Het weerbericht in gewone zinnen. Geeft (antwoord, melding), of None als een zoekmachine het beter kan."""
+    nu = datetime.now()
+    if re.search(r"(?i)\b(?:kust|zee|strand)\b", vraag):
+        naam = "Oostende"
+    elif re.search(r"(?i)\b(?:ardennen|belgi[eë]|vlaanderen|walloni[eë]|nederland|frankrijk|spanje|europa|buitenland)\b", vraag):
+        return None
+    else:
+        naam = genoemde_plaats(vraag) or genoemde_plaats(extra) or lees_zoekplaats()
+    if not naam:
+        return None
+    periode, uitleg = zoek_periode_vraag(vraag, nu)
+    if not periode:
+        periode, uitleg = zoek_periode_vraag(extra, nu)
+    if not periode and re.search(r"(?i)\b(?:(?:komende|volgende|paar) dagen|vooruitzicht\w*)\b", f"{vraag} {extra}"):
+        periode = nu.date(), nu.date() + timedelta(days=4)
+    van, tot = periode or (nu.date(), nu.date())
+    if tot < nu.date():
+        return None
+    van = max(van, nu.date())
+    if (van - nu.date()).days >= WEER_VOORUIT:
+        return f"Zo ver vooruit kan niemand het weer voorspellen. Ik kan tot {noem_dag(nu.date() + timedelta(days=WEER_VOORUIT - 1))} kijken.", "gratis weerdienst Open-Meteo"
+    tot = min(tot, van + timedelta(days=6), nu.date() + timedelta(days=WEER_VOORUIT - 1))
+    plaats = zoek_weerplaats(naam)
+    if not plaats:
+        return None
+    r = _haal_json(WEER_URL, latitude=f"{plaats['lat']:.3f}", longitude=f"{plaats['lon']:.3f}", timezone="auto", forecast_days=(tot - nu.date()).days + 2,
+                   current="temperature_2m,weather_code", hourly="temperature_2m,precipitation_probability,precipitation,weather_code,wind_speed_10m")
+    u = r["hourly"]
+    uren = [(datetime.fromisoformat(t), *rest) for t, *rest in zip(u["time"], u["temperature_2m"], u["precipitation_probability"], u["precipitation"], u["weather_code"], u["wind_speed_10m"])]
+    alles = f"{vraag} {extra}".casefold()
+    deel = next(((n, a, b) for n, p, a, b in DAGDELEN if re.search(p, alles)), None) if van == tot else None
+    regels, kans, mm = [], 0, 0
+    for i in range((tot - van).days + 1):
+        dag = van + timedelta(days=i)
+        a, b, naam_deel = 0, 24, ""
+        if deel:
+            naam_deel, a, b = deel
+        basis = dag + timedelta(days=1) if naam_deel == "vannacht" and dag == nu.date() and nu.hour >= 6 else dag
+        stuk = [(t.hour, *rest) for t, *rest in uren if t.date() == basis and a <= t.hour < b and (t.date() > nu.date() or t.hour >= nu.hour)]
+        if not stuk:
+            continue
+        zin, k, m = beschrijf_weer(stuk)
+        kans, mm = max(kans, k), mm + m
+        wanneer = {0: "vandaag", 1: "morgen", 2: "overmorgen"}.get((dag - nu.date()).days, "") if van == tot else ""
+        if wanneer == "overmorgen" and "overmorgen" not in alles:
+            wanneer = ""  # je vroeg naar "zondag", dan zeg ik ook zondag
+        if naam_deel == "vannacht":
+            wanneer = "vannacht" if dag == nu.date() else f"in de nacht van {noem_dag(dag)}"
+        elif naam_deel:
+            wanneer = {"vandaag": "van", "morgen": "morgen", "overmorgen": "overmorgen"}.get(wanneer, noem_dag(dag) + " ") + naam_deel
+        regels.append((wanneer or noem_dag(dag), zin))
+    if not regels:
+        return None
+    waar = plaats["naam"]
+    if len(regels) == 1:
+        tekst = f"{met_hoofdletter(regels[0][0])} in {waar}: {regels[0][1]}."
+        if van == nu.date() and not deel and (r.get("current") or {}).get("temperature_2m") is not None:
+            tekst = f"Nu is het {round(r['current']['temperature_2m'])} graden in {waar}, {WEERSOORT.get(r['current'].get('weather_code'), 'wisselvallig')}. Verder vandaag: {regels[0][1]}."
+    else:
+        tekst = f"Het weer in {waar}:\n" + "\n".join(f"{met_hoofdletter(w)}: {z}." for w, z in regels)
+    if re.search(r"\b(?:paraplu|regent|regenen|droog)\b", alles) and van == tot:
+        nat = "Neem best een paraplu mee." if kans >= 50 and mm >= .3 else "Waarschijnlijk blijft het droog." if kans < 25 else "Het kan regenen, maar zeker is dat niet."
+        tekst = f"{nat} {tekst}"
+    return uitleg.replace("toon", "geef") + tekst, f"weer voor {waar}" + (f" ({plaats['streek']})" if plaats["streek"] else "") + ", van Open-Meteo"
+
+
+def houd_plaats(stukjes, plaats):
+    """Laat websites over een andere plaats vallen. Noemt geen enkele de plaats, dan telt dat alleen bij het weer als niets."""
+    if not plaats:
+        return stukjes
+    plat = lambda s: re.sub(r"[\W_]+", " ", s.casefold())
+    goed = [s for s in stukjes if plat(plaats) in plat(f"{s['titel']} {urllib.parse.unquote(s['url'])} {s['tekst']}")]
+    # Staat de plaats in de titel of het adres, dan gaat de hele pagina erover.
+    goed.sort(key=lambda s: plat(plaats) not in plat(f"{s['titel']} {urllib.parse.unquote(s['url'])}"))
+    return goed or ([] if WEERVRAAG.search(" ".join(s["titel"] for s in stukjes)) else stukjes)
+
+
 def zoek_antwoord(tekst, zoek, modus):
     """Zoekt iets op en vat het samen. Geeft (rol, antwoord, bron, melding, bronnen). Kan Gestopt geven."""
     if not internet_aan():
         return "assistent", OPZOEKEN_UIT, "", "", []
     if is_prive(lees_cloud() or {}, f"{tekst} {zoek}"):
         return "assistent", "Dat gaat over een wachtwoord of iets anders dat privé is. Zoiets zoek ik niet op.", "lokaal", "", []
+    if weervraag_past(tekst) or weervraag_past(zoek):
+        try:
+            begin = time.monotonic()
+            weer = wacht_op(lambda: weer_antwoord(tekst, zoek))
+            meet(zoeken=time.monotonic() - begin)
+            if weer:
+                return "assistent", weer[0], "internet", weer[1], [{"titel": "open-meteo.com", "url": "https://open-meteo.com/"}]
+        except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError) as fout:
+            print(f"Het weer ophalen lukte niet ({type(fout).__name__}), dus via een zoekmachine.", flush=True)
     vraag = vul_zoekvraag_aan(zoek, datetime.now())
     if not vraag:
         return "assistent", ("Voor welke plaats? Zeg bijvoorbeeld \"wat wordt het weer morgen in Gent\". "
@@ -4515,7 +4710,11 @@ def zoek_antwoord(tekst, zoek, modus):
         melding += f" via {via}"
         if not stukjes:
             return "assistent", "Daar vond ik niets over op internet.", "internet", melding, []
-        antwoord, nummers, wie = vat_samen(tekst, stukjes, modus)
+        plaats = genoemde_plaats(vraag)
+        stukjes = houd_plaats(stukjes, plaats)
+        if not stukjes:
+            return "assistent", f"Ik vond geen website over {plaats}. Een andere plaats wil ik je niet zomaar geven.", "internet", melding, []
+        antwoord, nummers, wie = vat_samen(tekst, stukjes, modus, plaats)
     except (ZoekFout, AIFout) as fout:
         return "fout", str(fout), "", "", []
     bronnen = [{"titel": stukjes[n - 1]["titel"], "url": stukjes[n - 1]["url"]} for n in nummers or range(1, min(3, len(stukjes)) + 1)]
@@ -14097,7 +14296,7 @@ nav .let-op { color: var(--fout); }
   <details class="groep">
     <summary><h2>Opzoeken op internet</h2><small>Weer, nieuws en openingsuren, je gemeente</small></summary>
     <div>
-  <label class="vink"><input type="checkbox" id="i-aan"><span>Ik mag dingen opzoeken, zoals het weer, openingsuren en nieuws. Ik zoek zelf met DuckDuckGo en Yahoo en lees de websites die ze vinden. Alleen als dat niets geeft, gaat je zoekvraag naar de zoekdienst Tavily. Vraag je het in de privémodus, dan maakt je telefoon er zelf een antwoord van. In het gewone gesprek gebeurt dat online. Je agenda, taken, geheugen en verslagen gaan nooit mee.</span></label>
+  <label class="vink"><input type="checkbox" id="i-aan"><span>Ik mag dingen opzoeken, zoals het weer, openingsuren en nieuws. Ik zoek zelf met DuckDuckGo en Yahoo en lees de websites die ze vinden. Alleen als dat niets geeft, gaat je zoekvraag naar de zoekdienst Tavily. Het weer haal ik bij de gratis weerdienst Open-Meteo, die krijgt alleen de naam van de plaats. Vraag je het in de privémodus, dan maakt je telefoon er zelf een antwoord van. In het gewone gesprek gebeurt dat online. Je agenda, taken, geheugen en verslagen gaan nooit mee.</span></label>
   <form id="i-form" autocomplete="off">
     <label for="i-plaats">Je gemeente, voor het weer en winkels in de buurt (mag leeg)</label>
     <input id="i-plaats" maxlength="60" placeholder="Bv. Gent">
