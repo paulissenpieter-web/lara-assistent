@@ -73,7 +73,7 @@ from zoneinfo import ZoneInfo
 
 # ---------------------------------------------------------------- 1. Instellingen
 
-UITGAVE = 52  # het updateprogramma leest deze regel
+UITGAVE = 53  # het updateprogramma leest deze regel
 MAP = Path(__file__).resolve().parent
 DATABASE = Path(os.environ.get("ASSISTENT_DB", MAP / "assistent.db"))
 CLOUD_BESTAND = Path(os.environ.get("ASSISTENT_CLOUD", MAP / "cloud.json"))
@@ -315,6 +315,7 @@ def open_database():
     open_leren(verbinding)
     open_dagboek(verbinding)
     open_lessen(verbinding)
+    open_budget(verbinding)
     open_plaatsen(verbinding)
     open_tijd(verbinding)
     verbinding.execute("CREATE TABLE IF NOT EXISTS metingen (id INTEGER PRIMARY KEY AUTOINCREMENT, "
@@ -689,7 +690,7 @@ def _log_knop(naam, rij_id, waarde):
 # --- Ongedaan maken ---
 # Bij elk antwoord dat iets wijzigde, bewaren we het spoor: per rij hoe ze was en hoe ze werd.
 
-SPOOR_TABELLEN = {"lesinhouden": "titel", "boodschappen": "product", "taken": "titel", "geheugen": "tekst", "verslagen": "titel", "uren": "klant", "logboek": "naam", "kaarten": "naam", "gewoontes": "naam", "dagboek": "titel", "plekken": "naam", "verblijven": "naam", "verborgen": "titel"}  # met de kolom die de naam geeft
+SPOOR_TABELLEN = {"budget_post": "naam", "budget_vast": "naam", "budget_cat": "naam", "budget_pot": "naam", "budget_beweging": "naam", "budget_verdeeld": "naam", "lesinhouden": "titel", "boodschappen": "product", "taken": "titel", "geheugen": "tekst", "verslagen": "titel", "uren": "klant", "logboek": "naam", "kaarten": "naam", "gewoontes": "naam", "dagboek": "titel", "plekken": "naam", "verblijven": "naam", "verborgen": "titel"}  # met de kolom die de naam geeft
 
 
 def maak_foto():
@@ -720,10 +721,12 @@ def maak_ongedaan(bericht_id):
                 naam = f"het verslag {naam}".strip()
             elif tabel == "lesinhouden":
                 naam = f"de lesinhoud van {naam}"
+            elif tabel == "budget_post":
+                naam = f"{noem_bedrag((oud or nieuw)['bedrag'])} {naam}".strip()
             elif tabel == "uren":
                 naam = noem_werktijd((oud or nieuw)["minuten"]) + (f" bij {naam}" if naam else "")
             nu = db.execute(f"SELECT * FROM {tabel} WHERE id = ?", (nummer,)).fetchone()
-            dubbel = not nieuw and tabel not in ("lesinhouden", "verslagen", "uren", "dagboek", "plekken", "verblijven", "verborgen") and any(
+            dubbel = not nieuw and tabel not in ("budget_post", "budget_vast", "budget_beweging", "budget_verdeeld", "lesinhouden", "verslagen", "uren", "dagboek", "plekken", "verblijven", "verborgen") and any(
                 r[0].casefold() == naam.casefold() for r in db.execute(f"SELECT {kolom} FROM {tabel}"))
             if (dict(nu) if nu else None) != nieuw or dubbel:
                 mis.append(naam)
@@ -1970,6 +1973,7 @@ def herinner_lus():
     while True:
         try:
             controleer_herinneringen()
+            budget_tik()
         except Exception as fout:  # deze lus mag nooit stoppen
             print(f"Herinneringen: {type(fout).__name__}", flush=True)
         time.sleep(5)
@@ -2161,7 +2165,7 @@ def geheugen_bij_agenda(tekst):
 # bevat het bericht prive-woorden of valt het internet weg, dan antwoordt de lokale AI.
 
 SYSTEEM = """Je bent de persoonlijke assistent van de gebruiker. Je spreekt Nederlands (Vlaanderen), kort en vriendelijk.
-Je beheert de boodschappenlijst en beantwoordt vragen daarover. Budget bestaat nog niet: zeg dat eerlijk als ernaar gevraagd wordt.
+Je beheert de boodschappenlijst en beantwoordt vragen daarover. Je budget wordt apart bijgehouden: verzin nooit bedragen.
 
 Je antwoordt altijd met JSON:
 - "bedoeling": "wijzigen" als de gebruiker iets aan de lijst wil veranderen, anders "vraag".
@@ -2903,7 +2907,7 @@ def stel_je_voor(modus):
 
 
 # Woorden die op je eigen gegevens wijzen. Dan kijkt de telefoon eerst, ook als het online model denkt dat het een gewone vraag is.
-EIGEN_WOORDEN = re.compile(r"(?i)\b(?:mijn|m'n|onze|agenda|planning|afspra\w+|lesrooster|taak|taken|takenlijst|herinner(?:ing|ingen)|verslag\w*|les[ -]?inhoud(?:en)?|klant|klanten|gewerkt|vertrekken|reistijd|rijtijd|rijden|files?|logboek|berichten|berichtjes|appjes|sms['’]?(?:en|jes)|notities?|(?:ochtend|dag)?briefing|dagoverzicht|ochtendoverzicht)\b"
+EIGEN_WOORDEN = re.compile(r"(?i)\b(?:mijn|m'n|onze|agenda|planning|afspra\w+|lesrooster|taak|taken|takenlijst|herinner(?:ing|ingen)|verslag\w*|les[ -]?inhoud(?:en)?|klant|klanten|gewerkt|vertrekken|reistijd|rijtijd|rijden|files?|logboek|berichten|berichtjes|appjes|sms['’]?(?:en|jes)|notities?|budget\w*|uitgegeven|uitgaven?|inkomsten|spaarpot\w*|potje|kasticket\w*|mijn loon|(?:ochtend|dag)?briefing|dagoverzicht|ochtendoverzicht)\b"
                            r"|\b(?:heb|moet|had|moest|ben) ik\b.*\b(?:vandaag|vanavond|morgen|overmorgen|gisteren|week|weekend|maand|" + "|".join(DAGEN) + r")\b")
 
 
@@ -3710,6 +3714,8 @@ NAAM_VRAAG = re.compile(r"(?i)\W*((en|hallo|hey|hoi)\W+)?(hoe (heet|noem) (je|ji
 
 def _verwerk_bericht(tekst, modus):
     """Bewaart het bericht en het antwoord. Onderbreken kan tot er iets uitgevoerd wordt."""
+    if budget_in_gesprek(tekst):
+        return
     if getattr(lopend, "vang", None) is None and barbara_in_gesprek(tekst) or commando_in_gesprek(tekst, modus):
         return
     vorige = lees_berichten(8)
@@ -11853,6 +11859,1398 @@ def post_lessen(g):
     return ""
 
 
+# ---------------------------------------------------------------- Budget
+#
+# Twee boeken: "prive" en "zaak" (een eenmanszaak). Wat de zaak overhoudt, na btw en na het deel voor belastingen
+# en sociale bijdragen, telt vanzelf als privé-inkomen. Bedragen staan in centen, gewone code telt ze op. Er komt
+# geen AI aan te pas, behalve om een kasticket van een foto te lezen. Niets hiervan gaat naar het online model.
+
+BUDGET_CATS = (("Boodschappen", "prive", 1), ("Wonen", "prive", 0), ("Energie en water", "prive", 0), ("Vervoer", "prive", 0),
+               ("Verzekeringen", "prive", 0), ("Gezondheid", "prive", 0), ("Kleding", "prive", 0), ("Uit eten en vrije tijd", "prive", 0),
+               ("Cadeaus", "prive", 0), ("Overig", "prive", 0), ("Materiaal", "zaak", 0), ("Verplaatsingen", "zaak", 0), ("Overige kosten", "zaak", 0))
+BUDGET_WOORDEN = (  # waar een winkel of omschrijving meestal bij hoort, tot je het zelf anders zegt
+    ("Boodschappen", r"colruyt|aldi|lidl|delhaize|carrefour|okay|spar|albert heijn|jumbo|bakker|slager|supermarkt|boodschappen|kruidvat|bioplanet"),
+    ("Vervoer", r"tank\w*|benzine|diesel|parking|parkeren|trein|bus|nmbs|de lijn|q8|total|shell|esso|garage|fiets"),
+    ("Gezondheid", r"apotheek|apotheker|dokter|tandarts|kine|ziekenhuis|mutualiteit"),
+    ("Uit eten en vrije tijd", r"restaurant|café|cafe|frituur|pizza|bioscoop|film|kinepolis|terrasje|uit eten|concert|pretpark"),
+    ("Wonen", r"huur|hypotheek|ikea|gamma|brico|hubo"),
+    ("Energie en water", r"elektric\w*|energie|gas|water|internet|telenet|proximus|engie|luminus"),
+    ("Kleding", r"kleding|kleren|schoenen|zara|h ?& ?m"),
+    ("Verzekeringen", r"verzekering\w*"),
+    ("Cadeaus", r"cadeau\w*"),
+    ("Materiaal", r"materiaal|onderdelen|koppeling\w*|buizen|schroeven"),
+)
+BUDGET_BTW = (0, 6, 21)
+BUDGET_LOON_LAAT = 25  # loon vanaf deze dag hoort bij de volgende maand
+budget_wacht = {}  # per gesprek: (tijd, wat ik net vroeg)
+
+
+def open_budget(verbinding):
+    verbinding.executescript("""
+        CREATE TABLE IF NOT EXISTS budget_cat (id INTEGER PRIMARY KEY AUTOINCREMENT, naam TEXT NOT NULL, boek TEXT NOT NULL DEFAULT 'prive',
+            budget INTEGER NOT NULL DEFAULT 0, week INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS budget_post (id INTEGER PRIMARY KEY AUTOINCREMENT, boek TEXT NOT NULL, soort TEXT NOT NULL,
+            bedrag INTEGER NOT NULL, datum TEXT NOT NULL, maand TEXT NOT NULL, naam TEXT NOT NULL DEFAULT '', categorie INTEGER NOT NULL DEFAULT 0,
+            deel REAL NOT NULL DEFAULT 1, met TEXT NOT NULL DEFAULT '', terug INTEGER NOT NULL DEFAULT 0, btw INTEGER NOT NULL DEFAULT 0,
+            bron TEXT NOT NULL DEFAULT 'gezegd', vast INTEGER NOT NULL DEFAULT 0, gemaakt TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS budget_vast (id INTEGER PRIMARY KEY AUTOINCREMENT, naam TEXT NOT NULL, boek TEXT NOT NULL, bedrag INTEGER NOT NULL,
+            categorie INTEGER NOT NULL DEFAULT 0, dag INTEGER NOT NULL, elke INTEGER NOT NULL DEFAULT 1, start TEXT NOT NULL,
+            deel REAL NOT NULL DEFAULT 1, met TEXT NOT NULL DEFAULT '', btw INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS budget_winkel (id INTEGER PRIMARY KEY AUTOINCREMENT, boek TEXT NOT NULL, naam TEXT NOT NULL,
+            categorie INTEGER NOT NULL DEFAULT 0, btw INTEGER NOT NULL DEFAULT -1);
+        CREATE TABLE IF NOT EXISTS budget_pot (id INTEGER PRIMARY KEY AUTOINCREMENT, naam TEXT NOT NULL, doel INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS budget_beweging (id INTEGER PRIMARY KEY AUTOINCREMENT, pot INTEGER NOT NULL, bedrag INTEGER NOT NULL,
+            maand TEXT NOT NULL, vrij INTEGER NOT NULL DEFAULT 1, naam TEXT NOT NULL DEFAULT '', gemaakt TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS budget_verdeeld (id INTEGER PRIMARY KEY AUTOINCREMENT, maand TEXT NOT NULL, categorie INTEGER NOT NULL,
+            doorschuif INTEGER NOT NULL DEFAULT 0, pot INTEGER NOT NULL DEFAULT 0, potbedrag INTEGER NOT NULL DEFAULT 0, naam TEXT NOT NULL DEFAULT '');
+        CREATE TABLE IF NOT EXISTS budget_prijs (id INTEGER PRIMARY KEY AUTOINCREMENT, product TEXT NOT NULL, prijs INTEGER NOT NULL,
+            aantal REAL NOT NULL DEFAULT 1, winkel TEXT NOT NULL DEFAULT '', datum TEXT NOT NULL, post INTEGER NOT NULL DEFAULT 0);
+    """)
+    if not verbinding.execute("SELECT 1 FROM budget_cat").fetchone():
+        verbinding.executemany("INSERT INTO budget_cat (naam, boek, week) VALUES (?, ?, ?)", BUDGET_CATS)
+        verbinding.execute("INSERT INTO budget_pot (naam) VALUES ('Sparen')")
+
+
+# --- Bedragen en maanden ---
+
+def budget_centen(waarde):
+    """"32", "32,50", "1.210,00" of 32.5 wordt centen. Geeft ValueError als het geen bedrag is."""
+    if isinstance(waarde, (int, float)) and not isinstance(waarde, bool):
+        c = round(float(waarde) * 100)
+    else:
+        t = re.sub(r"[€\s]|euro", "", str(waarde or ""), flags=re.I)
+        if re.fullmatch(r"\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?", t):
+            t = t.replace(".", "")
+        t = t.replace(",", ".")
+        if not re.fullmatch(r"\d{1,7}(?:\.\d{1,2})?", t):
+            raise ValueError
+        c = round(float(t) * 100)
+    if not 0 <= c < 10**10:
+        raise ValueError
+    return c
+
+
+def noem_bedrag(centen):
+    teken = "-" if centen < 0 else ""
+    heel, rest = divmod(abs(int(round(centen))), 100)
+    return f"{teken}€ " + f"{heel:,}".replace(",", ".") + (f",{rest:02d}" if rest else "")
+
+
+def budget_maand_van(dag):
+    return f"{dag.year}-{dag.month:02d}"
+
+
+def budget_schuif(maand, n):
+    j, m = map(int, maand.split("-"))
+    j, m = divmod(j * 12 + m - 1 + n, 12)
+    return f"{j}-{m + 1:02d}"
+
+
+def budget_noem_maand(maand):
+    j, m = map(int, maand.split("-"))
+    return MAANDEN[m - 1] + (f" {j}" if j != date.today().year else "")
+
+
+def budget_opzij():
+    try:
+        return max(0, min(90, int(lees_instelling("budget_opzij", "55"))))
+    except ValueError:
+        return 55
+
+
+def budget_cats(boek=None):
+    with db_slot:
+        return [dict(r) for r in db.execute("SELECT * FROM budget_cat WHERE ? IS NULL OR boek = ? ORDER BY id", (boek, boek))]
+
+
+def budget_cat(nummer):
+    with db_slot:
+        r = db.execute("SELECT * FROM budget_cat WHERE id = ?", (nummer,)).fetchone()
+    return dict(r) if r else None
+
+
+def budget_zoek_cat(tekst, boek="prive"):
+    """De categorie die met deze naam (of een stuk ervan) bedoeld wordt, of None."""
+    t = re.sub(r"(?i)^(?:de |het |mijn )", "", tekst.strip().casefold())
+    cats = budget_cats(boek)
+    for c in cats:
+        if c["naam"].casefold() == t:
+            return c
+    raak = [c for c in cats if len(t) >= 4 and (t in c["naam"].casefold() or c["naam"].casefold().split()[0] == t)]
+    return raak[0] if len(raak) == 1 else None
+
+
+def budget_cat_voor(naam, boek):
+    """(categorie-id, zeker) voor een winkel of omschrijving."""
+    n = naam.casefold().strip()
+    with db_slot:
+        r = db.execute("SELECT categorie FROM budget_winkel WHERE boek = ? AND naam = ? AND categorie > 0 ORDER BY id DESC", (boek, n)).fetchone()
+    if r and budget_cat(r["categorie"]):
+        return r["categorie"], True
+    if c := budget_zoek_cat(n, boek):
+        return c["id"], True
+    for cat, patroon in BUDGET_WOORDEN:
+        if re.search(rf"\b(?:{patroon})\b", n):
+            if c := budget_zoek_cat(cat, boek):
+                return c["id"], True
+    vang = budget_zoek_cat("Overig" if boek == "prive" else "Overige kosten", boek) or budget_cats(boek)[-1]
+    return vang["id"], False
+
+
+def budget_leer(boek, naam, categorie=None, btw=None):
+    n = naam.casefold().strip()
+    if not n:
+        return
+    with db_slot, db:
+        r = db.execute("SELECT * FROM budget_winkel WHERE boek = ? AND naam = ?", (boek, n)).fetchone()
+        if r:
+            db.execute("UPDATE budget_winkel SET categorie = ?, btw = ? WHERE id = ?",
+                       (r["categorie"] if categorie is None else categorie, r["btw"] if btw is None else btw, r["id"]))
+        else:
+            db.execute("INSERT INTO budget_winkel (boek, naam, categorie, btw) VALUES (?, ?, ?, ?)", (boek, n, categorie or 0, -1 if btw is None else btw))
+
+
+def budget_btw_van(boek, naam):
+    with db_slot:
+        r = db.execute("SELECT btw FROM budget_winkel WHERE boek = ? AND naam = ? AND btw >= 0", (boek, naam.casefold().strip())).fetchone()
+    return r["btw"] if r else None
+
+
+def budget_nieuw(boek, soort, bedrag, dag, naam="", categorie=0, deel=1.0, met="", btw=0, bron="gezegd", vast=0, maand=""):
+    with db_slot, db:
+        return db.execute("INSERT INTO budget_post (boek, soort, bedrag, datum, maand, naam, categorie, deel, met, btw, bron, vast, gemaakt) "
+                          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                          (boek, soort, bedrag, str(dag), maand or budget_maand_van(dag), maak_schoon(naam, 60), categorie, deel, maak_schoon(met, 30),
+                           btw, bron, vast, datetime.now().isoformat(" ", "seconds"))).lastrowid
+
+
+def budget_posten(maand=None, boek=None):
+    with db_slot:
+        return [dict(r) for r in db.execute("SELECT * FROM budget_post WHERE (? IS NULL OR maand = ?) AND (? IS NULL OR boek = ?) ORDER BY datum, id",
+                                            (maand, maand, boek, boek))]
+
+
+def budget_excl(p):
+    """Bedrag zonder btw, in centen."""
+    return round(p["bedrag"] * 100 / (100 + p["btw"]))
+
+
+def budget_eigen(p):
+    return round(p["bedrag"] * p["deel"])
+
+
+# --- Vaste kosten ---
+
+def budget_vervalt(v, maand):
+    """De dag waarop een vaste kost in deze maand valt, of None."""
+    j, m = map(int, maand.split("-"))
+    sj, sm = map(int, v["start"].split("-"))
+    n = (j - sj) * 12 + m - sm
+    if n < 0 or n % max(1, v["elke"]):
+        return None
+    return date(j, m, min(v["dag"], calendar.monthrange(j, m)[1]))
+
+
+def budget_vaste():
+    with db_slot:
+        return [dict(r) for r in db.execute("SELECT * FROM budget_vast ORDER BY dag, id")]
+
+
+def budget_ronde(nu=None):
+    """Boekt vaste kosten op hun vervaldag, en zegt op de 1ste dat er iets te verdelen valt."""
+    vandaag = (nu or datetime.now()).date()
+    maand = budget_maand_van(vandaag)
+    for v in budget_vaste():
+        for m in (budget_schuif(maand, -1), maand):
+            dag = budget_vervalt(v, m)
+            if not dag or dag > vandaag:
+                continue
+            sleutel = f"budget_vast_{v['id']}_{m}"
+            if lees_instelling(sleutel):
+                continue  # al geboekt; wie de post wiste, krijgt ze niet terug
+            zet_instelling(sleutel, "1")
+            budget_nieuw(v["boek"], "uitgave", v["bedrag"], dag, v["naam"], v["categorie"], v["deel"], v["met"], v["btw"], "vast", v["id"])
+    vorige = budget_schuif(maand, -1)
+    if lees_instelling("budget_afgesloten") != vorige and budget_posten(vorige):
+        zet_instelling("budget_afgesloten", vorige)
+        # Wat je nu als budget hebt, gold voor die maand: een latere wijziging verandert haar overschot niet.
+        zet_instelling(f"budget_plan_{vorige}", json.dumps({c["id"]: c["budget"] for c in budget_cats("prive")}))
+        tekst = budget_maandoverzicht(vorige)
+        if budget_te_verdelen(vorige):
+            tekst += "\n\nEr is geld over. Zeg \"verdeel het overschot\", of doe het op het scherm Budget."
+        with db_slot, db:
+            db.execute("INSERT INTO berichten (rol, tekst, bron) VALUES ('herinnering', ?, 'agenda')", (tekst,))
+        zet_melding("budget", "Je maandoverzicht staat klaar", "", id=f"budget-{vorige}")
+
+
+budget_gekeken = [-1e9]
+
+
+def budget_tik():
+    """Vanuit de lus van de herinneringen: hoogstens om de 10 minuten."""
+    if time.monotonic() - budget_gekeken[0] >= 600:
+        budget_gekeken[0] = time.monotonic()
+        budget_ronde()
+
+
+# --- De stand van een maand ---
+
+def budget_zaak(maand):
+    omzet = kosten = btw_in = btw_uit = 0
+    for p in budget_posten(maand, "zaak"):
+        if p["soort"] == "inkomst":
+            omzet += budget_excl(p)
+            btw_in += p["bedrag"] - budget_excl(p)
+        elif p["soort"] == "uitgave":
+            kosten += budget_excl(p)
+            btw_uit += p["bedrag"] - budget_excl(p)
+    winst = omzet - kosten
+    opzij = round(max(0, winst) * budget_opzij() / 100)
+    return {"omzet": omzet, "kosten": kosten, "btw_in": btw_in, "btw_uit": btw_uit, "winst": winst, "opzij": opzij, "prive": winst - opzij}
+
+
+def budget_potjes_zaak():
+    """Wat er nu in het btw-potje en het belastingpotje hoort te zitten."""
+    maanden = sorted({p["maand"] for p in budget_posten(boek="zaak")})
+    z = [budget_zaak(m) for m in maanden]
+    alle = budget_posten(boek="zaak")
+    btw = sum(x["btw_in"] - x["btw_uit"] for x in z) - sum(p["bedrag"] for p in alle if p["soort"] == "btw")
+    bel = sum(x["opzij"] for x in z) - sum(p["bedrag"] for p in alle if p["soort"] == "bijdrage")
+    return {"btw": btw, "belasting": bel}
+
+
+def budget_doorschuif(maand):
+    """Wat per categorie van de vorige maand in deze maand meekomt."""
+    with db_slot:
+        return {r["categorie"]: r["s"] for r in db.execute("SELECT categorie, SUM(doorschuif) AS s FROM budget_verdeeld WHERE maand = ? GROUP BY categorie",
+                                                           (budget_schuif(maand, -1),))}
+
+
+def budget_stand(maand=None, vandaag=None):
+    vandaag = vandaag or date.today()
+    maand = maand or budget_maand_van(vandaag)
+    posten, door = budget_posten(maand, "prive"), budget_doorschuif(maand)
+    uit = [p for p in posten if p["soort"] == "uitgave"]
+    geboekt = {p["vast"] for p in budget_posten(maand) if p["vast"]}
+    komt = []  # vaste kosten die deze maand nog moeten komen
+    for v in budget_vaste():
+        dag = budget_vervalt(v, maand)
+        if dag and v["id"] not in geboekt and dag > vandaag:
+            komt.append({**v, "op": str(dag), "eigen": round(v["bedrag"] * v["deel"])})
+    plan = json.loads(lees_instelling(f"budget_plan_{maand}") or "{}")
+    cats = []
+    begin_week = vandaag - timedelta(days=vandaag.weekday())
+    for c in budget_cats("prive"):
+        eigen = [p for p in uit if p["categorie"] == c["id"]]
+        gegeven = sum(budget_eigen(p) for p in eigen)
+        nog = sum(v["eigen"] for v in komt if v["categorie"] == c["id"] and v["boek"] == "prive")
+        gepland = plan.get(str(c["id"]), c["budget"]) + door.get(c["id"], 0)
+        uitvoer = {"id": c["id"], "naam": c["naam"], "budget": c["budget"], "door": door.get(c["id"], 0), "gepland": gepland,
+                   "uit": gegeven, "komt": nog, "over": gepland - gegeven - nog}
+        if c["week"] and c["budget"]:
+            uitvoer["week_budget"] = round(c["budget"] * 12 / 52)
+            uitvoer["week_uit"] = sum(budget_eigen(p) for p in budget_posten(boek="prive")
+                                      if p["soort"] == "uitgave" and p["categorie"] == c["id"] and str(begin_week) <= p["datum"] <= str(vandaag))
+        cats.append(uitvoer)
+    zaak = budget_zaak(maand)
+    loon = sum(p["bedrag"] for p in posten if p["soort"] == "inkomst")
+    gegeven = sum(budget_eigen(p) for p in uit)
+    with db_slot:
+        gespaard = db.execute("SELECT COALESCE(SUM(bedrag), 0) FROM budget_beweging WHERE maand = ? AND vrij = 1", (maand,)).fetchone()[0]
+    nog = sum(v["eigen"] for v in komt if v["boek"] == "prive")
+    inkomen = loon + zaak["prive"]
+    return {"maand": maand, "cats": cats, "inkomen": inkomen, "loon": loon, "zaak": zaak, "uit": gegeven, "komt": nog, "gespaard": gespaard,
+            "vrij": inkomen - gegeven - nog - gespaard, "vaste_komt": komt, "gepland": sum(c["gepland"] for c in cats)}
+
+
+def budget_tekort():
+    """Gedeelde uitgaven waarvan je het andere deel nog moet krijgen, per persoon."""
+    uit = {}
+    for p in budget_posten(boek="prive"):
+        if p["soort"] == "uitgave" and p["deel"] < 1 and not p["terug"]:
+            uit[p["met"]] = uit.get(p["met"], 0) + p["bedrag"] - budget_eigen(p)
+    return uit
+
+
+def budget_terug(met=""):
+    with db_slot, db:
+        for p in budget_posten(boek="prive"):
+            if p["deel"] < 1 and not p["terug"] and (not met or p["met"].casefold() == met.casefold()):
+                db.execute("UPDATE budget_post SET terug = 1 WHERE id = ?", (p["id"],))
+
+
+def budget_potten(met_bewegingen=False):
+    with db_slot:
+        potten = [dict(r) for r in db.execute("SELECT p.id, p.naam, p.doel, COALESCE(SUM(b.bedrag), 0) AS saldo FROM budget_pot p "
+                                              "LEFT JOIN budget_beweging b ON b.pot = p.id GROUP BY p.id ORDER BY p.id")]
+        if met_bewegingen:
+            for p in potten:
+                p["bewegingen"] = [dict(r) for r in db.execute("SELECT id, bedrag, naam, gemaakt FROM budget_beweging WHERE pot = ? ORDER BY id DESC LIMIT 30", (p["id"],))]
+    return potten
+
+
+def budget_zoek_pot(naam):
+    n = re.sub(r"(?i)^(?:de |het |mijn )|(?: ?potje)$", "", naam.strip().casefold()).strip()
+    return next((p for p in budget_potten() if p["naam"].casefold() == n), None) or next((p for p in budget_potten() if len(n) >= 3 and n in p["naam"].casefold()), None)
+
+
+def budget_beweeg(pot, bedrag, vrij=1, naam="", maand=""):
+    with db_slot, db:
+        db.execute("INSERT INTO budget_beweging (pot, bedrag, maand, vrij, naam, gemaakt) VALUES (?, ?, ?, ?, ?, ?)",
+                   (pot["id"], bedrag, maand or budget_maand_van(date.today()), vrij, naam or f"Potje {pot['naam']}", datetime.now().isoformat(" ", "seconds")))
+
+
+def budget_maak_pot(naam, doel=0):
+    naam = met_hoofdletter(maak_schoon(naam, 30))
+    if not naam or budget_zoek_pot(naam) and budget_zoek_pot(naam)["naam"].casefold() == naam.casefold():
+        return budget_zoek_pot(naam) if naam else None
+    with db_slot, db:
+        db.execute("INSERT INTO budget_pot (naam, doel) VALUES (?, ?)", (naam, doel))
+    return budget_zoek_pot(naam)
+
+
+# --- Einde van de maand ---
+
+def budget_te_verdelen(maand):
+    """Categorieën met een budget waar van die maand nog iets over (of te veel uit) is en waarover je nog niets zei."""
+    with db_slot:
+        gedaan = {r["categorie"] for r in db.execute("SELECT categorie FROM budget_verdeeld WHERE maand = ?", (maand,))}
+    j, m = map(int, maand.split("-"))
+    if not budget_posten(maand, "prive"):
+        return []  # die maand hield je nog niets bij
+    s = budget_stand(maand, date(j, m, calendar.monthrange(j, m)[1]))
+    return [c for c in s["cats"] if c["gepland"] and c["over"] and c["id"] not in gedaan]
+
+
+def budget_verdeel(maand, categorie, door, potten=()):
+    """Legt vast wat er met het overschot (of tekort) van een categorie gebeurt. 'potten' = [(potje, bedrag)]."""
+    c = budget_cat(categorie)
+    delen = [(p, b) for p, b in potten if b] or [(None, 0)]
+    with db_slot, db:
+        for i, (pot, bedrag) in enumerate(delen):
+            db.execute("INSERT INTO budget_verdeeld (maand, categorie, doorschuif, pot, potbedrag, naam) VALUES (?, ?, ?, ?, ?, ?)",
+                       (maand, categorie, 0 if i else door, pot["id"] if pot else 0, bedrag, f"Overschot {c['naam']}"))
+            if pot:
+                budget_beweeg(pot, bedrag, 0, f"Overschot {c['naam']}", maand)
+
+
+def budget_keuze_vorige(categorie):
+    """Wat je de vorige keer deed: {"door": centen, "potten": [(potje, centen)]} of None."""
+    with db_slot:
+        laatste = db.execute("SELECT maand FROM budget_verdeeld WHERE categorie = ? ORDER BY maand DESC, id DESC", (categorie,)).fetchone()
+        if not laatste:
+            return None
+        rijen = [dict(r) for r in db.execute("SELECT * FROM budget_verdeeld WHERE categorie = ? AND maand = ? ORDER BY id", (categorie, laatste["maand"]))]
+    potten = {p["id"]: p for p in budget_potten()}
+    return {"door": sum(r["doorschuif"] for r in rijen), "potten": [(potten[r["pot"]], r["potbedrag"]) for r in rijen if r["pot"] in potten and r["potbedrag"]]}
+
+
+def budget_herhaal(v, over):
+    """De keuze van vorige keer, toegepast op wat er nu over is. Geeft (door, potten)."""
+    if len(v["potten"]) == 1 and not v["door"]:
+        return 0, [(v["potten"][0][0], over)]  # alles ging naar dat potje
+    potten, rest = [], over
+    for pot, bedrag in v["potten"]:
+        if min(bedrag, rest) > 0:
+            potten.append((pot, min(bedrag, rest)))
+            rest -= min(bedrag, rest)
+    return (rest if v["door"] > 0 else 0), potten
+
+
+class BudgetOnduidelijk(Exception):
+    pass
+
+
+def budget_lees_verdeling(t, over):
+    """"30 naar vakantie, 20 in auto en de rest doorschuiven" wordt (door, potten). Geeft None als het iets anders is."""
+    t = re.sub(r"^(?:verdeel|doe|zet|stort|leg)\s+|\beuro\b|€", " ", t.casefold())
+    delen = [d.strip(" .") for d in re.split(r",(?!\d)|;|\+|\ben\b|\bdan\b|\bplus\b|\.(?!\d)", t)]
+    delen = [re.sub(r"\s+", " ", d) for d in delen if d.strip(" .")]
+    if not delen:
+        return None
+    rest_naar, door, potten, onbekend = None, 0, {}, []
+    hoeveel = rf"(?:{B_BEDRAG}|(?:de )?(helft)|(?:de |het )?(rest)(?:je)?|(alles))"
+    for d in delen:
+        if d in ("de rest", "rest", "het restje"):
+            doel, getal_, helft, rest, alles = None, None, None, "rest", None
+        elif g := re.fullmatch(rf"(?:{hoeveel} )?(?:moet |mag |wordt )?(?:maar )?(?:doorschuiven|schuift? door|doorgeschoven|mee ?nemen|naar (?:de )?volgende maand)", d):
+            doel, getal_, helft, rest, alles = None, *g.groups()
+        elif g := re.fullmatch(rf"{hoeveel} (?:gaat |mag |moet )?(?:naar|in|op|bij) (?:het |de |mijn )?(?:spaarpot(?:je)? |potje )?(.+?)(?:[ -]?potje)?", d):
+            getal_, helft, rest, alles, doel = g.groups()
+        elif g := re.fullmatch(rf"(?:(?:naar|in|op|voor) )?(?:het |de |mijn )?(?:spaarpot(?:je)? |potje )?([^\d]+?)(?:[ -]?potje)? {hoeveel}", d):
+            doel, getal_, helft, rest, alles = g.groups()
+        else:
+            return None
+        pot = None
+        if doel is not None and not (pot := budget_zoek_pot(doel)):
+            onbekend.append(doel)
+            continue
+        if rest or alles:
+            if rest_naar is not None:
+                raise BudgetOnduidelijk("De rest kan maar naar een plek.")
+            rest_naar = pot["id"] if pot else 0
+            continue
+        if getal_ is None and not helft:
+            if doel is not None:
+                return None
+            rest_naar = 0  # "doorschuiven" zonder bedrag: de rest
+            continue
+        bedrag = over // 2 if helft else budget_centen(getal_)
+        if pot:
+            potten[pot["id"]] = potten.get(pot["id"], 0) + bedrag
+        else:
+            door += bedrag
+    if onbekend:
+        raise BudgetOnduidelijk(f"Ik ken geen potje \"{onbekend[0]}\". Je hebt: {', '.join(p['naam'] for p in budget_potten())}. "
+                                f"Zeg \"maak een potje {onbekend[0]}\" en daarna opnieuw de verdeling.")
+    over_na = over - door - sum(potten.values())
+    if over_na < 0:
+        raise BudgetOnduidelijk(f"Dat is samen {noem_bedrag(door + sum(potten.values()))}, maar er is maar {noem_bedrag(over)}. Zeg het nog eens.")
+    if rest_naar == 0:
+        door += over_na
+    elif rest_naar:
+        potten[rest_naar] = potten.get(rest_naar, 0) + over_na
+    alle = {p["id"]: p for p in budget_potten()}
+    return door, [(alle[i], b) for i, b in potten.items() if b]
+
+
+def budget_maandoverzicht(maand):
+    j, m = map(int, maand.split("-"))
+    s = budget_stand(maand, date(j, m, calendar.monthrange(j, m)[1]))
+    vorige = budget_stand(budget_schuif(maand, -1), date(j, m, 1) - timedelta(days=1))
+    groot = sorted((c for c in s["cats"] if c["uit"]), key=lambda c: -c["uit"])[:3]
+    regels = [f"Overzicht van {budget_noem_maand(maand)}: {noem_bedrag(s['inkomen'])} inkomsten en {noem_bedrag(s['uit'])} uitgaven."]
+    if vorige["uit"]:
+        v = s["uit"] - vorige["uit"]
+        regels.append(f"Dat is {noem_bedrag(abs(v))} {'meer' if v > 0 else 'minder'} dan de maand ervoor." if v else "Evenveel als de maand ervoor.")
+    if groot:
+        regels.append("Grootste posten: " + ", ".join(f"{c['naam']} {noem_bedrag(c['uit'])}" for c in groot) + ".")
+    if s["zaak"]["omzet"] or s["zaak"]["kosten"]:
+        regels.append(f"Zaak: winst {noem_bedrag(s['zaak']['winst'])}, waarvan {noem_bedrag(s['zaak']['opzij'])} opzij.")
+    return "\n".join(regels)
+
+
+# --- Meldingen bij 80% en 100% ---
+
+def budget_waarschuw(categorie, maand=None):
+    """Een zin als een categorie net over 80% of 100% gaat, anders ''. Elk een keer per maand."""
+    maand = maand or budget_maand_van(date.today())
+    if maand != budget_maand_van(date.today()) or lees_instelling("budget_meld", "1") != "1":
+        return ""
+    c = next((c for c in budget_stand(maand)["cats"] if c["id"] == categorie), None)
+    if not c or c["gepland"] <= 0:
+        return ""
+    deel = (c["uit"] + c["komt"]) / c["gepland"]
+    stap = 100 if deel >= 1 else 80 if deel >= .8 else 0
+    sleutel = f"budget_gemeld_{maand}_{categorie}"
+    if not stap or stap <= int(lees_instelling(sleutel, "0") or 0):
+        return ""
+    zet_instelling(sleutel, str(stap))
+    if stap == 100:
+        tekst = f"Je budget voor {c['naam']} is op" + (f" ({noem_bedrag(-c['over'])} erover)." if c["over"] < 0 else ".")
+    else:
+        tekst = f"Van je budget voor {c['naam']} is 80% op: nog {noem_bedrag(c['over'])}."
+    zet_melding("budget", tekst, "", id=f"budget-{maand}-{categorie}-{stap}")
+    return tekst
+
+
+# --- Lezen wat je zei ---
+
+B_BEDRAG = r"(?:€\s*)?(\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?|\d{1,7}(?:[.,]\d{1,2})?)"
+B_EERST = re.compile(r"(?i)^(?:(?:hallo|hey|ok[eé]?|en|lara|aurora|noteer|schrijf op|alsjeblieft)\b[\s,:!.]*)*")
+B_GEEN = re.compile(r"(?i)\?|^(?:hoe\b|hoeveel|wat\b|waar|wanneer|welke?|wie\b|is\b|zijn\b|kan\b|kun\b|mag\b|moet\b|herinner)|\b(?:lijst(?:je)?|taak|taken|afspraak|agenda|verslag|herinner\w*|lesinhoud|onthoud)\b")
+
+
+def budget_bedrag_uit(t):
+    """(centen, t zonder het bedrag) voor het eerste bedrag met 'euro' of €."""
+    g = re.search(rf"(?i)(?:€\s*(\d[\d.,]*\d|\d)|(\d[\d.,]*\d|\d)\s*(?:euro\b|eur\b|€)(?:\s*(\d\d)\b(?!\s*(?:%|procent)))?)", t)
+    if not g:
+        return None, t
+    getal_ = g[1] or g[2]
+    try:
+        c = budget_centen(getal_)
+        if g[3] and c % 100 == 0 and not re.search(r"[.,]\d{1,2}$", getal_):
+            c += int(g[3])
+    except ValueError:
+        return None, t
+    return c, (t[:g.start()] + " " + t[g.end():])
+
+
+def budget_dag_uit(t, vandaag):
+    """(dag, t zonder de dag)."""
+    for patroon, n in ((r"\beergisteren\b", 2), (r"\bgisteren\b|\bgisteravond\b", 1), (r"\b(?:vandaag|net|daarnet|zonet|vanmorgen|vanochtend|vanmiddag)\b", 0)):
+        if g := re.search(patroon, t, re.I):
+            return vandaag - timedelta(days=n), t[:g.start()] + t[g.end():]
+    if g := re.search(rf"(?i)\b(?:op )?(\d{{1,2}}) ({'|'.join(MAANDEN)})\b", t):
+        try:
+            dag = date(vandaag.year, MAANDEN.index(g[2].casefold()) + 1, int(g[1]))
+        except ValueError:
+            return vandaag, t
+        if dag > vandaag + timedelta(days=1):
+            dag = dag.replace(year=dag.year - 1)
+        return dag, t[:g.start()] + t[g.end():]
+    return vandaag, t
+
+
+def budget_deel_uit(t):
+    """(mijn deel 0..1, met wie, t zonder die woorden)."""
+    met = ""
+    if g := re.search(r"(?i)\b(?:gedeeld|te delen|samen gedeeld|splitsen|gesplitst)\b(?: met ([^\W\d_][\w'’-]*))?|\b(?:de )?helft (?:is )?(?:voor|van) ([^\W\d_][\w'’-]*)", t):
+        met = g[1] or g[2] or ""
+        t = t[:g.start()] + t[g.end():]
+        deel = float(lees_instelling("budget_deel", "50") or 50) / 100
+        if h := re.search(rf"(?i)\bmijn deel (?:is )?(\d{{1,3}}) ?(?:%|procent)", t):
+            deel = min(100, int(h[1])) / 100
+            t = t[:h.start()] + t[h.end():]
+        return deel, met, t
+    if g := re.search(r"(?i)\bmijn deel (?:is )?(\d{1,3}) ?(?:%|procent)", t):
+        return min(100, int(g[1])) / 100, met, t[:g.start()] + t[g.end():]
+    return 1.0, met, t
+
+
+def budget_btw_uit(t):
+    """(btw of None, t zonder die woorden)."""
+    if g := re.search(r"(?i)\b(?:zonder|geen|vrij van) btw\b", t):
+        return 0, t[:g.start()] + t[g.end():]
+    if g := re.search(r"(?i)\b(?:(?:aan|met|tegen) )?(6|21|0) ?(?:%|procent\b)(?: btw\b)?", t):
+        return int(g[1]), t[:g.start()] + t[g.end():]
+    return None, t
+
+
+def budget_boek_uit(t):
+    if g := re.search(r"(?i)\b(?:(?:voor|op|van) (?:de |mijn )?(?:zaak|zelfstandige(?: activiteit)?|eenmanszaak|bedrijf)|zakelijke?)\b", t):
+        return "zaak", t[:g.start()] + t[g.end():]
+    if g := re.search(r"(?i)\bpriv[eé]\b", t):
+        return "prive", t[:g.start()] + t[g.end():]
+    return "", t
+
+
+def budget_naam_uit(t):
+    """De winkel of omschrijving uit wat overblijft."""
+    t = re.sub(r"(?i)\b(?:ik|heb|we|hebben|er|net|zojuist|ook|nog|uitgegeven|uitgave|betaald|betalen|gekocht|gekost|kostte|gespendeerd|afgerekend|getankt|aankoop|van|factuur)\b", " ", t)
+    t = re.sub(r"\s+", " ", t).strip(" .,;:!-")
+    if g := re.search(r"(?i)\b(?:bij|aan|in|op|voor|naar)\b (.+)", t):
+        t = g[1]
+    t = re.sub(r"(?i)^(?:(?:de|het|een|mijn|bij|aan|voor|in)\b\s*)+", "", t.strip(" .,;:!-"))
+    return t.strip(" .,;:!-")[:60]
+
+
+def budget_lees(tekst, vandaag=None):
+    """Een uitgave, inkomst of betaling uit een gewone zin, of None. Alleen vaste regels."""
+    vandaag = vandaag or date.today()
+    t = B_EERST.sub("", re.sub(r"\s+", " ", tekst).strip()).rstrip(" .!")
+    if not t or len(t) > 160 or B_GEEN.search(t):
+        return None
+    bedrag, rest = budget_bedrag_uit(t)
+    if not bedrag:
+        return None
+    laag = t.casefold()
+    dag, rest = budget_dag_uit(rest, vandaag)
+    btw, rest = budget_btw_uit(rest)
+    boek, rest = budget_boek_uit(rest)
+    deel, met, rest = budget_deel_uit(rest)
+    uit = {"bedrag": bedrag, "dag": dag, "btw": btw, "boek": boek, "deel": deel, "met": met}
+    # Belastingen, btw en sociale bijdragen gaan uit hun potje.
+    if g := re.search(r"\b(btw)\b(?!.*\b(?:ontvangen|terug)\b)|\b(sociale bijdragen?|belastingen?|voorafbetaling)\b", laag):
+        if re.search(r"\b(betaald|gestort|overgeschreven|afgedragen)\b", laag):
+            return {**uit, "soort": "btw" if g[1] else "bijdrage", "boek": "zaak", "naam": "btw" if g[1] else "belastingen en bijdragen"}
+    # Inkomsten
+    if g := re.fullmatch(r"(?i)(?:ik heb )?(?:mijn )?(?:loon|wedde|salaris)(?: (?:is|van|binnen|gekregen|ontvangen))?(?: .*)?", re.sub(r"\s+", " ", t)):
+        return {**uit, "soort": "inkomst", "boek": "prive", "naam": "Loon"}
+    if re.search(r"\b(?:loon|wedde|salaris)\b", laag) and re.search(r"\b(?:gekregen|binnen|gestort|ontvangen|is)\b", laag):
+        return {**uit, "soort": "inkomst", "boek": "prive", "naam": "Loon"}
+    if g := re.search(r"(?i)^(?!ik\b)([^\W\d_][\w'’ -]{0,40}?) (?:heeft|hebben|betaalde?)\b.*\bbetaald\b|^(?!ik\b)([^\W\d_][\w'’ -]{0,40}?) betaalde?\b", t):
+        wie = (g[1] or g[2]).strip()
+        if re.search(rf"(?i)\bheeft\b|\bhebben\b|\bbetaalde?\b", t):
+            return {**uit, "soort": "betaling", "boek": boek, "naam": re.sub(r"(?i)^(?:de |het |klant )", "", wie)}
+    if re.search(r"^(?:inkomst|ontvangst|ontvangen|gekregen)\b|\b(?:heb .*(?:ontvangen|gekregen|verdiend)|ontvangen van|gekregen van|verdiend bij)\b", laag):
+        h = re.search(r"(?i)\b(?:van|bij)\b (?:de |het |klant )?([^\W\d_][\w'’ -]{0,40})", rest)
+        naam = re.sub(r"(?i)\b(?:ontvangen|gekregen|betaald|verdiend)\b", "", h[1]).strip(" .,") if h else ""
+        return {**uit, "soort": "inkomst", "naam": naam}
+    # Uitgaven: een werkwoord van uitgeven, of "32 euro bij Colruyt"
+    werkwoord = re.search(r"\b(?:uitgegeven|uitgave|betaald|gekocht|gekost|kostte|getankt|afgerekend|gespendeerd)\b", laag)
+    genoteerd = re.match(r"(?i)\W*(?:(?:hallo|hey|lara|aurora)\W+)*(?:noteer|schrijf op)\b", tekst)
+    kort = re.fullmatch(rf"(?i)(?:(?:ik heb |we hebben )?(?:er )?)?(?:{B_BEDRAG} ?(?:euro|eur|€)?(?: \d\d)?|€ ?{B_BEDRAG}) (?:bij|aan|voor|in|op)\b .+", re.sub(r"\s+", " ", t))
+    # "45 euro tanken" of "200 euro materiaal voor de zaak": een bedrag met iets wat ik als kost ken
+    bekend = re.fullmatch(rf"(?i)(?:{B_BEDRAG} ?(?:euro|eur|€)?(?: \d\d)?|€ ?{B_BEDRAG}) .+", re.sub(r"\s+", " ", t)) and \
+        any(re.search(rf"(?<![\w])(?:{patroon})(?![\w])", laag) for _, patroon in BUDGET_WOORDEN)
+    if not werkwoord and not kort and not bekend and not (genoteerd and len(laag.split()) <= 8):
+        return None
+    naam = budget_naam_uit(rest)
+    if re.search(r"(?i)\bgetankt\b", t) and not naam:
+        naam = "tanken"
+    return {**uit, "soort": "uitgave", "naam": naam}
+
+
+# --- Uitvoeren en antwoorden ---
+
+def budget_boek_post(x):
+    """Bewaart wat budget_lees vond. Geeft het antwoord."""
+    soort, bedrag, dag, naam = x["soort"], x["bedrag"], x["dag"], x["naam"]
+    maand = budget_maand_van(dag)
+    if soort in ("btw", "bijdrage"):
+        budget_nieuw("zaak", soort, bedrag, dag, naam)
+        p = budget_potjes_zaak()
+        return f"✓ {noem_bedrag(bedrag)} {naam} betaald. In dat potje zit nu nog {noem_bedrag(p['btw' if soort == 'btw' else 'belasting'])}."
+    if soort == "betaling":
+        open_ = budget_tekort()
+        wie = next((m for m in open_ if m and m.casefold() == naam.casefold()), None)
+        if wie is None and open_.get("") == bedrag:  # je zei niet met wie, maar het bedrag klopt precies
+            wie = ""
+        if wie is not None:
+            if bedrag < open_[wie]:
+                return f"⚠ Van {naam} verwacht ik {noem_bedrag(open_[wie])}. Zeg \"de gedeelde kosten met {naam} zijn betaald\" als het zo goed is."
+            if wie:
+                budget_terug(wie)
+            else:
+                with db_slot, db:
+                    db.execute("UPDATE budget_post SET terug = 1 WHERE boek = 'prive' AND deel < 1 AND met = ''")
+            return f"✓ {naam} heeft {noem_bedrag(bedrag)} terugbetaald. Die gedeelde kosten staan op betaald."
+        x = {**x, "soort": "inkomst"}
+        soort, x["boek"] = "inkomst", x["boek"] or "zaak"  # een klant die betaalt
+    if soort == "inkomst":
+        boek = x["boek"] or ("zaak" if x["btw"] is not None or budget_btw_van("zaak", naam) is not None else "prive")
+        if boek == "prive":
+            if naam == "Loon" and dag.day >= BUDGET_LOON_LAAT:
+                maand = budget_schuif(maand, 1)
+            budget_nieuw("prive", "inkomst", bedrag, dag, naam, maand=maand)
+            return f"✓ Inkomst {noem_bedrag(bedrag)}{' (' + naam + ')' if naam else ''}, bij {budget_noem_maand(maand)}."
+        btw = x["btw"] if x["btw"] is not None else budget_btw_van("zaak", naam)
+        nummer = budget_nieuw("zaak", "inkomst", bedrag, dag, naam, btw=btw or 0)
+        if btw is None:
+            budget_wacht[dit_gesprek()] = (datetime.now(), {"soort": "btw", "post": nummer})
+            return f"✓ {noem_bedrag(bedrag)} ontvangen{' van ' + naam if naam else ''}. Is dat aan 6% of aan 21% btw? (Of zeg: zonder btw.)"
+        budget_leer("zaak", naam, btw=btw)
+        return budget_zaak_uitleg(nummer)
+    boek = x["boek"] or "prive"
+    cat, zeker = budget_cat_voor(naam, boek)
+    if boek == "zaak":
+        btw = x["btw"] if x["btw"] is not None else 21
+        budget_nieuw("zaak", "uitgave", bedrag, dag, naam, cat, btw=btw)
+        p = bedrag - round(bedrag * 100 / (100 + btw))
+        antwoord = (f"✓ Zakelijke kost {noem_bedrag(bedrag)}{' bij ' + naam if naam else ''}, {budget_cat(cat)['naam']}."
+                    + (f" Gerekend met {btw}% btw ({noem_bedrag(p)} terug te trekken)." if btw else " Zonder btw.")
+                    + ("" if x["btw"] is not None else " Was het anders, zeg dan \"dat was 6%\" of \"zonder btw\"."))
+        return antwoord
+    nummer = budget_nieuw("prive", "uitgave", bedrag, dag, naam, cat, x["deel"], x["met"])
+    c = budget_cat(cat)
+    antwoord = f"✓ {noem_bedrag(bedrag)}{' bij ' + naam if naam else ''}, {c['naam']}."
+    if x["deel"] < 1:
+        eigen = round(bedrag * x["deel"])
+        antwoord += f" Jouw deel is {noem_bedrag(eigen)}, je krijgt nog {noem_bedrag(bedrag - eigen)}{' van ' + x['met'] if x['met'] else ''}."
+    if not zeker:
+        budget_wacht[dit_gesprek()] = (datetime.now(), {"soort": "cat", "post": nummer})
+        antwoord += f" Ik weet niet waar {naam or 'dit'} bij hoort. Zeg de categorie, dan onthoud ik het."
+    if waarschuwing := budget_waarschuw(cat, maand):
+        antwoord += " " + waarschuwing
+    return antwoord
+
+
+def budget_zaak_uitleg(nummer):
+    p = next(p for p in budget_posten(boek="zaak") if p["id"] == nummer)
+    excl = budget_excl(p)
+    return (f"✓ {noem_bedrag(p['bedrag'])} ontvangen{' van ' + p['naam'] if p['naam'] else ''}: {noem_bedrag(p['bedrag'] - excl)} btw in het btw-potje, "
+            f"en van de {noem_bedrag(excl)} zonder btw gaat {budget_opzij()}% opzij voor belastingen en bijdragen.")
+
+
+def budget_laatste():
+    with db_slot:
+        r = db.execute("SELECT * FROM budget_post WHERE bron IN ('gezegd', 'hand') ORDER BY id DESC").fetchone()
+    return dict(r) if r and datetime.now() - datetime.fromisoformat(r["gemaakt"]) < timedelta(minutes=15) else None
+
+
+def budget_zet_cat(post, cat):
+    with db_slot, db:
+        db.execute("UPDATE budget_post SET categorie = ? WHERE id = ?", (cat["id"], post["id"]))
+    budget_leer(post["boek"], post["naam"], categorie=cat["id"])
+    antwoord = f"✓ {post['naam'] or noem_bedrag(post['bedrag'])} staat nu bij {cat['naam']}" + (", en dat onthoud ik." if post["naam"] else ".")
+    if post["boek"] == "prive" and (w := budget_waarschuw(cat["id"], post["maand"])):
+        antwoord += " " + w
+    return antwoord
+
+
+def budget_wacht_antwoord(tekst, wacht):
+    """Je antwoord op een vraag van daarnet (categorie, btw of verdelen), of None."""
+    t = B_EERST.sub("", tekst).strip(" .!").casefold()
+    if wacht["soort"] == "cat":
+        post = next((p for p in budget_posten() if p["id"] == wacht["post"]), None)
+        kaal = re.sub(r"^(?:dat (?:is|was|hoort bij) |bij |onder |categorie |zet (?:het|dat) bij )", "", t)
+        if post and (cat := budget_zoek_cat(kaal, post["boek"])):
+            return budget_zet_cat(post, cat)
+    elif wacht["soort"] == "btw":
+        g = re.fullmatch(r"(?:dat (?:is|was) |aan |tegen )?(?:(6|21) ?(?:%|procent)?(?: btw)?|(zonder|geen|vrij)(?: van)?(?: btw)?)", t)
+        if g:
+            btw = int(g[1]) if g[1] else 0
+            with db_slot, db:
+                db.execute("UPDATE budget_post SET btw = ? WHERE id = ?", (btw, wacht["post"]))
+                p = db.execute("SELECT * FROM budget_post WHERE id = ?", (wacht["post"],)).fetchone()
+            if p:
+                budget_leer("zaak", p["naam"], btw=btw)
+                return budget_zaak_uitleg(p["id"])
+    elif wacht["soort"] == "verdeel":
+        return budget_verdeel_antwoord(t, wacht)
+    return None
+
+
+def budget_vraag_verdeel(maand):
+    over = budget_te_verdelen(maand)
+    if not over:
+        return f"Voor {budget_noem_maand(maand)} is er niets meer te verdelen."
+    c = over[0]
+    vorige = budget_keuze_vorige(c["id"])
+    budget_wacht[dit_gesprek()] = (datetime.now(), {"soort": "verdeel", "maand": maand, "cat": c["id"], "over": c["over"]})
+    if c["over"] < 0:
+        return f"{c['naam']}: {noem_bedrag(-c['over'])} te veel uitgegeven in {budget_noem_maand(maand)}. Neem ik dat mee naar de volgende maand? Zeg ja of nee."
+    potten = budget_potten()
+    zin = (f"{c['naam']}: {noem_bedrag(c['over'])} over in {budget_noem_maand(maand)}. Wat doe ik ermee? "
+           f"Je potjes: {', '.join(p['naam'] for p in potten) or 'nog geen'}. Je mag verdelen over meerdere, bijvoorbeeld: "
+           f"30 naar {potten[0]['naam'] if potten else 'vakantie'}, 20 naar een ander potje, de rest doorschuiven.")
+    if vorige:
+        keuze = [f"{noem_bedrag(b)} naar {p['naam']}" for p, b in vorige["potten"]] + (["de rest doorschuiven"] if vorige["door"] > 0 else [])
+        zin += f" Vorige keer: {', '.join(keuze) or 'niets'}. Zeg ja om dat opnieuw te doen."
+    return zin
+
+
+def budget_verdeel_antwoord(t, w):
+    maand, cat, over = w["maand"], w["cat"], w["over"]
+    door, potten = 0, []
+    if over < 0:
+        if re.fullmatch(r"ja|doe maar|meenemen|oke|ok|doorschuiven", t):
+            door = over
+        elif not re.fullmatch(r"nee|neen|niet|niets", t):
+            return None
+    elif re.fullmatch(r"ja|doe maar|oke|ok|hetzelfde", t) and (v := budget_keuze_vorige(cat)):
+        door, potten = budget_herhaal(v, over)
+    elif re.fullmatch(r"(?:alles |het )?(?:doorschuiven|schuif (?:het )?(?:maar )?door|mee ?nemen)", t):
+        door = over
+    elif re.fullmatch(r"niets|niks|laat maar|nee|neen|niet doen|sla (?:maar )?over", t):
+        pass
+    elif g := re.fullmatch(r"(?:alles )?(?:naar|in|op) (.+?)", t):
+        if not (pot := budget_zoek_pot(g[1])):
+            return None
+        potten = [(pot, over)]
+    else:
+        try:
+            uit = budget_lees_verdeling(t, over)
+        except BudgetOnduidelijk as fout:
+            budget_wacht[dit_gesprek()] = (datetime.now(), w)  # de vraag blijft openstaan
+            return str(fout)
+        if uit is None:
+            return None
+        door, potten = uit
+    budget_verdeel(maand, cat, door, potten)
+    delen = [f"{noem_bedrag(b)} in {p['naam']}" for p, b in potten] + ([f"{noem_bedrag(door)} doorgeschoven"] if door else [])
+    los = over - door - sum(b for _, b in potten)
+    zin = "✓ " + (", ".join(delen) if delen else "Niets verschoven") + "."
+    if los > 0 and delen:
+        zin += f" De overige {noem_bedrag(los)} heb ik niet verschoven."
+    if budget_te_verdelen(maand):
+        zin += " " + budget_vraag_verdeel(maand)
+    return zin
+
+
+B_LIJST = re.compile(r"(?:toon|geef|welke zijn)(?: me| mij)?(?: de| mijn| alle)? (?:bewegingen|uitgaven) (?:van|voor|bij|aan|in) (.+?)(?: (deze|vorige) maand)?\??")
+
+
+def budget_lijst(t):
+    """De bewegingen van een categorie, of None."""
+    if not (g := B_LIJST.fullmatch(t)):
+        return None
+    c = budget_zoek_cat(g[1]) or budget_zoek_cat(g[1], "zaak")
+    if not c:
+        return None
+    maand = budget_maand_van(date.today())
+    if g[2] == "vorige":
+        maand = budget_schuif(maand, -1)
+    posten = [p for p in budget_posten(maand) if p["categorie"] == c["id"]]
+    if not posten:
+        return f"Bij {c['naam']} staat er niets in {budget_noem_maand(maand)}."
+    regels = [f"{noem_dag(date.fromisoformat(p['datum']))}: {noem_bedrag(p['bedrag'])}{' ' + p['naam'] if p['naam'] else ''}"
+              + (f" (jouw deel {noem_bedrag(budget_eigen(p))})" if p["deel"] < 1 else "") for p in posten]
+    return (f"{c['naam']} in {budget_noem_maand(maand)}, samen {noem_bedrag(sum(budget_eigen(p) for p in posten))}:\n" + "\n".join(regels[-15:])
+            + (f"\nDe {len(regels) - 15} oudere staan op het scherm Budget." if len(regels) > 15 else ""))
+
+
+def budget_antwoord_vraag(t):
+    """Antwoord op een vraag over je budget, of None."""
+    vandaag = date.today()
+    maand = budget_maand_van(vandaag)
+    if re.search(r"\bvorige maand\b", t):
+        maand = budget_schuif(maand, -1)
+    noem = "deze maand" if maand == budget_maand_van(vandaag) else "vorige maand"
+    s = budget_stand(maand)
+    zoek_cat = next((c for c in s["cats"] if c["naam"].casefold() in t or re.search(rf"\b{re.escape(c['naam'].casefold().split()[0])}\b", t)), None)
+    if re.search(r"\bgemiddeld\b", t):
+        maanden = sorted({p["maand"] for p in budget_posten(boek="prive") if p["soort"] == "uitgave" and p["maand"] < budget_maand_van(vandaag)})[-6:]
+        if not maanden:
+            return "Daarvoor heb ik nog geen volledige maand. Vraag het me na de 1ste nog eens."
+        som = sum(budget_eigen(p) for m in maanden for p in budget_posten(m, "prive") if p["soort"] == "uitgave" and (not zoek_cat or p["categorie"] == zoek_cat["id"]))
+        return f"Gemiddeld {noem_bedrag(som / len(maanden))} per maand{' aan ' + zoek_cat['naam'] if zoek_cat else ''}, over {len(maanden)} maand{'en' if len(maanden) > 1 else ''}."
+    if re.search(r"\bmeeste\b", t):
+        groot = sorted((c for c in s["cats"] if c["uit"]), key=lambda c: -c["uit"])[:3]
+        return (f"Het meeste {noem} gaat naar " + ", ".join(f"{c['naam']} ({noem_bedrag(c['uit'])})" for c in groot) + ".") if groot else f"Ik heb {noem} nog geen uitgaven."
+    if re.search(r"\b(?:krijgen|krijg ik|terugkrijg\w*)\b|\bwie moet\b", t):
+        open_ = budget_tekort()
+        if not open_:
+            return "Er staat niets open om te krijgen."
+        return "Je krijgt nog " + ", ".join(f"{noem_bedrag(v)}{' van ' + m if m else ''}" for m, v in open_.items()) + "."
+    if re.search(r"\b(?:potje\w*|gespaard|spaarpot\w*|gespaarde|spaargeld)\b|\bbtw\b|\bbelasting\w*\b|sociale bijdragen", t):
+        z = budget_potjes_zaak()
+        if re.search(r"\bbtw\b", t):
+            return f"In het btw-potje hoort {noem_bedrag(z['btw'])} te zitten."
+        if re.search(r"\bbelasting\w*\b|sociale bijdragen", t):
+            return f"Voor belastingen en bijdragen staat {noem_bedrag(z['belasting'])} opzij."
+        if p := next((p for p in budget_potten() if p["naam"].casefold() in t), None):
+            return f"In {p['naam']} zit {noem_bedrag(p['saldo'])}" + (f" van {noem_bedrag(p['doel'])}." if p["doel"] else ".")
+        return "Potjes: " + ", ".join(f"{p['naam']} {noem_bedrag(p['saldo'])}" for p in budget_potten()) + f", btw {noem_bedrag(z['btw'])}, belastingen {noem_bedrag(z['belasting'])}."
+    if re.search(r"\b(?:zaak|omzet|winst|verdiend)\b", t):
+        z = s["zaak"]
+        return (f"Zaak {noem}: omzet {noem_bedrag(z['omzet'])} en kosten {noem_bedrag(z['kosten'])} zonder btw, winst {noem_bedrag(z['winst'])}. "
+                f"Daarvan {noem_bedrag(z['opzij'])} opzij, {noem_bedrag(z['prive'])} telt als privé-inkomen.")
+    if re.search(r"\b(?:uitgegeven|uitgaven|gespendeerd|betaald)\b", t):
+        if re.search(r"\b(?:deze )?week\b", t):
+            begin = vandaag - timedelta(days=vandaag.weekday())
+            som = sum(budget_eigen(p) for p in budget_posten(boek="prive") if p["soort"] == "uitgave" and str(begin) <= p["datum"] <= str(vandaag)
+                      and (not zoek_cat or p["categorie"] == zoek_cat["id"]))
+            return f"Deze week: {noem_bedrag(som)}{' aan ' + zoek_cat['naam'] if zoek_cat else ''}."
+        if g := re.search(r"\bbij (?:de |het )?([^\W\d_][\w'’ -]*?)(?: (?:deze|vorige) maand| uitgegeven| betaald|$)", t):
+            som = sum(budget_eigen(p) for p in s and budget_posten(maand, "prive") if p["soort"] == "uitgave" and p["naam"].casefold() == g[1].strip())
+            return f"Bij {g[1].strip()} {noem}: {noem_bedrag(som)}."
+        if zoek_cat:
+            return f"{zoek_cat['naam']} {noem}: {noem_bedrag(zoek_cat['uit'])}" + (f" van {noem_bedrag(zoek_cat['gepland'])}." if zoek_cat["gepland"] else ".")
+        return f"Je gaf {noem} {noem_bedrag(s['uit'])} uit" + (f", en er komt nog {noem_bedrag(s['komt'])} aan vaste kosten." if s["komt"] else ".")
+    if zoek_cat:
+        if not zoek_cat["gepland"]:
+            return f"Voor {zoek_cat['naam']} is nog geen budget. Je gaf er {noem} {noem_bedrag(zoek_cat['uit'])} aan uit."
+        zin = (f"Voor {zoek_cat['naam']} heb je nog {noem_bedrag(zoek_cat['over'])} van {noem_bedrag(zoek_cat['gepland'])}." if zoek_cat["over"] >= 0
+               else f"Voor {zoek_cat['naam']} zit je {noem_bedrag(-zoek_cat['over'])} boven je budget van {noem_bedrag(zoek_cat['gepland'])}.")
+        if "week_budget" in zoek_cat:
+            zin += f" Deze week gaf je {noem_bedrag(zoek_cat['week_uit'])} van {noem_bedrag(zoek_cat['week_budget'])} uit."
+        return zin
+    zin = f"Nog vrij te besteden {noem}: {noem_bedrag(s['vrij'])}."
+    if s["komt"]:
+        zin += f" De vaste kosten die nog komen ({noem_bedrag(s['komt'])}) zijn al afgetrokken."
+    return zin
+
+
+def budget_is_vraag(t):
+    """Gaat deze vraag over geld? Streng, zodat "hoeveel heb ik nog te doen" hier niet blijft hangen."""
+    if not re.search(r"^(?:hoeveel|hoe veel|wat|waar|waaraan|wie|toon|geef|hoe (?:sta|staat|zit))\b|\?$", t):
+        return False
+    if re.search(r"\b(?:budget|uitgegeven|uitgaven|uitgeven|te besteden|besteden|gespendeerd|potje\w*|spaarpot\w*|spaargeld|gespaard)\b|\bbtw-?potje\b", t):
+        return True
+    if re.search(r"\bmoet ik nog (?:krijgen|terugkrijgen)\b|\bkrijg ik nog\b.*\b(?:geld|terug)\b|\bwie moet mij (?:nog )?(?:geld|betalen)", t):
+        return True
+    if re.search(r"\b(?:opzij|staat er)\b.*\b(?:btw|belasting\w*|sociale bijdragen)\b|\b(?:omzet|winst)\b.*\b(?:maand|zaak)\b", t):
+        return True
+    return bool(re.search(r"\b(?:over|nog) voor\b", t) and next((c for c in budget_cats("prive") if c["naam"].casefold().split()[0] in t), None))
+
+
+# Potjes, budgetten en vaste kosten met de stem
+
+B_ZET_BUDGET = re.compile(rf"(?i)(?:zet |stel )?(?:mijn |het )?(week|maand)?budget (?:voor |van )?(.+?) (?:op |is |naar |in )?{B_BEDRAG} ?(?:euro|€)?(?: per (week|maand))?(?: in)?")
+B_POT_MAAK = re.compile(rf"(?i)(?:maak|start|open)(?: een)?(?: nieuw)? (?:spaar)?potje (?:voor )?(.+?)(?: (?:van|met als doel|tot) {B_BEDRAG} ?(?:euro|€)?)?")
+B_POT_IN = re.compile(rf"(?i)(?:zet|stort|spaar|leg|doe) {B_BEDRAG} ?(?:euro|€)? (?:in|op|naar) (?:het |de |mijn )?(?:spaarpot(?:je)? |potje )?(.+?)(?:[ -]?potje)?")
+B_POT_UIT = re.compile(rf"(?i)(?:haal|neem) {B_BEDRAG} ?(?:euro|€)? (?:uit|van) (?:het |de |mijn )?(?:spaarpot(?:je)? |potje )?(.+?)(?:[ -]?potje)?")
+B_VAST = re.compile(rf"(?i)(?:(?:nieuwe )?vaste kost:? )?(.+?) (?:is |kost |van )?{B_BEDRAG} ?(?:euro|€) (?:per|elke|iedere|om de) (maand|jaar|kwartaal|3 maanden)(?: (?:op )?(?:de )?(\d{{1,2}})(?:ste|de|e)?(?: ({'|'.join(MAANDEN)}))?)?(.*)")
+
+
+def budget_commando(tekst):
+    """Budgetten, potjes en vaste kosten. Geeft een antwoord of None."""
+    t = B_EERST.sub("", re.sub(r"\s+", " ", tekst).strip()).strip(" .!")
+    if g := B_ZET_BUDGET.fullmatch(t):
+        if c := budget_zoek_cat(g[2]):
+            bedrag = budget_centen(g[3])
+            week = (g[1] or g[4] or "").casefold() == "week"
+            with db_slot, db:
+                db.execute("UPDATE budget_cat SET budget = ?, week = ? WHERE id = ?", (round(bedrag * 52 / 12) if week else bedrag, 1 if week else c["week"], c["id"]))
+            return f"✓ Budget voor {c['naam']}: {noem_bedrag(bedrag)} per {'week' if week else 'maand'}."
+        return None
+    if g := B_POT_MAAK.fullmatch(t):
+        p = budget_maak_pot(g[1], budget_centen(g[2]) if g[2] else 0)
+        return f"✓ Potje {p['naam']}" + (f" met als doel {noem_bedrag(p['doel'])}" if p["doel"] else "") + " staat klaar." if p else None
+    for patroon, teken in ((B_POT_IN, 1), (B_POT_UIT, -1)):
+        if (g := patroon.fullmatch(t)) and (p := budget_zoek_pot(g[2])):
+            bedrag = budget_centen(g[1])
+            if teken < 0 and bedrag > p["saldo"]:
+                return f"⚠ In {p['naam']} zit maar {noem_bedrag(p['saldo'])}."
+            budget_beweeg(p, teken * bedrag)
+            return f"✓ {noem_bedrag(bedrag)} {'in' if teken > 0 else 'uit'} {p['naam']}. Er zit nu {noem_bedrag(p['saldo'] + teken * bedrag)} in."
+    if g := B_VAST.fullmatch(t):
+        naam = re.sub(r"(?i)^(?:(?:de|het|mijn|een) )|^ik betaal ", "", g[1]).strip()
+        if len(naam.split()) > 4 or re.search(r"(?i)\b(?:ik|heb|verdien|loon)\b", naam):
+            return None
+        deel, met, _ = budget_deel_uit(g[6] or "")
+        boek, _ = budget_boek_uit(g[6] or "")
+        elke = {"maand": 1, "jaar": 12}.get(g[3].casefold(), 3)
+        vandaag = date.today()
+        dag, maand = int(g[4] or vandaag.day), MAANDEN.index(g[5].casefold()) + 1 if g[5] else vandaag.month
+        if not 1 <= dag <= 31:
+            return None
+        start = f"{vandaag.year}-{maand:02d}"
+        if not g[5] and dag < vandaag.day:
+            start = budget_schuif(start, 1)  # de dag van deze maand is al voorbij: geen boeking achteraf
+        boek = boek or "prive"
+        cat = budget_cat_voor(naam, boek)[0]
+        budget_nieuw_vast(naam, boek, budget_centen(g[2]), cat, dag, elke, start, deel, met, 21 if boek == "zaak" else 0)
+        return (f"✓ Vaste kost {naam}: {noem_bedrag(budget_centen(g[2]))} {'per maand' if elke == 1 else 'per jaar' if elke == 12 else 'om de 3 maanden'} "
+                f"op de {dag}{' ' + g[5] if g[5] else ''}, bij {budget_cat(cat)['naam']}.")
+    return None
+
+
+def budget_meer_potten(t):
+    """"zet 30 in vakantie en 20 in auto": uit het vrije budget van deze maand."""
+    if not re.match(r"(?i)(?:zet|stort|spaar|leg|doe)\b", t) or len(re.findall(r"\d+(?:[.,]\d+)?", t)) < 2:
+        return None
+    potten = []
+    for d in re.split(r",(?!\d)|;|\ben\b|\bplus\b", re.sub(r"(?i)^(?:zet|stort|spaar|leg|doe)\s+|\beuro\b|€", " ", t)):
+        g = re.fullmatch(rf"(?i)\s*{B_BEDRAG}\s+(?:in|op|naar)\s+(?:het |de |mijn )?(?:spaarpot(?:je)? |potje )?(.+?)(?:[ -]?potje)?\s*", d)
+        if not g or not (p := budget_zoek_pot(g[2])):
+            return None
+        potten.append((p, budget_centen(g[1])))
+    for p, bedrag in potten:
+        budget_beweeg(p, bedrag)
+    return "✓ " + ", ".join(f"{noem_bedrag(b)} in {p['naam']}" for p, b in potten) + "."
+
+
+def budget_nieuw_vast(naam, boek, bedrag, categorie, dag, elke, start, deel=1.0, met="", btw=0):
+    with db_slot, db:
+        return db.execute("INSERT INTO budget_vast (naam, boek, bedrag, categorie, dag, elke, start, deel, met, btw) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                          (met_hoofdletter(maak_schoon(naam, 60)), boek, bedrag, categorie, dag, elke, start, deel, met, btw)).lastrowid
+
+
+# --- Prijzen uit kastickets ---
+
+def budget_prijs_vraag(t):
+    g = re.fullmatch(r"(?:wat (?:betaalde|betaal) ik (?:de )?(?:vorige|laatste) keer voor|wat kost(?:te)?|hoeveel kost(?:te)?) (?:de |het |een )?(.+?)\??", t)
+    goedkoop = re.fullmatch(r"waar (?:is|koop ik|kan ik) (?:de |het )?(.+?) (?:het )?goedkoopst(?: (?:kopen|is))?\??", t)
+    duurder = re.fullmatch(r"is (?:de |het )?(.+?) duurder geworden\??", t)
+    if not (g or goedkoop or duurder):
+        return None
+    naam = (g or goedkoop or duurder)[1].strip()
+    with db_slot:
+        rijen = [dict(r) for r in db.execute("SELECT * FROM budget_prijs WHERE lower(product) LIKE ? ORDER BY datum, id", (f"%{naam}%",))]
+    if not rijen:
+        return None if g else f"Ik heb nog geen prijs van {naam}. Die komt uit je kastickets."
+    stuk = lambda r: round(r["prijs"] / (r["aantal"] or 1))
+    toon = lambda r: f"{noem_bedrag(stuk(r))} bij {r['winkel'] or 'onbekend'} op {noem_dag(date.fromisoformat(r['datum']))}"
+    if goedkoop:
+        per = {}
+        for r in rijen:
+            per[r["winkel"]] = r
+        beste = sorted(per.values(), key=stuk)
+        return f"{beste[0]['product']} was het goedkoopst: {toon(beste[0])}." + (f" Elders: " + "; ".join(toon(r) for r in beste[1:4]) + "." if beste[1:] else "")
+    if duurder:
+        if len(rijen) < 2:
+            return f"Ik heb nog maar een prijs: {toon(rijen[0])}."
+        v = stuk(rijen[-1]) - stuk(rijen[0])
+        return (f"{rijen[-1]['product']} is {'duurder' if v > 0 else 'goedkoper'} geworden: van {toon(rijen[0])} naar {toon(rijen[-1])}."
+                if v else f"De prijs is niet veranderd: {toon(rijen[-1])}.")
+    return f"{rijen[-1]['product']}: {toon(rijen[-1])}."
+
+
+# --- In het gesprek ---
+
+def budget_in_gesprek(tekst):
+    """Alles over budget in een gesprek. Geeft False als de zin ergens anders over gaat."""
+    gesprek = dit_gesprek()
+    if getattr(lopend, "vang", None) is not None:
+        return False
+    wacht = budget_wacht.pop(gesprek, None)
+    wacht = wacht[1] if wacht and datetime.now() - wacht[0] < timedelta(minutes=30 if wacht[1]["soort"] == "verdeel" else 5) else None
+    if gesprek in wacht_verslag or gesprek in afspraak_bezig or gesprek in hulp_bezig or gesprek in overleg_bezig or dagboek_open() or len(tekst) > 200:
+        return False
+    t = re.sub(r"\s+", " ", B_EERST.sub("", tekst)).strip(" .!").casefold()
+
+    def zeg(antwoord, spoor=""):
+        bewaar_bericht("ik", tekst)
+        bewaar_bericht("assistent", antwoord, "agenda", spoor=spoor)
+        return True
+
+    def doe(werk):
+        controleer_stop(vast=True)
+        wacht_barbara.pop(gesprek, None)
+        with db_slot:
+            antwoord, spoor = met_spoor(werk)
+        return zeg(antwoord, spoor) if antwoord else False
+
+    budget_ronde()
+    if wacht and budget_wacht_past(t, wacht) and doe(lambda: budget_wacht_antwoord(tekst, wacht)):
+        return True
+    over_gevraagd = re.search(r"\boverschot(?:ten)?\b|\bwat (?:er )?over is\b", t)
+    g = re.fullmatch(r"verdeel (?:(?:het|de|mijn|dat) )?(?:overschot[:,]? )?(.*\b(?:naar|in|doorschuiven)\b.*)", t)
+    if g or (over_gevraagd and re.search(r"\bverde(?:el|len)\b|\bwat doe\w*\b|^(?:het |de |mijn )?overschot", t) and len(t) < 80):
+        vorige = budget_schuif(budget_maand_van(date.today()), -1)
+        deel = g[1] if g else ""
+        try:
+            is_verdeling = bool(deel) and budget_lees_verdeling(deel, 10 ** 9) is not None
+        except BudgetOnduidelijk:
+            is_verdeling = True
+        if is_verdeling and budget_te_verdelen(vorige):
+            budget_vraag_verdeel(vorige)
+            w = budget_wacht.pop(gesprek)[1]
+            return doe(lambda: budget_verdeel_antwoord(deel, w))
+        if over_gevraagd or is_verdeling:
+            return zeg(budget_vraag_verdeel(vorige))
+    if re.fullmatch(r"(?:toon |geef )?(?:me )?(?:mijn |het )?(?:budget|maand)overzicht(?: van (?:deze|vorige) maand)?", t):
+        m = budget_maand_van(date.today())
+        return zeg(budget_maandoverzicht(budget_schuif(m, -1) if "vorige" in t else m))
+    if (a := budget_prijs_vraag(t) or budget_lijst(t)):
+        return zeg(a)
+    if budget_is_vraag(t + ("?" if tekst.rstrip().endswith("?") else "")):
+        return zeg(budget_antwoord_vraag(t))
+    if g := re.fullmatch(r"(?:de )?(?:gedeelde kosten|alles) (?:met ([\w'’-]+) )?(?:is|zijn) (?:terug)?betaald", t):
+        budget_terug(g[1] or "")
+        return zeg("✓ De gedeelde kosten staan op betaald.")
+    if (laatste := budget_laatste()) and (g := re.fullmatch(r"(?:nee,? )?(?:dat|het) (?:was|is|moet bij|hoort bij) (?:eigenlijk )?(.+)", t)):
+        if h := re.fullmatch(r"(?:aan )?(6|21) ?(?:%|procent)(?: btw)?|(zonder|geen) btw", g[1]):
+            def werk():
+                with db_slot, db:
+                    db.execute("UPDATE budget_post SET btw = ? WHERE id = ?", (int(h[1] or 0), laatste["id"]))
+                budget_leer("zaak", laatste["naam"], btw=int(h[1] or 0))
+                return f"✓ Aangepast naar {int(h[1] or 0)}% btw."
+            return doe(werk) if laatste["boek"] == "zaak" else False
+        if cat := budget_zoek_cat(g[1], laatste["boek"]):
+            return doe(lambda: budget_zet_cat(laatste, cat))
+    if re.search(r"(?i)\?|^(?:hoe|wat|waar|wanneer|welke?|wie|is|kan|kun)\b", t):
+        return False
+    try:
+        for poging in (budget_meer_potten, budget_commando):
+            with db_slot:
+                antwoord, spoor = met_spoor(lambda: poging(tekst))
+            if antwoord:
+                controleer_stop(vast=True)
+                wacht_barbara.pop(gesprek, None)
+                if wacht and wacht["soort"] == "verdeel" and gesprek not in budget_wacht:
+                    budget_wacht[gesprek] = (datetime.now(), wacht)  # de verdeelvraag loopt nog
+                return zeg(antwoord, spoor)
+        if x := budget_lees(tekst):
+            return doe(lambda: budget_boek_post(x))
+    except ValueError:
+        return False
+    return False
+
+
+def budget_wacht_past(t, wacht):
+    """Lijkt dit een antwoord op wat ik net vroeg? Een andere zin laat ik gewoon door."""
+    if wacht["soort"] == "btw":
+        return bool(re.search(r"\b(?:6|21|zonder|geen|vrij)\b", t)) and len(t) < 30
+    if wacht["soort"] == "cat":
+        return len(t.split()) <= 6
+    return len(t) <= 200
+
+
+# --- Kasticket van een foto ---
+
+BUDGET_TICKET_VORM = {"type": "object", "properties": {"winkel": {"type": "string"}, "datum": {"type": "string"},
+                      "regels": {"type": "array", "items": {"type": "object", "properties": {"product": {"type": "string"}, "aantal": {"type": "number"}, "prijs": {"type": "number"}},
+                                                            "required": ["product", "aantal", "prijs"]}},
+                      "totaal": {"type": "number"}}, "required": ["winkel", "datum", "regels", "totaal"]}
+BUDGET_TICKET_VRAAG = """Dit is een foto van een kasticket. Lees het uit en antwoord met JSON.
+- "winkel": de naam van de winkel.
+- "datum": de datum op het ticket als JJJJ-MM-DD, of "".
+- "regels": per gekocht product de naam zoals op het ticket, het aantal en het bedrag van die regel in euro. Een korting is een regel met een negatief bedrag.
+  Elk bedrag staat rechts op dezelfde regel als zijn product. Het ticket kan scheef op de foto staan: volg dan elke regel mee. Het totaal is geen product.
+- "totaal": het te betalen totaalbedrag in euro.
+Verzin niets. Wat je niet kunt lezen, laat je weg."""
+BUDGET_TICKET_TIJD = 900  # seconden; een foto lezen op de telefoon is traag
+budget_ticket = {"staat": "", "fout": "", "data": None}  # een tegelijk, alleen in het werkgeheugen
+budget_ticket_slot = threading.Lock()
+
+
+def budget_lees_foto(b64):
+    vraag = {"model": MODEL, "format": BUDGET_TICKET_VORM, "stream": False, "think": False, "keep_alive": blijf_geladen(),
+             "options": {"temperature": 0, "num_ctx": 6144, "num_predict": 2000, **met_draden()},
+             "messages": [{"role": "user", "content": BUDGET_TICKET_VRAAG, "images": [b64]}]}
+    with urllib.request.urlopen(urllib.request.Request(OLLAMA_URL + "/api/chat", json.dumps(vraag).encode(), {"Content-Type": "application/json"}),
+                                timeout=BUDGET_TICKET_TIJD) as r:
+        uit = json.loads(json.load(r)["message"]["content"])
+    regels = []
+    for x in uit.get("regels", [])[:80]:
+        try:
+            naam, aantal = maak_schoon(x["product"], 60), float(x.get("aantal") or 1)
+            prijs = round(float(x["prijs"]) * 100)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if naam and 0 < aantal < 1000 and 0 < abs(prijs) < 10**8:
+            regels.append({"product": naam, "aantal": aantal, "prijs": prijs})
+    try:
+        datum = date.fromisoformat(str(uit.get("datum", "")))
+        if not date.today() - timedelta(days=400) <= datum <= date.today():
+            datum = date.today()
+    except ValueError:
+        datum = date.today()
+    totaal = round(float(uit.get("totaal") or 0) * 100)
+    if not regels and totaal <= 0:
+        raise ValueError
+    return {"winkel": maak_schoon(uit.get("winkel"), 60), "datum": str(datum), "regels": regels, "totaal": totaal}
+
+
+def budget_foto(data):
+    """Neemt een foto aan (data-URL) en laat de AI op de telefoon ze lezen. Geeft een foutmelding of ''."""
+    g = re.fullmatch(r"data:image/(?:jpeg|png|webp);base64,([A-Za-z0-9+/=]+)", data or "")
+    if not g:
+        return "Dat is geen foto."
+    if not budget_ticket_slot.acquire(blocking=False):
+        return "Ik ben nog met het vorige kasticket bezig."
+    budget_ticket.update(staat="bezig", fout="", data=None)
+
+    def werk():
+        try:
+            budget_ticket.update(staat="klaar", data=budget_lees_foto(g[1]))
+        except Exception as fout:  # de foto kan van alles zijn, en het model kan ontbreken
+            print(f"Kasticket: {type(fout).__name__}", flush=True)
+            budget_ticket.update(staat="fout", fout="Ik kon dit kasticket niet lezen. Probeer een scherpe foto, recht van boven, of voer het bedrag zelf in.")
+        finally:
+            budget_ticket_slot.release()
+    threading.Thread(target=werk, daemon=True).start()
+    return ""
+
+
+def budget_dubbel(datum, bedrag):
+    """Een uitgave van hetzelfde bedrag rond die dag, zodat een ticket niet dubbel telt."""
+    d = date.fromisoformat(datum)
+    return next((p for p in budget_posten(boek="prive") if p["soort"] == "uitgave" and p["bedrag"] == bedrag and p["bron"] != "vast"
+                 and abs((date.fromisoformat(p["datum"]) - d).days) <= 1), None)
+
+
+def budget_bewaar_ticket(g):
+    """Wat jij nagekeken hebt: een uitgave en de prijzen per product."""
+    winkel, datum = maak_schoon(g.get("winkel"), 60), date.fromisoformat(g["datum"])
+    totaal = budget_centen(g["totaal"])
+    if not totaal:
+        return "Vul het totaalbedrag in."
+    oud = budget_dubbel(str(datum), totaal) if g.get("vervang") else None
+    cat = int(g.get("categorie") or 0)
+    if not budget_cat(cat):
+        cat = budget_cat_voor(winkel, "prive")[0]
+    deel = 1.0 if not g.get("gedeeld") else float(lees_instelling("budget_deel", "50") or 50) / 100
+    if oud:
+        with db_slot, db:
+            db.execute("UPDATE budget_post SET bron = 'kasticket', naam = ?, categorie = ? WHERE id = ?", (winkel or oud["naam"], cat, oud["id"]))
+        nummer = oud["id"]
+    else:
+        nummer = budget_nieuw("prive", "uitgave", totaal, datum, winkel, cat, deel, maak_schoon(g.get("met"), 30), bron="kasticket")
+    budget_leer("prive", winkel, categorie=cat)
+    for x in (g.get("regels") or [])[:80]:
+        naam, aantal = maak_schoon(x.get("product"), 60), float(x.get("aantal") or 1)
+        prijs = float(str(x.get("prijs") or 0).replace(",", "."))
+        if naam and prijs > 0 and 0 < aantal < 1000:
+            with db_slot, db:
+                db.execute("INSERT INTO budget_prijs (product, prijs, aantal, winkel, datum, post) VALUES (?, ?, ?, ?, ?, ?)",
+                           (naam, round(prijs * 100), aantal, winkel, str(datum), nummer))
+    budget_ticket.update(staat="", data=None)
+    budget_waarschuw(cat, budget_maand_van(datum))
+    return ""
+
+
+# --- Voor de pagina ---
+
+def toon_budget(maand=""):
+    budget_ronde()
+    nu = budget_maand_van(date.today())
+    maand = maand if re.fullmatch(r"\d{4}-(?:0[1-9]|1[0-2])", maand or "") else nu
+    j, m = map(int, maand.split("-"))
+    peil = date.today() if maand == nu else date(j, m, calendar.monthrange(j, m)[1]) if maand < nu else date(j, m, 1)
+    s = budget_stand(maand, peil)
+    namen = {c["id"]: c["naam"] for c in budget_cats()}
+    posten = [{**p, "cat": namen.get(p["categorie"], "")} for p in reversed(budget_posten(maand))]
+    reeks = []
+    for i in range(5, -1, -1):
+        x = budget_schuif(maand, -i)
+        reeks.append({"maand": x, "uit": sum(budget_eigen(p) for p in budget_posten(x, "prive") if p["soort"] == "uitgave"),
+                      "in": sum(p["bedrag"] for p in budget_posten(x, "prive") if p["soort"] == "inkomst") + budget_zaak(x)["prive"]})
+    vorige = budget_schuif(nu, -1)
+    data = budget_ticket["data"]
+    if data and budget_ticket["staat"] == "klaar":
+        d = budget_dubbel(data["datum"], data["totaal"]) if data["totaal"] > 0 else None
+        data = {**data, "categorie": budget_cat_voor(data["winkel"], "prive")[0], "som": sum(x["prijs"] for x in data["regels"]),
+                "dubbel": f"{noem_bedrag(d['bedrag'])} bij {d['naam'] or 'onbekend'}" if d else ""}
+    return {**s, "nu": nu, "naam": budget_noem_maand(maand), "vorige": budget_schuif(maand, -1), "volgende": budget_schuif(maand, 1) if maand < nu else "",
+            "posten": posten, "reeks": [{**r, "kort": MAANDEN[int(r["maand"][5:]) - 1][:3]} for r in reeks], "vaste": budget_vaste(),
+            "potten": budget_potten(True), "zaakpotten": budget_potjes_zaak(), "tekort": [{"met": k, "bedrag": v} for k, v in budget_tekort().items()],
+            "categorieen": budget_cats(), "opzij": budget_opzij(), "meld": lees_instelling("budget_meld", "1") == "1",
+            "deel": int(lees_instelling("budget_deel", "50") or 50),
+            "verdeel": {"maand": vorige, "naam": budget_noem_maand(vorige), "cats": budget_te_verdelen(vorige)} if maand == nu else None,
+            "ticket": {"staat": budget_ticket["staat"], "fout": budget_ticket["fout"], "data": data}}
+
+
+def post_budget(g):
+    """Wijzigingen vanaf de pagina. Geeft een foutmelding of ''."""
+    doe = g.get("doe")
+    try:
+        if not doe:
+            return ""
+        if doe == "post":
+            bedrag = budget_centen(g["bedrag"])
+            if not bedrag:
+                return "Vul een bedrag in."
+            boek, soort = g.get("boek", "prive"), g.get("soort", "uitgave")
+            if boek not in ("prive", "zaak") or soort not in ("uitgave", "inkomst", "btw", "bijdrage"):
+                raise ValueError
+            dag = date.fromisoformat(g["datum"]) if g.get("datum") else date.today()
+            naam = maak_schoon(g.get("naam"), 60)
+            btw = int(g.get("btw") or 0)
+            if btw not in BUDGET_BTW:
+                raise ValueError
+            cat = int(g.get("categorie") or 0)
+            if soort == "uitgave" and not budget_cat(cat):
+                cat = budget_cat_voor(naam, boek)[0]
+            deel = max(0, min(100, int(g.get("deel") if g.get("deel") not in (None, "") else 100))) / 100
+            maand = budget_maand_van(dag)
+            if soort == "inkomst" and boek == "prive" and naam.casefold() in ("loon", "wedde", "salaris") and dag.day >= BUDGET_LOON_LAAT:
+                maand = budget_schuif(maand, 1)
+            if soort in ("btw", "bijdrage"):
+                boek, naam = "zaak", naam or ("btw" if soort == "btw" else "belastingen en bijdragen")
+            budget_nieuw(boek, soort, bedrag, dag, naam, cat if soort == "uitgave" else 0, deel, g.get("met", ""),
+                         btw if boek == "zaak" else 0, "hand", maand=maand)
+            if naam and soort == "uitgave":
+                budget_leer(boek, naam, categorie=cat)
+            if boek == "zaak" and soort == "inkomst" and naam:
+                budget_leer("zaak", naam, btw=btw)
+            if soort == "uitgave" and boek == "prive":
+                budget_waarschuw(cat, maand)
+        elif doe == "post-weg":
+            with db_slot, db:
+                db.execute("DELETE FROM budget_post WHERE id = ?", (int(g["id"]),))
+                db.execute("DELETE FROM budget_prijs WHERE post = ?", (int(g["id"]),))
+        elif doe == "post-cat":
+            post = next((p for p in budget_posten() if p["id"] == int(g["id"])), None)
+            cat = budget_cat(int(g["categorie"]))
+            if post and cat and cat["boek"] == post["boek"]:
+                budget_zet_cat(post, cat)
+        elif doe == "terug":
+            budget_terug(g.get("met", ""))
+        elif doe == "cat":
+            budget = budget_centen(g.get("budget") or 0)
+            with db_slot, db:
+                if g.get("id"):
+                    db.execute("UPDATE budget_cat SET budget = ?, week = ?, naam = COALESCE(NULLIF(?, ''), naam) WHERE id = ?",
+                               (budget, 1 if g.get("week") else 0, maak_schoon(g.get("naam"), 30), int(g["id"])))
+                elif naam := maak_schoon(g.get("naam"), 30):
+                    boek = g.get("boek", "prive")
+                    if boek not in ("prive", "zaak"):
+                        raise ValueError
+                    if budget_zoek_cat(naam, boek):
+                        return "Die categorie bestaat al."
+                    db.execute("INSERT INTO budget_cat (naam, boek, budget, week) VALUES (?, ?, ?, ?)", (met_hoofdletter(naam), boek, budget, 1 if g.get("week") else 0))
+        elif doe == "cat-weg":
+            c = budget_cat(int(g["id"]))
+            if c:
+                over = budget_zoek_cat("Overig" if c["boek"] == "prive" else "Overige kosten", c["boek"])
+                if not over or over["id"] == c["id"]:
+                    return "De categorie Overig kan niet weg."
+                with db_slot, db:
+                    db.execute("UPDATE budget_post SET categorie = ? WHERE categorie = ?", (over["id"], c["id"]))
+                    db.execute("UPDATE budget_vast SET categorie = ? WHERE categorie = ?", (over["id"], c["id"]))
+                    db.execute("DELETE FROM budget_cat WHERE id = ?", (c["id"],))
+        elif doe == "vast":
+            bedrag, dag, elke = budget_centen(g["bedrag"]), int(g["dag"]), int(g.get("elke") or 1)
+            naam = maak_schoon(g.get("naam"), 60)
+            start = g.get("start") or budget_maand_van(date.today())
+            if not naam or not bedrag or not 1 <= dag <= 31 or elke not in (1, 3, 12) or not re.fullmatch(r"\d{4}-(?:0[1-9]|1[0-2])", start):
+                return "Vul naam, bedrag en dag in."
+            boek = g.get("boek", "prive")
+            if boek not in ("prive", "zaak"):
+                raise ValueError
+            cat = int(g.get("categorie") or 0)
+            if not budget_cat(cat):
+                cat = budget_cat_voor(naam, boek)[0]
+            deel = max(0, min(100, int(g.get("deel") if g.get("deel") not in (None, "") else 100))) / 100
+            nummer = budget_nieuw_vast(naam, boek, bedrag, cat, dag, elke, start, deel, maak_schoon(g.get("met"), 30), int(g.get("btw") or 0))
+            if not g.get("terugwerkend"):
+                # De vervaldag van deze maand die al voorbij is, boek ik niet achteraf.
+                m = budget_maand_van(date.today())
+                v = next(x for x in budget_vaste() if x["id"] == nummer)
+                for x in (budget_schuif(m, -1), m):
+                    d = budget_vervalt(v, x)
+                    if d and d < date.today():
+                        zet_instelling(f"budget_vast_{nummer}_{x}", "1")
+        elif doe == "vast-weg":
+            with db_slot, db:
+                db.execute("DELETE FROM budget_vast WHERE id = ?", (int(g["id"]),))
+        elif doe == "pot":
+            if not budget_maak_pot(g.get("naam", ""), budget_centen(g.get("doel") or 0)):
+                return "Geef het potje een naam."
+        elif doe in ("pot-in", "pot-uit"):
+            p = next((p for p in budget_potten() if p["id"] == int(g["id"])), None)
+            bedrag = budget_centen(g["bedrag"])
+            if not p or not bedrag:
+                return "Vul een bedrag in."
+            if doe == "pot-uit" and bedrag > p["saldo"]:
+                return f"In {p['naam']} zit maar {noem_bedrag(p['saldo'])}."
+            budget_beweeg(p, bedrag if doe == "pot-in" else -bedrag)
+        elif doe == "pot-wijzig":
+            p = next((p for p in budget_potten() if p["id"] == int(g["id"])), None)
+            naam = met_hoofdletter(maak_schoon(g.get("naam"), 30))
+            if not p or not naam:
+                return "Geef het potje een naam."
+            if any(x["id"] != p["id"] and x["naam"].casefold() == naam.casefold() for x in budget_potten()):
+                return "Er is al een potje met die naam."
+            doel = budget_centen(g.get("doel") or 0)
+            saldo = budget_centen(g["saldo"]) if str(g.get("saldo", "")).strip() else p["saldo"]
+            with db_slot, db:
+                db.execute("UPDATE budget_pot SET naam = ?, doel = ? WHERE id = ?", (naam, doel, p["id"]))
+            if saldo != p["saldo"]:
+                budget_beweeg(p, saldo - p["saldo"], 0, "Saldo aangepast")
+        elif doe == "pot-verplaats":
+            alle = {p["id"]: p for p in budget_potten()}
+            van, naar, bedrag = alle.get(int(g["id"])), alle.get(int(g.get("naar") or 0)), budget_centen(g.get("bedrag") or 0)
+            if not van or not naar or van == naar or not bedrag:
+                return "Kies een bedrag en een ander potje."
+            if bedrag > van["saldo"]:
+                return f"In {van['naam']} zit maar {noem_bedrag(van['saldo'])}."
+            budget_beweeg(van, -bedrag, 0, f"Naar {naar['naam']}")
+            budget_beweeg(naar, bedrag, 0, f"Van {van['naam']}")
+        elif doe == "beweging-weg":
+            with db_slot, db:
+                db.execute("DELETE FROM budget_beweging WHERE id = ?", (int(g["id"]),))
+        elif doe == "pot-weg":
+            with db_slot, db:
+                db.execute("DELETE FROM budget_beweging WHERE pot = ?", (int(g["id"]),))
+                db.execute("DELETE FROM budget_pot WHERE id = ?", (int(g["id"]),))
+        elif doe == "verdeel":
+            maand, cat = g["van"], int(g["categorie"])
+            c = next((c for c in budget_te_verdelen(maand) if c["id"] == cat), None)
+            if not c:
+                return ""
+            alle = {p["id"]: p for p in budget_potten()}
+            potten = [(alle[int(i)], budget_centen(b)) for i, b in (g.get("potten") or {}).items() if str(b).strip() and int(i) in alle]
+            door = budget_centen(g.get("door") or 0)
+            if c["over"] < 0:
+                potten, door = [], -min(door, -c["over"])
+            elif door + sum(b for _, b in potten) > c["over"]:
+                return f"Dat is samen {noem_bedrag(door + sum(b for _, b in potten))}, maar er is maar {noem_bedrag(c['over'])} over."
+            budget_verdeel(maand, cat, door, potten)
+        elif doe == "instellen":
+            opzij, deel = int(g["opzij"]), int(g["deel"])
+            if not 0 <= opzij <= 90 or not 0 <= deel <= 100:
+                return "Kies een percentage tussen 0 en 90."
+            zet_instelling("budget_opzij", str(opzij))
+            zet_instelling("budget_deel", str(deel))
+            zet_instelling("budget_meld", "1" if g.get("meld") else "0")
+        elif doe == "foto":
+            return budget_foto(g.get("data"))
+        elif doe == "ticket":
+            return budget_bewaar_ticket(g)
+        elif doe == "ticket-weg":
+            budget_ticket.update(staat="", data=None, fout="")
+        else:
+            raise ValueError
+    except (ValueError, KeyError, TypeError):
+        return "Dat bedrag of die gegevens begrijp ik niet. Kijk ze even na."
+    return ""
+
+
+def budget_csv():
+    """Alle posten, voor in Excel of bij de boekhouder."""
+    namen = {c["id"]: c["naam"] for c in budget_cats()}
+    regels = ["datum;boek;soort;naam;categorie;bedrag;btw%;jouw deel"]
+    for p in budget_posten():
+        regels.append(";".join([p["datum"], p["boek"], p["soort"], re.sub(r"[;\r\n]", " ", re.sub(r"^([=+\-@])", r"'\1", p["naam"])),
+                                namen.get(p["categorie"], ""), f"{p['bedrag'] / 100:.2f}".replace(".", ","), str(p["btw"]),
+                                f"{budget_eigen(p) / 100:.2f}".replace(".", ",")]))
+    return ("﻿" + "\r\n".join(regels) + "\r\n").encode()
 # ---------------------------------------------------------------- Vooruitdenken
 #
 # De komende dagen met wat er vast staat en wat je dan meestal doet, met waarschuwingen en voorstellen.
@@ -14333,7 +15731,7 @@ def stel_wachtwoord_in():
 # Daarom kun je ze ook ophalen op je pc of een andere telefoon.
 
 BACKUP_MAP = Path(os.environ.get("ASSISTENT_BACKUPS", MAP / "backups"))
-BACKUP_TABELLEN = ("lesinhouden", "boodschappen", "taken", "gesprekken", "berichten", "geheugen", "verslagen", "commandos", "uren", "logboek", "tijdlijn", "kaarten", "gewoontes", "leerwerk", "vergeten", "dagboek", "plekken", "verblijven", "verborgen", "tijdlijn_weg")
+BACKUP_TABELLEN = ("budget_cat", "budget_post", "budget_vast", "budget_winkel", "budget_pot", "budget_beweging", "budget_verdeeld", "budget_prijs", "lesinhouden", "boodschappen", "taken", "gesprekken", "berichten", "geheugen", "verslagen", "commandos", "uren", "logboek", "tijdlijn", "kaarten", "gewoontes", "leerwerk", "vergeten", "dagboek", "plekken", "verblijven", "verborgen", "tijdlijn_weg")
 BACKUP_DAGEN = 7  # zoveel dagelijkse kopieën blijven op de telefoon staan
 MAX_BACKUP = 60_000_000
 
@@ -14614,6 +16012,8 @@ class Pagina(BaseHTTPRequestHandler):
             self.stuur(200, {"weg": [t["id"] for t in lees_timers("weg")][-50:]})
         elif self.path == "/api/leren":
             self.stuur(200, toon_leren())
+        elif self.path == "/api/budget.csv":
+            self.stuur(200, budget_csv(), "text/csv", bestand=f"budget-{date.today()}.csv")
         elif self.path == "/api/uren.csv":
             self.stuur(200, uren_csv(), "text/csv", bestand=f"uren-{date.today()}.csv")
         elif self.path == "/api/verslagen":
@@ -14649,7 +16049,7 @@ class Pagina(BaseHTTPRequestHandler):
         try:
             lengte = int(self.headers.get("Content-Length", 0))
             terugzetten = self.path == "/api/backup-terugzetten"
-            if not 0 <= lengte <= (MAX_BACKUP if terugzetten else 20000):
+            if not 0 <= lengte <= (MAX_BACKUP if terugzetten else 8_000_000 if self.path == "/api/budget" else 20000):
                 return self.stuur(413, {"fout": "Bericht te lang"})
             if terugzetten:
                 gelukt, tekst = zet_terug(self.rfile.read(lengte))
@@ -14733,6 +16133,9 @@ class Pagina(BaseHTTPRequestHandler):
             elif self.path == "/api/lessen":
                 fout = post_lessen(gegevens)
                 return self.stuur(200, {**toon_lessen(gegevens.get("dag", "")), "fout": fout})
+            elif self.path == "/api/budget":
+                fout = post_budget(gegevens)
+                return self.stuur(200, {**toon_budget(gegevens.get("maand", "")), "fout": fout})
             elif self.path == "/api/dagboek":
                 fout = post_dagboek(gegevens)
                 return self.stuur(200, {**toon_dagboek(gegevens.get("dag", "")), "fout": fout})
@@ -15484,6 +16887,38 @@ body[data-tab=lessen] :is(#chat, #gesprekken, #agenda), body:not([data-tab=lesse
   body[data-tab=lessen]:not([data-tab=home], [data-tab=chat]) { grid-template: "kop" auto "inhoud" minmax(0, 1fr) / minmax(0, 1fr); }
   #lessen { grid-area: inhoud; padding: 0 14px 24px; } #le-kop { padding-top: 6px; }
 }
+/* --- Budget --- */
+body[data-tab=budget]:not([data-tab=home], [data-tab=chat]) { grid-template: "nav zij" minmax(0, 1fr) / 108px minmax(0, 1fr); }
+body[data-tab=budget] :is(#chat, #gesprekken, #agenda), body:not([data-tab=budget]) #budget { display: none; }
+#budget { grid-area: zij; overflow-y: auto; padding: 0 24px 32px; } #budget > *, #bu-inhoud > * { width: 100%; max-width: 720px; margin-left: auto; margin-right: auto; flex: none; box-sizing: border-box; }
+#bu-kop { display: flex; align-items: center; gap: 8px; padding: 16px 0 4px; } #bu-kop > div { flex: 1; text-align: center; } #bu-kop h1 { margin: 0; padding: 0; font-size: 1.25rem; }
+#bu-kop .icoon { width: 48px; height: 48px; font-size: 1.8rem; } #bu-kop .icoon:disabled { opacity: .3; }
+#bu-status { min-height: 1.4em; font-size: .9rem; color: var(--zacht); text-align: center; }
+.bu-blok { margin-bottom: 12px; padding: 14px 16px; border: 1px solid var(--rand); border-radius: var(--rond); background: var(--kaart); } .bu-blok[hidden] { display: none; }
+.bu-blok h2 { margin: 0 0 8px; padding: 0; font-size: 1.05rem; color: var(--tekst); }
+.bu-groot { font-size: 2rem; font-weight: 700; margin: 0; } .bu-groot.min { color: var(--fout, #c0392b); }
+.bu-blok p { margin: 4px 0; }
+.bu-lijn { display: flex; justify-content: space-between; gap: 10px; align-items: baseline; padding: 6px 0; border-top: 1px solid var(--rand); } .bu-lijn:first-child { border-top: 0; }
+.bu-lijn > span:first-child { min-width: 0; overflow-wrap: anywhere; } .bu-lijn small { display: block; color: var(--zacht); font-size: .82rem; }
+.bu-lijn .bu-recht { white-space: nowrap; text-align: right; }
+.bu-balk { height: 8px; border-radius: 4px; background: var(--rand); overflow: hidden; margin: 2px 0 6px; } .bu-balk i { display: block; height: 100%; background: var(--accent); } .bu-balk i.vol { background: var(--fout, #c0392b); } .bu-balk i.bijna { background: #d68910; }
+.bu-rij { display: flex; gap: 8px; margin-bottom: 8px; } .bu-rij > * { flex: 1; min-width: 0; }
+#budget input:not([type=checkbox], [type=file]), #budget select { min-height: 44px; box-sizing: border-box; padding: 8px 10px; font: inherit; color: inherit; border: 1px solid var(--rand); border-radius: min(12px, var(--rond)); background: var(--vlak); }
+#bu-form { display: block; }
+.bu-deelblok { padding: 4px 0 10px; border-top: 1px solid var(--rand); } .bu-rij.bu-onder { align-items: flex-end; } .bu-rij.bu-onder > button { flex: 0 0 auto; min-height: 44px; margin: 0; }
+.bu-klap > summary { cursor: pointer; min-height: 36px; display: list-item; line-height: 36px; color: var(--accent); font-size: .9rem; } .bu-klap { padding-bottom: 4px; }
+.bu-klap .bu-lijn { flex-wrap: wrap; } #bu-posten .bu-lijn { flex-wrap: wrap; } .bu-recht select { max-width: 11em; } .bu-recht { margin-left: auto; }
+.bu-veld { min-width: 0; } .bu-veld input { width: 100%; }
+.bu-veld { display: flex; flex-direction: column; gap: 3px; font-size: .82rem; color: var(--zacht); }
+.bu-vink { display: flex; align-items: center; gap: 6px; flex: 0 0 auto !important; } .bu-vink input { width: 20px; height: 20px; }
+#budget .knop { margin: 0; min-height: 44px; } #budget .knop.hoofd { background: var(--accent); border-color: var(--accent); color: var(--op-accent); font-weight: 600; }
+#bu-reeks { display: flex; gap: 8px; align-items: flex-end; height: 120px; } #bu-reeks > div { flex: 1; display: flex; flex-direction: column; justify-content: flex-end; align-items: center; height: 100%; }
+#bu-reeks .bu-staven { display: flex; gap: 3px; align-items: flex-end; flex: 1; width: 100%; justify-content: center; } #bu-reeks i { width: 12px; border-radius: 3px 3px 0 0; background: var(--accent); min-height: 1px; } #bu-reeks i.in { opacity: .35; }
+#bu-reeks small { color: var(--zacht); font-size: .8rem; }
+@media (max-width: 760px) {
+  body[data-tab=budget]:not([data-tab=home], [data-tab=chat]) { grid-template: "kop" auto "inhoud" minmax(0, 1fr) / minmax(0, 1fr); }
+  #budget { grid-area: inhoud; padding: 0 14px 24px; } #bu-kop { padding-top: 6px; }
+}
 /* --- Verslagen --- */
 body[data-tab=verslagen]:not([data-tab=home], [data-tab=chat]) { grid-template: "nav zij" minmax(0, 1fr) / 108px minmax(0, 1fr); }
 body[data-tab=verslagen] :is(#chat, #gesprekken, #agenda), body:not([data-tab=verslagen]) #verslagen { display: none; }
@@ -15626,6 +17061,7 @@ nav .let-op { color: var(--fout); }
 <button type="button" data-naar="tijd" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3.5 2"/></svg><span>Mijn tijd</span><b class="tel" hidden></b></button>
 <button type="button" data-naar="taken" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 7 2 2 3-4M4 16l2 2 3-4M13 7h7M13 16h7"/></svg><span>Taken</span><b class="tel" hidden></b></button>
 <button type="button" data-naar="lessen" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 6c-2-1.5-5-2-9-2v14c4 0 7 .5 9 2 2-1.5 5-2 9-2V4c-4 0-7 .5-9 2zM12 6v14"/></svg><span>Lesinhouden</span><b class="tel" hidden></b></button>
+<button type="button" data-naar="budget" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 6.5A7 7 0 1 0 17 17.5M4 10h9M4 14h8"/></svg><span>Budget</span><b class="tel" hidden></b></button>
 <button type="button" data-naar="verslagen" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h9l4 4v14H6z"/><path d="M9.5 11h6M9.5 15h6"/></svg><span>Verslagen</span><b class="tel" hidden></b></button>
 <button type="button" data-naar="lijst" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h3l2 10h10l2-7H7"/><circle cx="9.5" cy="19" r="1"/><circle cx="16.5" cy="19" r="1"/></svg><span>Boodschappen</span><b class="tel" hidden></b></button>
 <button type="button" data-naar="meer" aria-pressed="false" aria-label="Instellingen" title="Instellingen"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="3"/><circle cx="8" cy="17" r="3"/></svg><span>Instellingen</span></button></nav>
@@ -15774,6 +17210,46 @@ nav .let-op { color: var(--fout); }
   <p id="le-status" role="status"></p>
   <div id="le-lijst"></div>
   <p class="zacht">Vertel wat je in de les doet. Ik maak er een nette tekst van, jij kopieert die en plakt ze in Smartschool. In Smartschool zelf kan ik niets invullen. Je kunt ook zeggen: "nieuwe lesinhoud voor 2B".</p>
+</section>
+<section id="budget">
+  <div id="bu-kop">
+    <button type="button" class="icoon" id="bu-terug" aria-label="Vorige maand">‹</button>
+    <div><h1 id="bu-maand"></h1></div>
+    <button type="button" class="icoon" id="bu-verder" aria-label="Volgende maand">›</button>
+  </div>
+  <p id="bu-status" role="status"></p>
+  <div id="bu-inhoud">
+    <div class="bu-blok" id="bu-top"></div>
+    <div class="bu-blok" id="bu-verdeel" hidden></div>
+    <div class="bu-blok">
+      <h2>Toevoegen</h2>
+      <form id="bu-form">
+        <div class="bu-rij">
+          <select id="bu-soort" aria-label="Wat"><option value="uitgave">Uitgave</option><option value="inkomst">Inkomst</option><option value="bijdrage">Belasting of bijdrage betaald</option><option value="btw">Btw betaald</option></select>
+          <select id="bu-boek" aria-label="Boek"><option value="prive">Privé</option><option value="zaak">Zaak</option></select>
+        </div>
+        <div class="bu-rij"><input id="bu-bedrag" inputmode="decimal" placeholder="Bedrag (met btw)" aria-label="Bedrag"><input id="bu-datum" type="date" aria-label="Datum"></div>
+        <div class="bu-rij"><input id="bu-naam" maxlength="60" placeholder="Winkel, klant of omschrijving" aria-label="Omschrijving"></div>
+        <div class="bu-rij"><select id="bu-cat" aria-label="Categorie"></select><select id="bu-btw" aria-label="Btw"><option value="21">21% btw</option><option value="6">6% btw</option><option value="0">Zonder btw</option></select></div>
+        <div class="bu-rij" id="bu-deelrij"><label class="bu-vink"><input type="checkbox" id="bu-gedeeld"> Gedeeld</label><input id="bu-met" maxlength="30" placeholder="Met wie" aria-label="Met wie"><input id="bu-deel" inputmode="numeric" aria-label="Mijn deel in procent"></div>
+        <button class="knop hoofd" id="bu-bewaar">Bewaar</button>
+      </form>
+    </div>
+    <div class="bu-blok"><h2>Categorieën</h2><div id="bu-cats"></div></div>
+    <div class="bu-blok" id="bu-zaak"></div>
+    <div class="bu-blok" id="bu-potten"></div>
+    <div class="bu-blok" id="bu-vast"></div>
+    <div class="bu-blok"><h2>Laatste zes maanden</h2><div id="bu-reeks"></div></div>
+    <div class="bu-blok">
+      <h2>Kasticket</h2>
+      <p class="zacht">Neem een foto van je ticket en kies ze hier. Het lezen gebeurt op je telefoon en kan enkele minuten duren. Je kijkt alles na voor het bewaard wordt.</p>
+      <input type="file" id="bu-foto" accept="image/*" hidden><button type="button" class="knop" id="bu-fotoknop">Foto kiezen</button>
+      <div id="bu-ticket"></div>
+    </div>
+    <div class="bu-blok"><h2>Alle bewegingen</h2><div id="bu-posten"></div><a class="link" href="/api/budget.csv">Downloaden voor Excel</a></div>
+    <div class="bu-blok" id="bu-instel"></div>
+    <p class="zacht">Zeg gewoon: "32 euro bij Colruyt", "84 euro bij Delhaize gedeeld", "Janssens heeft 1210 euro betaald", "hoeveel heb ik nog voor boodschappen?". Alles blijft op je telefoon.</p>
+  </div>
 </section>
 <section id="verslagen">
   <form id="v-form" autocomplete="off">
@@ -16855,7 +18331,7 @@ zetKlaar();
 $("wis").onclick = () => doe("/api/wis-afgevinkt", {});
 // --- Menu ---
 // Op een telefoon schuift het menu van links in beeld. Op een breed scherm staat het er altijd.
-const KOPPEN = {home: "Home", chat: "Gesprekken", agenda: "Agenda", tijdlijn: "Tijdlijn", tijd: "Mijn tijd", taken: "Taken", lessen: "Lesinhouden", verslagen: "Verslagen", lijst: "Boodschappen", meer: "Instellingen"};
+const KOPPEN = {home: "Home", chat: "Gesprekken", agenda: "Agenda", tijdlijn: "Tijdlijn", tijd: "Mijn tijd", taken: "Taken", budget: "Budget", lessen: "Lesinhouden", verslagen: "Verslagen", lijst: "Boodschappen", meer: "Instellingen"};
 function zetMenu(open) {
   if (open === document.body.classList.contains("menu")) return;
   document.body.classList.toggle("menu", open); $("m-knop").setAttribute("aria-expanded", open);
@@ -16875,6 +18351,7 @@ function kies(tab) {
   $("berichten").scrollTop = $("berichten").scrollHeight;
   if (tab === "meer") { toonVoorbeelden(); toonStemmen(); toonSnelheid(); }
   if (tab === "verslagen") haalVerslagen();
+  if (tab === "budget") haalBudget();
   if (tab === "lessen") haalLessen();
   if (tab === "agenda") toonBeeld();
   if (tab === "tijdlijn") openLijn();
@@ -18604,6 +20081,261 @@ function lesFase(fase, tekst) {
   $("le-status").textContent = tekst;
   const mic = $("le-mic"); if (!mic) return;
   mic.setAttribute("aria-pressed", ["start", "luistert"].includes(fase)); mic.textContent = fase === "luistert" ? "Klaar" : fase === "start" ? "Stoppen" : "Inspreken";
+}
+// --- Budget ---
+const bud = {data: null, maand: "", klok: 0, regels: null, filter: "", open: new Set()};
+const buEuro = c => (c < 0 ? "-" : "") + "€ " + (Math.abs(c) / 100).toLocaleString("nl-BE", {minimumFractionDigits: c % 100 ? 2 : 0, maximumFractionDigits: 2});
+const buVak = (ph, waarde = "", type = "text") => { const e = maak("input"); e.type = type; e.placeholder = ph; e.value = waarde; e.setAttribute("aria-label", ph); if (type === "text") e.maxLength = 60; return e; };
+const buKies = (lijst, waarde, label) => { const e = maak("select"); e.setAttribute("aria-label", label); for (const [v, t] of lijst) { const o = maak("option", "", t); o.value = v; e.append(o); } e.value = waarde; return e; };
+const buRij = (...e) => { const r = maak("div", "bu-rij"); r.append(...e); return r; };
+const buKnop = (tekst, doe, klas = "knop") => kiesbaar("button", klas, "", doe, tekst);
+const buLijn = (links, onder, rechts) => { const r = maak("div", "bu-lijn"), l = maak("span", "", links); if (onder) l.append(maak("small", "", onder)); const d = maak("span", "bu-recht"); d.append(...[rechts].flat()); r.append(l, d); return r; };
+async function vraagBudget(gegevens = {}) {
+  const r = await fetch("/api/budget", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({maand: bud.maand, ...gegevens})}).catch(() => null);
+  if (r?.status === 401) { location.reload(); return null; }
+  const s = r && r.ok ? await r.json() : null;
+  if (!s) { $("bu-status").textContent = "Geen verbinding met de assistent."; return null; }
+  $("bu-status").textContent = s.fout || "";
+  bud.data = s; bud.maand = s.maand; toonBudget();
+  return s;
+}
+async function haalBudget() {
+  clearTimeout(bud.klok);
+  if (document.body.dataset.tab !== "budget") return;
+  // Niet hertekenen terwijl je typt.
+  if (!$("budget").contains(document.activeElement) || !/^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName)) await vraagBudget();
+  clearTimeout(bud.klok); bud.klok = setTimeout(haalBudget, bud.data?.ticket.staat === "bezig" ? 4000 : 20000);
+}
+$("bu-terug").onclick = () => { bud.maand = bud.data.vorige; vraagBudget(); };
+$("bu-verder").onclick = () => { bud.maand = bud.data.volgende; vraagBudget(); };
+function buFormCats() {
+  const soort = $("bu-soort").value, boek = $("bu-boek").value, s = bud.data;
+  if (!s) return;
+  const oud = $("bu-cat").value;
+  $("bu-cat").replaceChildren(...[["", "Categorie zelf kiezen"], ...s.categorieen.filter(c => c.boek === boek).map(c => [c.id, c.naam])].map(([v, t]) => { const o = maak("option", "", t); o.value = v; return o; }));
+  $("bu-cat").value = [...$("bu-cat").options].some(o => o.value === oud) ? oud : "";
+  const vast = soort === "btw" || soort === "bijdrage";
+  $("bu-boek").hidden = vast; $("bu-cat").hidden = soort !== "uitgave"; $("bu-btw").hidden = vast || boek !== "zaak";
+  $("bu-deelrij").hidden = soort !== "uitgave" || boek !== "prive";
+  $("bu-met").hidden = $("bu-deel").hidden = !$("bu-gedeeld").checked;
+}
+$("bu-soort").onchange = $("bu-boek").onchange = buFormCats;
+$("bu-gedeeld").onchange = () => { $("bu-deel").value = bud.data?.deel ?? 50; buFormCats(); };
+$("bu-form").onsubmit = async e => {
+  e.preventDefault();
+  $("bu-bewaar").disabled = true;
+  const soort = $("bu-soort").value, boek = soort === "btw" || soort === "bijdrage" ? "zaak" : $("bu-boek").value;
+  const s = await vraagBudget({doe: "post", soort, boek, bedrag: $("bu-bedrag").value, datum: $("bu-datum").value, naam: $("bu-naam").value, categorie: $("bu-cat").value,
+    btw: boek === "zaak" && soort !== "btw" && soort !== "bijdrage" ? $("bu-btw").value : 0, deel: $("bu-gedeeld").checked && boek === "prive" ? $("bu-deel").value : 100, met: $("bu-met").value});
+  $("bu-bewaar").disabled = false;
+  if (s && !s.fout) { for (const id of ["bu-bedrag", "bu-naam", "bu-met"]) $(id).value = ""; $("bu-gedeeld").checked = false; buFormCats(); $("bu-status").textContent = "Bewaard."; }
+};
+function toonBudget() {
+  const s = bud.data;
+  $("bu-maand").textContent = s.naam[0].toUpperCase() + s.naam.slice(1);
+  $("bu-terug").disabled = false; $("bu-verder").disabled = !s.volgende;
+  // Bovenaan: nog vrij te besteden.
+  const groot = maak("p", "bu-groot" + (s.vrij < 0 ? " min" : ""), buEuro(s.vrij));
+  $("bu-top").replaceChildren(maak("h2", "", "Nog vrij te besteden"), groot,
+    maak("p", "zacht", `Inkomen ${buEuro(s.inkomen)} (waarvan ${buEuro(s.zaak.prive)} uit je zaak), uitgegeven ${buEuro(s.uit)}` + (s.komt ? `, vaste kosten die nog komen ${buEuro(s.komt)}` : "") + (s.gespaard ? `, gespaard ${buEuro(s.gespaard)}` : "") + "."),
+    ...s.tekort.map(t => buLijn(`Nog te krijgen${t.met ? " van " + t.met : ""}`, "", [buEuro(t.bedrag), " ", buKnop("Betaald", () => vraagBudget({doe: "terug", met: t.met}), "link")])));
+  buVerdeel(s);
+  if (!$("bu-datum").value) $("bu-datum").value = new Date().toLocaleDateString("sv-SE");
+  buFormCats();
+  buCats(s); buZaak(s); buPotten(s); buVast(s); buReeks(s); buPosten(s); buTicket(s); buInstel(s);
+}
+function buCats(s) {
+  const rijen = [];
+  for (const c of s.cats) {
+    const e = maak("div"), deel = c.gepland > 0 ? (c.uit + c.komt) / c.gepland : 0, sleutel = "cat" + c.id;
+    let onder = c.door ? `${buEuro(c.door)} meegenomen van vorige maand` : "";
+    if (c.week_budget) onder = [onder, `deze week ${buEuro(c.week_uit)} van ${buEuro(c.week_budget)}`].filter(Boolean).join(", ");
+    const posten = s.posten.filter(p => p.categorie === c.id && p.soort === "uitgave");
+    e.append(buLijn(c.naam, onder, [c.gepland ? `${buEuro(c.over)} over` : buEuro(c.uit), " ", buKnop("Budget", () => buBudgetForm(e, c), "link")]));
+    if (c.gepland > 0) { const balk = maak("div", "bu-balk"), i = maak("i", deel >= 1 ? "vol" : deel >= .8 ? "bijna" : ""); i.style.width = Math.min(100, deel * 100) + "%"; balk.append(i); e.append(balk); }
+    if (posten.length) e.append(buUitklap(sleutel, `${posten.length} ${posten.length > 1 ? "bewegingen" : "beweging"}`, () => posten.map(p => buPost(s, p))));
+    rijen.push(e);
+  }
+  const nieuw = buVak("Nieuwe categorie"), boek = buKies([["prive", "Privé"], ["zaak", "Zaak"]], "prive", "Boek");
+  rijen.push(buRij(nieuw, boek, buKnop("Toevoegen", () => nieuw.value.trim() && vraagBudget({doe: "cat", naam: nieuw.value, boek: boek.value}))));
+  $("bu-cats").replaceChildren(...rijen);
+}
+// Een stuk dat open blijft staan als het scherm ververst.
+function buUitklap(sleutel, titel, inhoud) {
+  const d = maak("details", "bu-klap"); d.open = bud.open.has(sleutel);
+  d.append(maak("summary", "", titel), ...inhoud());
+  d.ontoggle = () => d.open ? bud.open.add(sleutel) : bud.open.delete(sleutel);
+  return d;
+}
+function buBudgetForm(e, c) {
+  if (e.querySelector("form")) return e.querySelector("form").remove();
+  const f = maak("form"), bedrag = buVak("Budget per maand", c.budget ? String(c.budget / 100).replace(".", ",") : ""), week = maak("label", "bu-vink"), v = maak("input");
+  bedrag.inputMode = "decimal"; v.type = "checkbox"; v.checked = !!c.week_budget; week.append(v, " ook per week");
+  f.append(buRij(bedrag, week), buRij(buKnop("Bewaar budget", () => f.requestSubmit(), "knop hoofd"), zeker(maak("button", "link", "Categorie verwijderen"), () => vraagBudget({doe: "cat-weg", id: c.id}))));
+  f.onsubmit = x => { x.preventDefault(); vraagBudget({doe: "cat", id: c.id, budget: bedrag.value || 0, week: v.checked}); };
+  e.append(f); bedrag.focus();
+}
+function buVerdeel(s) {
+  const d = s.verdeel, blok = $("bu-verdeel");
+  blok.hidden = !d || !d.cats.length;
+  if (blok.hidden) return blok.replaceChildren();
+  const veld = (tekst, vak) => { const l = maak("label", "bu-veld", tekst); l.append(vak); return l; };
+  const getal = v => Math.round(parseFloat(String(v).replace(",", ".") || 0) * 100) || 0;
+  blok.replaceChildren(maak("h2", "", `Over van ${d.naam}: jij kiest`), ...d.cats.map(c => {
+    const e = maak("div", "bu-deelblok"), over = c.over;
+    if (over < 0) {
+      e.append(buLijn(c.naam, `${buEuro(-over)} te veel uitgegeven`, []), buRij(buKnop("Meenemen naar deze maand", () => vraagBudget({doe: "verdeel", van: d.maand, categorie: c.id, door: -over / 100})), buKnop("Niet meenemen", () => vraagBudget({doe: "verdeel", van: d.maand, categorie: c.id}))));
+      return e;
+    }
+    const vakken = s.potten.map(p => { const v = buVak("0"); v.inputMode = "decimal"; v.setAttribute("aria-label", `Naar ${p.naam}`); return [p, v]; });
+    const door = buVak("0"); door.inputMode = "decimal"; door.setAttribute("aria-label", "Doorschuiven");
+    const stand = maak("p", "zacht"), alle = [...vakken.map(([, v]) => v), door];
+    const rest = () => over - alle.reduce((a, v) => a + getal(v.value), 0);
+    const tel = () => { const r = rest(); stand.textContent = r < 0 ? `${buEuro(-r)} te veel verdeeld` : `Nog te verdelen: ${buEuro(r)}`; stand.classList.toggle("mis", r < 0); };
+    const regel = (naam, v) => { v.oninput = tel; const r = buRij(veld(naam, v), buKnop("Rest hierheen", () => { const n = getal(v.value) + rest(); if (n >= 0) v.value = String(n / 100).replace(".", ","); tel(); }, "link")); r.classList.add("bu-onder"); return r; };
+    e.append(buLijn(c.naam, `${buEuro(over)} over`, []), ...vakken.map(([p, v]) => regel(`Naar ${p.naam}`, v)), regel("Doorschuiven naar deze maand", door), stand,
+      buRij(buKnop("Zo verdelen", () => vraagBudget({doe: "verdeel", van: d.maand, categorie: c.id, potten: Object.fromEntries(vakken.map(([p, v]) => [p.id, v.value])), door: door.value || 0}), "knop hoofd")));
+    tel();
+    return e;
+  }), maak("p", "zacht", "Mist er een potje? Maak het hieronder bij Spaarpotjes. Wat je niet verdeelt, verschuift niet."));
+}
+function buZaak(s) {
+  const z = s.zaak, p = s.zaakpotten;
+  $("bu-zaak").replaceChildren(maak("h2", "", "Zaak"),
+    buLijn("Omzet zonder btw", "", buEuro(z.omzet)), buLijn("Kosten zonder btw", "", buEuro(z.kosten)), buLijn("Winst", "", buEuro(z.winst)),
+    buLijn(`Opzij voor belastingen en bijdragen (${s.opzij}%)`, "", buEuro(z.opzij)), buLijn("Telt als privé-inkomen", "", buEuro(z.prive)),
+    buLijn("Btw-potje nu", "btw ontvangen min afgetrokken en betaald", buEuro(p.btw)), buLijn("Belastingpotje nu", "opzij gezet min al betaald", buEuro(p.belasting)),
+    maak("p", "zacht", "Een schatting voor je budget, geen boekhouding of btw-aangifte."));
+}
+function buPotten(s) {
+  const e = [maak("h2", "", "Spaarpotjes")];
+  const komma = c => c ? String(c / 100).replace(".", ",") : "";
+  for (const p of s.potten) {
+    const blok = maak("div", "bu-deelblok"), bedrag = buVak("Bedrag"); bedrag.inputMode = "decimal";
+    blok.append(buLijn(p.naam, p.doel ? `doel ${buEuro(p.doel)}` : "", buEuro(p.saldo)));
+    if (p.doel) { const balk = maak("div", "bu-balk"), i = maak("i"); i.style.width = Math.max(0, Math.min(100, p.saldo / p.doel * 100)) + "%"; balk.append(i); blok.append(balk); }
+    blok.append(buRij(bedrag, buKnop("Erin", () => vraagBudget({doe: "pot-in", id: p.id, bedrag: bedrag.value})), buKnop("Eruit", () => vraagBudget({doe: "pot-uit", id: p.id, bedrag: bedrag.value}))));
+    blok.append(buUitklap("pot" + p.id, "Beheren", () => {
+      const naam = buVak("Naam", p.naam), doel = buVak("Doel", komma(p.doel)), saldo = buVak("Saldo", komma(p.saldo) || "0"), verplaats = buVak("Bedrag");
+      doel.inputMode = saldo.inputMode = verplaats.inputMode = "decimal";
+      const veld = (tekst, vak) => { const l = maak("label", "bu-veld", tekst); l.append(vak); return l; };
+      const naar = buKies(s.potten.filter(x => x.id !== p.id).map(x => [x.id, x.naam]), s.potten.find(x => x.id !== p.id)?.id ?? "", "Naar potje");
+      return [buRij(veld("Naam", naam), veld("Doel", doel), veld("Er zit nu in", saldo)),
+        buRij(buKnop("Wijziging bewaren", () => vraagBudget({doe: "pot-wijzig", id: p.id, naam: naam.value, doel: doel.value || 0, saldo: saldo.value === (komma(p.saldo) || "0") ? "" : saldo.value}), "knop hoofd")),
+        maak("p", "zacht", "Pas je \"Er zit nu in\" aan, dan verandert je vrij te besteden bedrag niet."),
+        ...(s.potten.length > 1 ? [buRij(verplaats, naar, buKnop("Verplaats", () => vraagBudget({doe: "pot-verplaats", id: p.id, naar: naar.value, bedrag: verplaats.value || 0})))] : []),
+        ...p.bewegingen.map(b => buLijn(b.naam, dagKort(b.gemaakt.slice(0, 10)), [(b.bedrag > 0 ? "+ " : "") + buEuro(b.bedrag), " ", zeker(maak("button", "link", "Weg"), () => vraagBudget({doe: "beweging-weg", id: b.id}))])),
+        zeker(maak("button", "link", "Potje verwijderen"), () => vraagBudget({doe: "pot-weg", id: p.id}))];
+    }));
+    e.push(blok);
+  }
+  const naam = buVak("Nieuw potje"), doel = buVak("Doel (mag leeg)"); doel.inputMode = "decimal";
+  e.push(buRij(naam, doel, buKnop("Maak", () => naam.value.trim() && vraagBudget({doe: "pot", naam: naam.value, doel: doel.value || 0}))));
+  $("bu-potten").replaceChildren(...e);
+}
+const BU_ELKE = {1: "elke maand", 3: "om de 3 maanden", 12: "elk jaar"};
+function buVast(s) {
+  const namen = Object.fromEntries(s.categorieen.map(c => [c.id, c.naam]));
+  const e = [maak("h2", "", "Vaste kosten")];
+  for (const v of s.vaste) e.push(buLijn(v.naam, `op de ${v.dag}, ${BU_ELKE[v.elke]}, ${namen[v.categorie] || ""}${v.boek === "zaak" ? ", zaak" : ""}${v.deel < 1 ? `, mijn deel ${Math.round(v.deel * 100)}%` : ""}`, [buEuro(v.bedrag), " ", zeker(maak("button", "link", "Weg"), () => vraagBudget({doe: "vast-weg", id: v.id}))]));
+  const naam = buVak("Naam, bv. huur"), bedrag = buVak("Bedrag"), dag = buVak("Dag van de maand"), elke = buKies([["1", "elke maand"], ["3", "om de 3 maanden"], ["12", "elk jaar"]], "1", "Hoe vaak");
+  const boek = buKies([["prive", "Privé"], ["zaak", "Zaak"]], "prive", "Boek"), start = buVak("Eerste maand", s.nu, "month"), deel = buVak("Mijn deel %", "100");
+  bedrag.inputMode = "decimal"; dag.inputMode = deel.inputMode = "numeric";
+  e.push(maak("h2", "", "Vaste kost toevoegen"), buRij(naam, bedrag), buRij(dag, elke), buRij(start, boek, deel),
+    buRij(buKnop("Voeg toe", () => vraagBudget({doe: "vast", naam: naam.value, bedrag: bedrag.value, dag: dag.value, elke: elke.value, start: start.value, boek: boek.value, deel: deel.value, btw: boek.value === "zaak" ? 21 : 0}), "knop hoofd")));
+  $("bu-vast").replaceChildren(...e);
+}
+function buReeks(s) {
+  const top = Math.max(1, ...s.reeks.flatMap(r => [r.uit, r.in]));
+  $("bu-reeks").replaceChildren(...s.reeks.map(r => {
+    const e = maak("div"), st = maak("div", "bu-staven"), a = maak("i"), b = maak("i", "in");
+    a.style.height = Math.max(0, r.uit) / top * 100 + "%"; b.style.height = Math.max(0, r.in) / top * 100 + "%";
+    a.title = "uitgegeven " + buEuro(r.uit); b.title = "inkomen " + buEuro(r.in);
+    st.append(a, b); e.append(st, maak("small", "", r.kort)); e.setAttribute("aria-label", `${r.kort}: uitgegeven ${buEuro(r.uit)}, inkomen ${buEuro(r.in)}`); return e;
+  }));
+}
+const BU_SOORT = {inkomst: "inkomst", btw: "btw betaald", bijdrage: "bijdrage betaald", uitgave: ""};
+function buPost(s, p) {
+  const onder = [dagKort(p.datum), p.cat, p.boek === "zaak" ? "zaak" : "", BU_SOORT[p.soort], p.deel < 1 ? `gedeeld, mijn deel ${buEuro(Math.round(p.bedrag * p.deel))}${p.terug ? ", terugbetaald" : ""}` : "", p.boek === "zaak" && ["uitgave", "inkomst"].includes(p.soort) ? p.btw + "% btw" : ""].filter(Boolean).join(", ");
+  const rij = buLijn(p.naam || p.cat || BU_SOORT[p.soort], onder, [(p.soort === "inkomst" ? "+ " : "") + buEuro(p.bedrag), " "]);
+  if (p.soort === "uitgave") {
+    const k = buKies(s.categorieen.filter(c => c.boek === p.boek).map(c => [c.id, c.naam]), p.categorie, "Andere categorie");
+    k.onchange = () => { k.blur(); vraagBudget({doe: "post-cat", id: p.id, categorie: k.value}); };
+    rij.querySelector(".bu-recht").append(k, " ");
+  }
+  rij.querySelector(".bu-recht").append(zeker(maak("button", "link", "Weg"), () => vraagBudget({doe: "post-weg", id: p.id})));
+  return rij;
+}
+function buPosten(s) {
+  const keuzes = [["", "Alles"], ["inkomst", "Inkomsten"], ["zaak", "Zaak"], ...s.categorieen.map(c => [String(c.id), c.naam + (c.boek === "zaak" ? " (zaak)" : "")])];
+  if (!keuzes.some(([v]) => v === bud.filter)) bud.filter = "";
+  const kies = buKies(keuzes, bud.filter, "Toon categorie");
+  kies.onchange = () => { bud.filter = kies.value; kies.blur(); buPosten(s); };
+  const lijst = s.posten.filter(p => !bud.filter || (bud.filter === "inkomst" ? p.soort === "inkomst" : bud.filter === "zaak" ? p.boek === "zaak" : p.soort === "uitgave" && String(p.categorie) === bud.filter));
+  const uit = lijst.filter(p => p.soort === "uitgave").reduce((a, p) => a + Math.round(p.bedrag * p.deel), 0);
+  $("bu-posten").replaceChildren(buRij(kies), maak("p", "zacht", bud.filter && bud.filter !== "inkomst" ? `Uitgegeven (jouw deel): ${buEuro(uit)}` : ""),
+    ...(lijst.length ? lijst.map(p => buPost(s, p)) : [maak("p", "zacht", "Niets gevonden in deze maand.")]));
+}
+function buInstel(s) {
+  const opzij = buVak("Percentage opzij", s.opzij), deel = buVak("Mijn deel bij gedeeld", s.deel), meld = maak("label", "bu-vink"), v = maak("input");
+  opzij.inputMode = deel.inputMode = "numeric"; v.type = "checkbox"; v.checked = s.meld; meld.append(v, " Melding bij 80% en 100%");
+  const rij = (t, e) => { const r = maak("div", "bu-lijn"); r.append(maak("span", "", t), e); return r; };
+  $("bu-instel").replaceChildren(maak("h2", "", "Instellen"), rij("% van de winst opzij", opzij), rij("Mijn deel bij gedeeld (%)", deel), meld,
+    buRij(buKnop("Bewaar", () => vraagBudget({doe: "instellen", opzij: opzij.value, deel: deel.value, meld: v.checked}))));
+}
+$("bu-fotoknop").onclick = () => $("bu-foto").click();
+// Een scheef ticket leest het model slecht (bedragen schuiven een regel op). Zoek de hoek waarbij de tekstregels het scherpst zijn.
+function buHoek(beeld) {
+  const s = 500 / Math.max(beeld.width, beeld.height), w = Math.round(beeld.width * s), h = Math.round(beeld.height * s);
+  const doek = document.createElement("canvas"); doek.width = w; doek.height = h;
+  const g = doek.getContext("2d", {willReadFrequently: true}); g.drawImage(beeld, 0, 0, w, h);
+  const d = g.getImageData(0, 0, w, h).data, punten = [];
+  for (let y = 1; y < h; y++) for (let x = w * .2 | 0; x < w * .8; x++) {
+    const i = (y * w + x) * 4, j = i - w * 4;
+    if (Math.abs(d[i + 1] - d[j + 1]) > 50) punten.push(x - w / 2, y);
+  }
+  let beste = 0, score = 0;
+  for (let graden = -10; graden <= 10; graden += .5) {
+    const t = Math.tan(graden * Math.PI / 180), rij = new Float64Array(h + w);
+    for (let i = 0; i < punten.length; i += 2) rij[Math.round(punten[i + 1] - punten[i] * t) + (w >> 1)]++;
+    const som = rij.reduce((a, v) => a + v * v, 0);
+    if (som > score) { score = som; beste = graden; }
+  }
+  return beste;
+}
+async function buVerklein(bestand) {
+  const beeld = await createImageBitmap(bestand, {imageOrientation: "from-image"}), schaal = Math.min(1, 1600 / Math.max(beeld.width, beeld.height));
+  const w = Math.round(beeld.width * schaal), h = Math.round(beeld.height * schaal), a = -buHoek(beeld) * Math.PI / 180;
+  const doek = document.createElement("canvas"); doek.width = w; doek.height = h;
+  const g = doek.getContext("2d"); g.fillStyle = "#888"; g.fillRect(0, 0, w, h); g.translate(w / 2, h / 2); g.rotate(a); g.drawImage(beeld, -w / 2, -h / 2, w, h);
+  return doek.toDataURL("image/jpeg", .85);
+}
+$("bu-foto").onchange = async () => {
+  const bestand = $("bu-foto").files[0]; $("bu-foto").value = "";
+  if (!bestand) return;
+  let data = "";
+  try { data = await buVerklein(bestand); } catch { $("bu-status").textContent = "Deze foto kan ik niet openen."; return; }
+  await vraagBudget({doe: "foto", data}); haalBudget();
+};
+function buTicket(s) {
+  const t = s.ticket, e = $("bu-ticket");
+  $("bu-fotoknop").disabled = t.staat === "bezig";
+  if (t.staat !== "klaar") { bud.regels = null; e.replaceChildren(maak("p", "zacht", t.staat === "bezig" ? "Ik lees je kasticket…" : t.fout || "")); if (t.staat === "fout") e.append(buKnop("Sluiten", () => vraagBudget({doe: "ticket-weg"}), "link")); return; }
+  const d = t.data, sleutel = JSON.stringify(d);
+  if (bud.regels === sleutel && e.childElementCount) return;  // wat je al aangepast hebt blijft staan
+  bud.regels = sleutel;
+  const komma = c => String(c / 100).replace(".", ",");
+  const winkel = buVak("Winkel", d.winkel), datum = buVak("Datum", d.datum, "date"), totaal = buVak("Totaal", komma(d.totaal));
+  const cat = buKies(s.categorieen.filter(c => c.boek === "prive").map(c => [c.id, c.naam]), d.categorie, "Categorie");
+  const regels = d.regels.map(r => { const p = buVak("Product", r.product), a = buVak("Aantal", String(r.aantal)), pr = buVak("Prijs", komma(r.prijs)); a.style.flex = ".4"; pr.style.flex = ".6"; const rij = buRij(p, a, pr, buKnop("✕", () => rij.remove(), "link")); rij.wat = () => ({product: p.value, aantal: a.value.replace(",", "."), prijs: pr.value}); return rij; });
+  const klopt = !d.som || Math.abs(d.som - d.totaal) <= 1, prijzen = maak("label", "bu-vink"), pv = maak("input");
+  pv.type = "checkbox"; pv.checked = klopt; prijzen.append(pv, " Prijzen per product bewaren");
+  const gedeeld = maak("label", "bu-vink"), v = maak("input"), met = buVak("Met wie"), vervang = maak("label", "bu-vink"), w = maak("input");
+  v.type = w.type = "checkbox"; gedeeld.append(v, " Gedeeld"); w.checked = !!d.dubbel; vervang.append(w, ` Zelfde als ${d.dubbel}: niet dubbel tellen`);
+  e.replaceChildren(maak("p", "zacht", "Kijk alles na." + (!klopt ? ` Let op: de regels tellen op tot ${buEuro(d.som)}, het totaal is ${buEuro(d.totaal)}.` : "")),
+    buRij(winkel, datum), buRij(totaal, cat), ...regels, ...(regels.length ? [prijzen] : []), buRij(gedeeld, met), ...(d.dubbel ? [vervang] : []),
+    buRij(buKnop("Bewaar ticket", () => vraagBudget({doe: "ticket", winkel: winkel.value, datum: datum.value, totaal: totaal.value, categorie: cat.value, gedeeld: v.checked, met: met.value, vervang: d.dubbel && w.checked, regels: !pv.checked ? [] : [...e.querySelectorAll(".bu-rij")].filter(x => x.wat).map(x => x.wat())}), "knop hoofd"),
+      buKnop("Weggooien", () => vraagBudget({doe: "ticket-weg"}))));
 }
 // --- Verslagen ---
 // "Nieuw verslag" koppelt aan de afspraak waar je net van komt, tenzij je zelf een andere kiest.
