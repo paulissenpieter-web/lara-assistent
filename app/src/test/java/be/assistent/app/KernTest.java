@@ -97,6 +97,18 @@ public class KernTest {
         assertFalse(new Server.Antwoord("Ik zet ze in je agenda Werk.", false, false).overAgenda());
     }
 
+    @Test public void andereAfspraakHerkennen() {
+        assertTrue(Tekst.zelfdeNaam(" Koffie  met Tom ", "Koffie met Tom"));
+        assertTrue(Tekst.zelfdeNaam(null, "Zonder titel"));
+        assertTrue(Tekst.zelfdeNaam("x".repeat(250), "x".repeat(200)));
+        assertFalse(Tekst.zelfdeNaam("Koffie met Tomas", "Koffie met Tom"));
+        assertTrue(Tekst.zelfdeUid("abc@google.com", "abc", ""));
+        assertTrue(Tekst.zelfdeUid("abc@google.com", "abc_20270113T180000Z", ""));
+        assertTrue(Tekst.zelfdeUid("040000", "", "040000"));
+        assertFalse(Tekst.zelfdeUid("", "", ""));
+        assertFalse(Tekst.zelfdeUid("abd@google.com", "abc", ""));
+    }
+
     @Test public void stemEnStilte() {
         Stem s = new Stem();
         for (int i = 0; i < 50; i++) assertFalse(s.hoor(.003, 32));

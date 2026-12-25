@@ -19,7 +19,7 @@ import org.json.JSONObject;
 
 /**
  * Zet afspraken in de agenda's die al op deze telefoon staan. Android werkt daarna het account bij (Google, Outlook...).
- * De app wijzigt of verwijdert alleen afspraken die ze zelf maakte.
+ * Afspraken die ze niet zelf maakte, past Vreemd aan.
  */
 final class Agenda {
     private static final Object slot = new Object();
@@ -67,9 +67,10 @@ final class Agenda {
             Keuzes k = new Keuzes(c);
             String uit = "";
             try {
-                JSONArray werk = server.haal("/api/app-werk?kan=herhaal&app=" + k.toestel()).optJSONArray("werk");
+                JSONArray werk = server.haal("/api/app-werk?kan=herhaal,wijzig&app=" + k.toestel()).optJSONArray("werk");
                 for (int i = 0; werk != null && i < werk.length(); i++) {
                     JSONObject w = werk.getJSONObject(i);
+                    if (w.optString("soort").equals("vreemd")) { uit = vreemd(c, k, server, w, uit); continue; }
                     if (!w.optString("sla_over").isEmpty() && wachtOpAccount(c, k, w)) continue;
                     JSONObject wie = new JSONObject().put("app", k.toestel()).put("id", w.getInt("id"));
                     if (!server.json("/api/app-neem", wie, 15_000).optBoolean("mag")) continue;
@@ -86,6 +87,32 @@ final class Agenda {
             }
             return uit;
         }
+    }
+
+    /** Een afspraak die de assistent niet maakte. Eerst zoeken, zodat een andere telefoon ze kan nemen als ze hier niet staat. */
+    private static String vreemd(Context c, Keuzes k, Server server, JSONObject w, String uit) throws JSONException, IOException {
+        String sleutel = w.getString("sleutel"), fout = "";
+        boolean al = !k.gemaakt(sleutel).isEmpty();  // viel de verbinding weg na het schrijven, dan is het al gebeurd
+        JSONObject wie = new JSONObject().put("app", k.toestel()).put("id", w.getInt("id"));
+        Vreemd.Plek plek = null;
+        if (!al) {
+            try {
+                plek = Vreemd.zoek(c, w);
+                if (plek == null) return server.json("/api/app-vreemd", wie.put("stap", "niet"), 15_000).optString("tekst", uit);
+            } catch (IOException | RuntimeException e) {
+                fout = e instanceof IOException ? e.getMessage() : "Je telefoon kon de afspraak niet opzoeken.";
+            }
+        }
+        if (!server.json("/api/app-vreemd", wie.put("stap", "neem"), 15_000).optBoolean("mag")) return uit;
+        if (plek != null) {
+            try {
+                Vreemd.pasAan(c, w, plek);
+                k.zetGemaakt(sleutel, "1");
+            } catch (IOException | RuntimeException e) {
+                fout = e instanceof IOException ? e.getMessage() : "Je telefoon weigerde de wijziging.";
+            }
+        }
+        return server.json("/api/app-vreemd", wie.put("stap", "klaar").put("gelukt", fout.isEmpty()).put("fout", fout), 15_000).optString("tekst", uit);
     }
 
     private static String zet(Context c, Keuzes k, JSONObject w) throws JSONException, IOException {

@@ -86,6 +86,19 @@ final class Tekst {
                 + ";UNTIL=" + laatste.format(java.time.format.DateTimeFormatter.ofPattern(heledag ? "yyyyMMdd" : "yyyyMMdd'T'HHmmss'Z'"));
     }
 
+    /** De assistent kent namen zonder dubbele spaties en tot 200 tekens, en noemt een lege naam "Zonder titel". */
+    static boolean zelfdeNaam(String inAgenda, String gekend) {
+        String a = (inAgenda == null ? "" : inAgenda).replaceAll("\\s+", " ").trim(), b = gekend.replaceAll("\\s+", " ").trim();
+        if (a.isEmpty()) a = "Zonder titel";
+        return a.equals(b) || b.length() >= 190 && a.startsWith(b);
+    }
+
+    /** Hoort dit nummer uit de agendalink bij deze afspraak? Google zet er "@google.com" achter en bij één keer uit een reeks de datum. */
+    static boolean zelfdeUid(String uid, String sync, String uid2445) {
+        if (uid.isEmpty()) return false;
+        return uid.equals(uid2445) || !sync.isEmpty() && uid.split("@")[0].equals(sync.split("_")[0]);
+    }
+
     /** Het triggerwoord zoals de herkenner het verwacht: kleine letters zonder leestekens. */
     static String trigger(String t) { return kaal(t == null ? "" : t); }
 
