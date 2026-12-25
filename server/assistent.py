@@ -73,7 +73,7 @@ from zoneinfo import ZoneInfo
 
 # ---------------------------------------------------------------- 1. Instellingen
 
-UITGAVE = 51  # het updateprogramma leest deze regel
+UITGAVE = 52  # het updateprogramma leest deze regel
 MAP = Path(__file__).resolve().parent
 DATABASE = Path(os.environ.get("ASSISTENT_DB", MAP / "assistent.db"))
 CLOUD_BESTAND = Path(os.environ.get("ASSISTENT_CLOUD", MAP / "cloud.json"))
@@ -3334,7 +3334,7 @@ def herschrijf(vorige, tekst):
 VERVOLG_WACHT = timedelta(minutes=15)  # daarna is een vraag van Aurora vergeten
 barbara_kreeg = {}  # per gesprek: de vraag die met jouw ja naar Barbara ging
 wacht_keuze = {}  # per gesprek: een opdracht waarvoor je nog een taak of product moet kiezen
-VERWIJSWOORD = re.compile(r"(?i)\b(?:die|deze|dat|dit|hem|daar(?:van|over|aan|mee)?|ervan|erover|eraan)\b")
+VERWIJSWOORD = re.compile(r"(?i)\b(?:hier(?:aan|van|over|mee)|hier(?=\b.*\baan\b)|die|deze|dat|dit|hem|daar(?:van|over|aan|mee)?|ervan|erover|eraan)\b")
 NIEUWE_ZIN = re.compile(r"(?i)\W*(?:wat|hoe\w*|wanneer|waar\w*|wie|welke?|zet|voeg|schrap|haal|verwijder|herinner|noteer|toon|geef|zoek|verplaats|verzet|plan|vertel|schrijf|lees|onthoud|vergeet|kun|kan|staat|staan|heb|moet|is|ik)\b")
 VERVOLG_WOORDEN = set("zet toon geef lees herinner verzet verplaats schrap verwijder haal vink maak noteer onthoud zoek vertel leg uit me mij mijn ik de het een aan af op van naar in om voor en "
                       "lijst boodschappenlijst agenda taak taken wat wie waar wanneer waarom hoe welke is zijn staat staan er niet meer over".split())
@@ -3344,7 +3344,8 @@ def onthoud_keuze(veld, acties, uitslagen, tekst):
     """Na "Welke taak bedoel je: A, B?" weten we zo nog wat er met A of B moest gebeuren."""
     wacht_keuze.pop(dit_gesprek(), None)
     if len(acties) == len(uitslagen) == 1 and not uitslagen[0]["ok"] and (g := re.fullmatch(r"Welke (?:taak )?bedoel je(?: met .+?)?: (.+)\?", uitslagen[0]["tekst"])):
-        wacht_keuze[dit_gesprek()] = {"veld": veld, "actie": acties[0], "opties": g[1].split(", "), "tekst": tekst, "vraag": uitslagen[0]["tekst"]}
+        opties = [t["titel"] for t in lees_taken() if t["titel"] in g[1]] if veld == "taak" else g[1].split(", ")
+        wacht_keuze[dit_gesprek()] = {"veld": veld, "actie": acties[0], "opties": opties, "tekst": tekst, "vraag": uitslagen[0]["tekst"]}
 
 
 def kies_optie(tekst, opties):
@@ -3487,14 +3488,16 @@ def lees_vervolg(tekst, eerder, antwoord, modus):
         if ja or nee:  # er stond niets open, of het is te lang geleden
             return zeg("Ik weet niet meer waarop je ja zegt. Zeg het eens in een hele zin." if ja and laatste_zin_vraagt(antwoord) else "Oké.")
     elif nee:
-        return zeg("Goed, de taak blijft staan zonder herinnering." if "eraan herinneren?" in antwoord["tekst"] else "Goed, dan doe ik niets.")
+        return zeg("Goed, de taak blijft staan zonder herinnering." if re.search(r"eraan herinneren\?|herinneren aan ", antwoord["tekst"]) else "Goed, dan doe ik niets.")
     if vraagt and keuze and keuze["vraag"] in antwoord["tekst"]:
-        if optie := kies_optie(tekst, keuze["opties"]):
+        if keuze.get("open") and not ja and (gekozen := kies_open_taak(tekst, keuze)):
+            return voer(*gekozen, "taak") if isinstance(gekozen, tuple) else zeg(gekozen, "agenda") if gekozen.startswith("Welke") else gekozen
+        if not keuze.get("open") and (optie := kies_optie(tekst, keuze["opties"])):
             return voer({**keuze["actie"], keuze["veld"]: optie}, f"{keuze['tekst']} {optie}", keuze["veld"])
         if ja:
             return zeg(keuze["vraag"])
-    if vraagt and (g := re.search(r'Taak bewaard: (?P<a>.+?)(?:, tegen [^,]+)?\. Wanneer mag ik je eraan herinneren\?$|Naar wanneer mag ik "(?P<b>.+)" verzetten\?$', antwoord["tekst"])):
-        nu, titel = datetime.now(), g["a"] or g["b"]
+    if vraagt and (g := re.search(r'Taak bewaard: (?P<a>.+?)(?:, tegen [^,]+)?\. Wanneer mag ik je eraan herinneren\?$|Naar wanneer mag ik "(?P<b>.+)" verzetten\?$|Wanneer mag ik je herinneren aan "(?P<c>.+)"\?$', antwoord["tekst"])):
+        nu, titel = datetime.now(), g["a"] or g["b"] or g["c"]
         taak = next((t for t in lees_taken() if t["titel"].casefold() == titel.casefold()), None)
         dag, uur, _ = lees_wanneer(tekst, nu)
         if taak and (dag or uur) and len(tekst.split()) <= 10 and not (NIEUWE_ZIN.match(tekst) and not re.search(r"(?i)\bherinner|verzet", tekst)):
@@ -3503,7 +3506,7 @@ def lees_vervolg(tekst, eerder, antwoord, modus):
                 d = date.fromisoformat(taak["dag"])  # "om 9 uur" bij een taak tegen vrijdag
                 wanneer = f"{d.day} {MAANDEN[d.month - 1]} {d.year} {tekst}"
             return voer({"soort": "verzetten", "taak": taak["titel"], "wanneer": wanneer},
-                        f"{'herinner me' if g['a'] else 'verzet'} {wanneer} {taak['titel']}", "taak")
+                        f"{'verzet' if g['b'] else 'herinner me'} {wanneer} {taak['titel']}", "taak")
         if ja:
             return zeg("Zeg maar wanneer, bijvoorbeeld: morgen om 9 uur.")
     if ja and re.search(r"Zal ik (?:dit aan \S+ vragen|dat doen)\b", antwoord["tekst"]):
@@ -3524,6 +3527,169 @@ def lees_vervolg(tekst, eerder, antwoord, modus):
     if zin and zin.casefold().strip(" .?!") != tekst.casefold().strip(" .?!"):
         return zin
     return zeg("Ik ben niet zeker waarop je ja zegt. Zeg het eens in een hele zin.") if ja else None
+
+
+# --- Verwijzen naar de taak die er net kwam ---
+# "Herinner me hier om 23u aan" na "Taak bewaard: facturen maken". Het model op de telefoon weet dan vaak niet welke taak
+# je bedoelt. Bestaat je zin alleen uit gewone woorden, een verwijzing en een tijdstip, dan gaat ze over die taak.
+
+NET_TAAK = re.compile(r'(?:⏰ |(?:Taak bewaard|Die taak had je al|Ik herinner je (?:al )?[^:\n]*?\d\d:\d\d[^:\n]*): )(.+)|Naar wanneer mag ik "(.+)" verzetten\?|Wanneer mag ik je herinneren aan "(.+)"\?')
+NET_VUL = set("me mij ik je jij er hier daar eraan hieraan daaraan ervan hiervan daarvan aan van die dat deze dit de het hem ze taak een nog eens maar toch even weer "
+              "opnieuw graag alsjeblieft alstublieft aub ook liever beter doe doen zet zetten stel instellen maak plaats verplaats verplaatsen verzet verzetten schuif naar op in kun kan wil wou zou "
+              "mag moet worden ja oké ok nee neen bedoel bedoelde en lara aurora barbara hallo hey dan te".split())
+NET_HERINNER = set("herinner herinneren herinnerd herinnering herinnert verwittig verwittigen verwittigd waarschuw waarschuwen seintje melding".split())
+NET_WEG = set("schrap schrappen geschrapt verwijder verwijderen wis wissen weg haal af".split())
+NET_KLAAR = set("klaar gedaan afgewerkt gebeurd is heb al".split())
+NET_TIJD = re.compile(rf"\d{{1,4}}|\d{{1,2}}[uh]\d{{0,2}}|(?:over)?morgen(?:vroeg|ochtend|middag|namiddag|voormiddag|avond)?|van(?:daag|avond|middag|namiddag|ochtend|nacht|morgen)|s|(?:na|voor)?middags?|avonds?|ochtends?|morgens|vroeg|laat"
+                      rf"|uur|uren|u|half|kwart|kwartier|min|minuut|minuten|dag|dagen|week|weken|maand|maanden|weekend|volgende|komende|straks|over|binnen|voor|om|rond|tegen|elke|iedere|werkdag|dagelijks|wekelijks|maandelijks"
+                      rf"|(?:{'|'.join(DAGEN)})(?:ochtend|middag|namiddag|voormiddag|avond)?|{'|'.join(MAANDEN)}|{'|'.join(GETALLEN)}")
+NET_ERVOOR = re.compile(rf"(?i)\b(?:{GETAL} )?(half ?uur|kwartier|minuut|minuten|min|uur|uren|dag|dagen)(?: (?:ervoor|vooraf|van tevoren|op voorhand|eerder|daarvoor))\b")
+NET_DANK = re.compile(r"(?i)\W*(?:(?:dank|dank je|dankjewel|dank u|bedankt|merci|ok|oké|oke|top|prima|goed|super|perfect|mooi|wel|zo|heel erg|lara|aurora)\b\W*)+")
+
+
+def herstel_herinner(tekst):
+    """"Herriner me" is gewoon "herinner me"."""
+    def beter(g):
+        w = g[0].casefold()
+        lijkt = difflib.get_close_matches(w, ("herinner", "herinneren", "herinnerd", "herinnering"), 1, .82)
+        return g[0] if not lijkt or w.startswith("herinner") else lijkt[0]
+    return re.sub(r"(?i)\bher\w{3,9}\b", beter, tekst)
+
+
+def noemt_net(tekst):
+    """De open taken waarover dit antwoord van haar gaat."""
+    uit, taken = [], sorted(lees_taken(), key=lambda t: -len(t["titel"]))
+    for g in NET_TAAK.finditer(tekst):
+        rest = (g[1] or g[2] or g[3]).casefold()
+        taak = next((t for t in taken if rest.startswith(t["titel"].casefold())), None)
+        if taak and taak not in uit:
+            uit.append(taak)
+    return uit
+
+
+def net_afspraak(antwoord):
+    """De afspraak die ze met dit antwoord in je agenda zette, of None."""
+    with db_slot:
+        rij = db.execute("SELECT titel, begin, heledag FROM nieuweafspraken WHERE bericht = ? AND staat IN ('wacht', 'bezig', 'bewaard')", (antwoord["id"],)).fetchone()
+    return dict(rij) if rij else None
+
+
+def over_net_bewaard(tekst, vorige):
+    """Gaat deze zin over de taak of afspraak van daarnet? Geeft (acties, bericht), een antwoord als tekst, of None."""
+    woorden = re.findall(r"\w+", tekst.casefold())
+    if not 1 <= len(woorden) <= 16:
+        return None
+    herinner = any(w in NET_HERINNER for w in woorden)
+    if "?" in tekst and not herinner:
+        return None  # "en vrijdag?" is een vraag
+    nu, i = datetime.now(), len(vorige) - 1
+    # Over "dank je" kijken we heen, maar niet over iets anders.
+    while herinner and i >= 2 and vorige[i]["rol"] == "assistent" and vorige[i - 1]["rol"] == "ik" and NET_DANK.fullmatch(vorige[i - 1]["tekst"]):
+        i -= 2
+    if i < 0 or vorige[i]["rol"] not in ("assistent", "herinnering") or not vers_antwoord(vorige[i]):
+        return None
+    taken, afspraak = noemt_net(vorige[i]["tekst"]), net_afspraak(vorige[i])
+    if not taken and not afspraak:
+        return None
+    eerder_dan = NET_ERVOOR.search(tekst) if afspraak and herinner else None
+    if eerder_dan:
+        woorden = re.findall(r"\w+", tekst[:eerder_dan.start()].casefold() + tekst[eerder_dan.end():].casefold())
+    los = [w for w in woorden if w not in NET_VUL and w not in NET_HERINNER and not NET_TIJD.fullmatch(w)]
+    verwijst = bool(set(woorden) & {"die", "dat", "deze", "dit", "hem", "ze", "taak", "daar", "hier", "er", "ervan", "eraan", "hieraan", "daaraan", "daarvan", "hiervan", "het"})
+    dag, uur, _ = lees_wanneer(tekst, nu)
+    if afspraak and not taken:
+        if not herinner or los:
+            return None  # een afspraak zelf wijzigen kan al
+        begin = datetime.fromisoformat(afspraak["begin"])
+        if eerder_dan:
+            n, soort = getal(eerder_dan[1].casefold()) if eerder_dan[1] else 1, eerder_dan[2].casefold()
+            minuten = 30 if soort.startswith("half") else n * (15 if soort == "kwartier" else 1 if soort.startswith("min") else 60 if soort.startswith("u") else 1440)
+            moment = begin - timedelta(minutes=minuten)
+            wanneer = f"{moment.day} {MAANDEN[moment.month - 1]} {moment.year} om {moment:%H:%M}"
+        elif not dag and not uur:
+            return None
+        else:
+            wanneer = op_dag(tekst, begin.date(), nu)
+        return [{"soort": "nieuw", "taak": afspraak["titel"], "wanneer": wanneer}], f"herinner me {wanneer} {afspraak['titel']}"
+    if len(taken) > 1:
+        if los or not (herinner and (dag or uur)):
+            return None
+        vraag = f"Welke taak bedoel je: {', '.join(t['titel'] for t in taken)}?"
+        wacht_keuze[dit_gesprek()] = {"veld": "taak", "actie": {"soort": "verzetten", "wanneer": tekst}, "opties": [t["titel"] for t in taken], "tekst": tekst, "vraag": vraag}
+        return vraag
+    taak = taken[0]
+    if not dag and not uur:
+        if los and verwijst and not herinner and set(los) <= NET_WEG and set(los) - {"haal", "af"}:
+            return [{"soort": "verwijderen", "taak": taak["titel"], "wanneer": ""}], f"{tekst} {taak['titel']}"
+        if los and verwijst and not herinner and woorden[0] != "is" and set(los) <= NET_KLAAR and set(los) - {"is", "heb", "al"}:
+            return [{"soort": "klaar", "taak": taak["titel"], "wanneer": ""}], f"{tekst} {taak['titel']}"
+        if los or not herinner or "?" not in tekst and not verwijst and len(woorden) > 4:
+            return None
+        if taak["herinner"] > nu.isoformat(" ", "minutes"):
+            return f"Ik herinner je al {noem_moment(taak)}: {taak['titel']}"
+        return f"Wanneer mag ik je herinneren aan \"{taak['titel']}\"?"
+    if los or not (herinner or uur or verwijst or set(woorden) & {"nee", "neen", "liever", "toch", "verzet", "verplaats", "schuif"}):
+        return None
+    wanneer = op_dag(tekst, date.fromisoformat(taak["dag"]), nu) if taak["dag"] else tekst
+    return [{"soort": "verzetten", "taak": taak["titel"], "wanneer": wanneer}], f"{'herinner me' if herinner else 'verzet'} {wanneer} {taak['titel']}"
+
+
+def andere_duur(tekst, vorige):
+    """"Maak daar 20 minuten van" vlak na het starten van een timer. Geeft de nieuwe timer, of None."""
+    laatste = vorige[-1] if vorige else None
+    g = TIJDSDUUR.search(tekst)
+    if not g or not laatste or laatste["rol"] != "assistent" or not re.match(r"De timer\b.* loopt: ", laatste["tekst"]) or not vers_antwoord(laatste):
+        return None
+    if [w for w in re.findall(r"\w+", (tekst[:g.start()] + " " + tekst[g.end():]).casefold()) if w not in NET_VUL and w != "timer"] or "?" in tekst:
+        return None
+    seconden, timers = lees_seconden(g[0]), lees_timers()
+    if not seconden or not timers or not re.search(r"(?i)\b(?:maak|nee|neen|liever|toch|bedoel\w*|verzet|verander)\b", tekst):
+        return None
+    return {"doe": "zet", "naam": max(timers, key=lambda t: t["id"])["naam"], "seconden": seconden}
+
+
+def op_dag(tekst, dag, nu):
+    """"Om 9 uur" bij iets van vrijdag is vrijdag om 9 uur."""
+    if dag <= nu.date() or zoek_periode(tekst, nu.date()) or re.search(r"(?i)\b(?:over|binnen|straks)\b", tekst):
+        return tekst
+    return f"{dag.day} {MAANDEN[dag.month - 1]} {dag.year} {tekst}"
+
+
+def vraag_welke_taak(acties, uitslagen, tekst):
+    """Er stond geen taak in je zin. Vraag het zo dat je antwoord bij deze opdracht hoort."""
+    if not (len(acties) == len(uitslagen) == 1 and uitslagen[0]["tekst"].startswith("Welke taak bedoel je? ")):
+        return
+    herinner = bool(re.search(r"(?i)herinner|verwittig|waarschuw|seintje", tekst))
+    soort = acties[0]["soort"]
+    vraag = "Waaraan mag ik je herinneren?" if herinner and soort in ("nieuw", "verzetten") else "Welke taak wil je bewaren?" if soort == "nieuw" else "Welke taak bedoel je?"
+    uitslagen[0]["tekst"] = vraag
+    wacht_keuze[dit_gesprek()] = {"veld": "taak", "actie": {**acties[0], "wanneer": tekst}, "opties": [t["titel"] for t in lees_taken()], "tekst": tekst, "vraag": vraag,
+                                  "open": True, "nieuw": herinner or soort == "nieuw"}
+
+
+def kies_open_taak(tekst, keuze):
+    """Je antwoord op "Welke taak bedoel je?". Geeft (actie, bericht), een nieuwe vraag, een volledige zin, of None."""
+    kaal = re.sub(r"(?i)^\W*(?:(?:aan|voor|over|die|van)\b\s*)*(?:(?:de|mijn|het) )?(?:taak\b\W*)?", "", tekst).strip(" .!…,")
+    tijd = any(lees_wanneer(tekst, datetime.now())[:2])
+    kern = [w for w in re.findall(r"\w{2,}", kaal.casefold()) if w not in KLEINE_WOORDEN | {"voor", "met", "bij", "naar", "aan", "taak"} and not (tijd and NET_TIJD.fullmatch(w))]
+    if not kern or "?" in tekst or len(tekst.split()) > 12 or NIEUWE_ZIN.match(tekst) and len(tekst.split()) > 2:
+        return None
+    raak = [o for o in keuze["opties"] if o.casefold() == kaal.casefold()] or [
+        o for o in keuze["opties"] if all(any(klinkt_als(k, w) or len(k) >= 4 and w.startswith(k) for w in re.findall(r"\w{2,}", o.casefold())) for k in kern)]
+    actie, bron = keuze["actie"], tekst if tijd else keuze["tekst"]
+    if len(raak) == 1:
+        soort = "verzetten" if actie["soort"] == "nieuw" else actie["soort"]
+        return {**actie, "soort": soort, "taak": raak[0], "wanneer": bron}, f"{keuze['tekst']} {bron} {raak[0]}"
+    if raak:
+        vraag = f"Welke taak bedoel je: {', '.join(raak)}?"
+        soort = "verzetten" if actie["soort"] == "nieuw" else actie["soort"]
+        wacht_keuze[dit_gesprek()] = {**keuze, "actie": {**actie, "soort": soort}, "opties": raak, "vraag": vraag, "open": False}
+        return vraag
+    if not keuze["nieuw"]:
+        return None
+    if tijd:
+        return f"herinner me aan {kaal}" if re.search(r"(?i)herinner", keuze["tekst"]) else f"nieuwe taak: {kaal}"
+    return {**actie, "soort": "nieuw", "taak": kaal, "wanneer": bron}, f"{keuze['tekst']} {kaal}"
 
 
 def antwoord_aan_barbara(tekst, eerder, antwoord):
@@ -3575,8 +3741,23 @@ def _verwerk_bericht(tekst, modus):
     fout_id = wacht["antwoord"] if wacht else antwoord["id"] if antwoord else 0
     if wacht:
         eerder = wacht["eerder"]
-    tekst = vraag = STOP_VOORAF.sub("", tekst)
+    tekst = vraag = herstel_herinner(STOP_VOORAF.sub("", tekst))
     try:
+        if not wacht and getattr(lopend, "vang", None) is None and (net := over_net_bewaard(tekst, vorige)):
+            controleer_stop(vast=True)
+            wacht_barbara.pop(dit_gesprek(), None)
+            if isinstance(net, str):
+                bewaar_bericht("assistent", net, "agenda")
+                return
+            uitslagen, spoor = met_spoor(lambda: [voer_taak_uit(actie, net[1], True) for actie in net[0]])
+            bewaar_bericht("assistent", toon_uitslagen(uitslagen), "agenda", spoor=spoor)
+            return
+        if not wacht and getattr(lopend, "vang", None) is None and (duur := andere_duur(tekst, vorige)):
+            controleer_stop(vast=True)
+            wacht_barbara.pop(dit_gesprek(), None)
+            stop_timer(max(t["id"] for t in lees_timers()))
+            doe_timer(duur)
+            return
         if eerder and getattr(lopend, "vang", None) is None and is_verbetering(tekst, wacht, antwoord, modus) and (nieuw := herschrijf(eerder, tekst)):
             controleer_stop()
             vraag, begrepen = nieuw, f'begrepen als "{nieuw}"'
@@ -3685,6 +3866,7 @@ def _beantwoord(tekst, modus, vorige, terug, begrepen):
         elif vraag.soort == "taken":
             uitslagen, spoor = met_spoor(lambda: [voer_taak_uit(a, tekst, len(vraag.acties) == 1) for a in vraag.acties])
             onthoud_keuze("taak", vraag.acties, uitslagen, tekst)
+            vraag_welke_taak(vraag.acties, uitslagen, tekst)
             bewaar("assistent", toon_uitslagen(uitslagen), "agenda", spoor=spoor)
         elif vraag.soort == "onthouden" and len(vraag.acties) == 1 and als_taak(vraag.acties[0], tekst):
             uitslagen, spoor = met_spoor(lambda: [voer_taak_uit(als_taak(vraag.acties[0], tekst), tekst, True)])
