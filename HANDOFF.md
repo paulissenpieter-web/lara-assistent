@@ -1,21 +1,24 @@
 # HANDOFF.md
 
 ## TL;DR (max ~15 regels — lees dit eerst)
-- **Stand**: App `2.6` (code `17`), Server `UITGAVE = 54` (`server/assistent.py`, 21.085 regels).
+- **Stand**: App `2.7` (code `18`), Server `UITGAVE = 56` (`server/assistent.py`, ~21.800 regels).
 - **Hardware**: OnePlus 10 Pro (**12 GB RAM**, Termux) — blijft voorlopig de server.
 - **Actief model**: `gemma4:e2b` (`OLLAMA_URL` default `127.0.0.1:11434`, `num_ctx=6144`).
-- **Volgende taak**: Lokaal model upgraden/testen: eerst `gemma4:e4b` (staat al in `BEKENDE_MODELLEN`, ~6,6 GB); check haalbaarheid `gemma4:12b` i.v.m. 12 GB totaal RAM.
+- **Volgende taak**: Documenten-feature inpassen op GitHub + release; daarna lokaal model upgraden/testen (`gemma4:e4b`, ~6,6 GB; check haalbaarheid `gemma4:12b`).
 - **Bevroren**: Budget-module (`budget_*`) is af — niet ongevraagd aanpassen.
-- **Laatste wijziging**: 2026-12-25 (AI Studio) — samenwerkingsstructuur + `.github/workflows/uitgave.yml` (veilige release via GitHub Secrets naar branch `uitgave`) + geïsoleerde `preview/` + korte noot in `LEESMIJ.md`.
-- **Echte app/server aangeraakt?**: Nee (`app/`, `server/`, `gereedschap/maak_uitgave.py`, `versie.properties` ongewijzigd).
+- **Laatste wijziging**: 2026-12-26 (AI Studio) — Documentherkenning verbeterd in `server/assistent.py` (`UITGAVE = 56`): `... samenvatten ...`, `samen in 5 punten`, extra instructies (`vraag`) doorgeven aan Ollama zonder de algemene cache te overschrijven.
+- **Echte app/server aangeraakt?**: Ja — `server/assistent.py` (`UITGAVE = 56`), `versie.properties` (`2.7` / `18`), `Documenten.java`, `Keuzes.java`, `Server.java`, `Opdracht.java`, `InstellingenActivity.java`, `HoofdActivity.java`.
 - **Branch-afspraak**: Werk op feature-branch → PR naar `main`; AI Studio preview op `collab/ai-setup`; releases via `uitgave.yml` → branch `uitgave`.
 - **Let op `LEESMIJ.md`**: Korte noot toegevoegd onderaan over `UITGAVE = 54` (geen verzonnen changelog voor 44–54).
 - **Niet aanraken zonder overleg**: `starter.py` handtekeninglogica, `Adres.isEigen()`, `UITGAVE`/`versie.properties` buiten releases.
-- **Checks**: `python3 -m py_compile server/assistent.py server/starter.py` (**Python 3.12+**); Android tests in `KernTest.java`.
+- **Checks**: `python3 -m py_compile server/assistent.py server/starter.py` (**Python 3.12+**); Android tests in `KernTest.java`. Tip Termux voor PDF: `pkg install poppler`.
 
 ---
 
 ## Recente wijzigingen (max 5 bullets, oudste eruit)
+- 2026-12-26 — Gemini (AI Studio) — `server/assistent.py` (`UITGAVE = 56`) — `DOC_SAMENVATTEN` + `_splits_doc_samenvat()` toegevoegd zodat o.a. *"... samenvatten ..."*, *"samen in 5 punten"* en *"voor het vak mechanica"* betrouwbaar matchen; extra instructie gaat mee naar Ollama en overschrijft de algemene gecachete samenvatting niet.
+- 2026-12-25 — Gemini (AI Studio) — `server/assistent.py` (`UITGAVE = 56`) + app `2.7 (code 18)` — Documententoegang via Android mappenkiezer (`ACTION_OPEN_DOCUMENT_TREE`), lichte catalogus-sync, binaire stream-upload, pure-stdlib parsers (`.txt/.md/.csv/.docx/.xlsx/.pptx/.odt`) + `pdftotext` voor `.pdf`, volledig sequentieel lezen met overlap + exacte Excel-berekeningen, blijvend leesbaar `.txt`-geheugen op server, alles lokaal via `EIGEN_WOORDEN`.
+- 2026-12-25 — Gemini (AI Studio) — `server/assistent.py` — Aurora zoekt bij `internet_aan()` direct zelf op (in `zoek_op`, `except NaarBarbara`, `lees_vervolg`) i.p.v. eerst naar Barbara te vragen; privéwoorden blijven geblokkeerd in `zoek_antwoord()` en samenvatting blijft lokaal via Ollama.
 - 2026-12-25 — Gemini (AI Studio) — `collab/ai-setup` — Handmatige release-workflow `.github/workflows/uitgave.yml` toegevoegd (`workflow_dispatch`, bewaart ongewijzigde artefacten op `uitgave`, controleert dat `UITGAVE`/`code` hoger is).
 - 2026-12-25 — Gemini (AI Studio) — `collab/ai-setup` — Volledige samenwerkingsstructuur, PR-template, CI-check, overdracht-script en geïsoleerd preview-dashboard toegevoegd; verwijzing onderaan `LEESMIJ.md` geplaatst.
 

@@ -34,6 +34,7 @@ Opbouw:
 
 import calendar
 import concurrent.futures
+import csv
 import difflib
 import getpass
 import hashlib
@@ -61,6 +62,8 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
+import zipfile
 import struct
 import base64
 import zlib
@@ -73,7 +76,7 @@ from zoneinfo import ZoneInfo
 
 # ---------------------------------------------------------------- 1. Instellingen
 
-UITGAVE = 55  # het updateprogramma leest deze regel
+UITGAVE = 56  # het updateprogramma leest deze regel
 MAP = Path(__file__).resolve().parent
 DATABASE = Path(os.environ.get("ASSISTENT_DB", MAP / "assistent.db"))
 CLOUD_BESTAND = Path(os.environ.get("ASSISTENT_CLOUD", MAP / "cloud.json"))
@@ -318,6 +321,7 @@ def open_database():
     open_budget(verbinding)
     open_plaatsen(verbinding)
     open_tijd(verbinding)
+    open_documenten(verbinding)
     verbinding.execute("CREATE TABLE IF NOT EXISTS metingen (id INTEGER PRIMARY KEY AUTOINCREMENT, "
                        "tijd TEXT NOT NULL DEFAULT (datetime('now')), nummer TEXT NOT NULL, stappen TEXT NOT NULL)")
     # Bestaande gegevens van een oudere versie blijven behouden.
@@ -2811,8 +2815,8 @@ def waarom_niet_cloud(cloud, tekst):
 # Aurora is de privémodus: alles over je agenda, taken, lijst, geheugen en verslagen, op de telefoon zelf.
 # Barbara is de gespreksmodus: gewone vragen, bij een online model. Barbara ziet alleen je vraag en wat jullie
 # zelf eerder bespraken. Gaat je vraag over je eigen gegevens, dan voert Aurora ze uit en antwoordt Aurora.
-# Stel je Aurora een gewone vraag, dan gaat er niets naar Barbara voor je ja zegt. Weetjes en nieuws zoekt Aurora zelf op
-# internet: alleen de zoekvraag gaat dan naar buiten, en het antwoord vat ze samen op de telefoon.
+# Staat "Opzoeken op internet" aan, dan zoekt Aurora gewone vragen zelf op internet en vat ze het antwoord lokaal op de
+# telefoon samen, zonder eerst aan Barbara te vragen. Staat opzoeken uit, dan gaat een gewone vraag pas naar Barbara na een ja.
 
 MODUSSEN = {"aurora": "Aurora", "barbara": "Barbara"}  # met de standaardnaam; aan te passen bij Instellingen
 BARBARA_WACHT = timedelta(minutes=15)  # zo lang geldt je ja op "zal ik dit aan Barbara vragen?"
@@ -2907,7 +2911,7 @@ def stel_je_voor(modus):
 
 
 # Woorden die op je eigen gegevens wijzen. Dan kijkt de telefoon eerst, ook als het online model denkt dat het een gewone vraag is.
-EIGEN_WOORDEN = re.compile(r"(?i)\b(?:mijn|m'n|onze|agenda|planning|afspra\w+|lesrooster|taak|taken|takenlijst|herinner(?:ing|ingen)|verslag\w*|les[ -]?inhoud(?:en)?|klant|klanten|gewerkt|vertrekken|reistijd|rijtijd|rijden|files?|logboek|berichten|berichtjes|appjes|sms['’]?(?:en|jes)|notities?|budget\w*|uitgegeven|uitgaven?|inkomsten|spaarpot\w*|potje|kasticket\w*|mijn loon|(?:ochtend|dag)?briefing|dagoverzicht|ochtendoverzicht)\b"
+EIGEN_WOORDEN = re.compile(r"(?i)\b(?:mijn|m'n|onze|agenda|planning|afspra\w+|lesrooster|taak|taken|takenlijst|herinner(?:ing|ingen)|verslag\w*|les[ -]?inhoud(?:en)?|klant|klanten|gewerkt|vertrekken|reistijd|rijtijd|rijden|files?|logboek|berichten|berichtjes|appjes|sms['’]?(?:en|jes)|notities?|budget\w*|uitgegeven|uitgaven?|inkomsten|spaarpot\w*|potje|kasticket\w*|mijn loon|(?:ochtend|dag)?briefing|dagoverzicht|ochtendoverzicht|document(?:en)?|bestand(?:en)?|pdf|docx|xlsx|pptx|word|excel|powerpoint|contract(?:en)?|factu(?:ur|ren)|offerte(?:s)?|dossier(?:s)?|presentatie(?:s)?|werkblad(?:en)?|spreadsheet(?:s)?|handleiding(?:en)?)\b"
                            r"|\b(?:heb|moet|had|moest|ben) ik\b.*\b(?:vandaag|vanavond|morgen|overmorgen|gisteren|week|weekend|maand|" + "|".join(DAGEN) + r")\b")
 
 
@@ -8491,7 +8495,7 @@ def neem_opdrachten(antwoord):
         return []
     for i, o in enumerate(uit):
         o["nr"] = f"{antwoord['id']}-{i}"
-        if o["soort"] in ("bel", "locatie", "berichten"):
+        if o["soort"] in ("bel", "locatie", "berichten", "document"):
             if len(wacht_opdrachten) > 50:
                 wacht_opdrachten.clear()
             wacht_opdrachten[o["nr"]] = {**o, "bericht": antwoord["id"]}
@@ -8507,6 +8511,14 @@ def opdracht_klaar(gegevens):
         if gegevens.get("lat") is not None:
             zet_locatie(datetime.now(), float(gegevens["lat"]), float(gegevens["lon"]))
         nieuw = antwoord_rijtijd({**o["doel"]})
+    elif o["soort"] == "document":
+        if gegevens.get("actie") == "lees" and gegevens.get("gelukt") is True:
+            nieuw = beantwoord_document(str(gegevens.get("sleutel") or o.get("sleutel") or ""),
+                                        str(o.get("doel") or "samenvat"),
+                                        str(o.get("vraag") or ""))
+        else:
+            nieuw = maak_schoon(gegevens.get("tekst", ""), 400) or "Dat lukte niet."
+            nieuw += "" if nieuw[-1] in ".?!" else "."
     else:
         nieuw = maak_schoon(gegevens.get("tekst", ""), 400) or "Dat lukte niet"
         nieuw += "" if nieuw[-1] in "?!" else "."
@@ -9635,6 +9647,766 @@ def doe_berichten(w):
 
 
 HULP = (("berichten", berichten_past, doe_berichten), *HULP)
+
+
+# --- Documenten op je toestel ---
+# Je dagelijkse telefoon deelt een lichte lijst van gekozen mappen; alleen het gevraagde bestand wordt doorgestuurd.
+# De server leest het bestand volledig in stukken (binnen num_ctx, altijd lokaal) en bewaart een leesbaar .txt-geheugen.
+
+DOC_MAP = Path(os.environ.get("ASSISTENT_DOCUMENTEN", MAP / "documenten"))
+DOC_EXTS = {".txt", ".md", ".csv", ".docx", ".xlsx", ".pptx", ".pdf", ".odt"}
+MAX_DOC_BYTES = 25_000_000
+MAX_ZIP_XML_BYTES = 20_000_000
+MAX_ZIP_TOTAAL_BYTES = 50_000_000
+DOC_CHUNK = 9000       # tekens per stuk (past ruim binnen num_ctx=6144)
+DOC_OVERLAP = 350      # overlap zodat zinnen op een breuklijn niet verloren gaan
+DOC_MAX_STUKKEN = 24   # veiligheidsrem voor extreem dikke bestanden
+DOC_RECENT = {}        # gesprek -> (tijd, [sleutels]) bij keuzes uit meerdere matches
+
+SYSTEEM_DOC_SAMENVAT = (
+    "Je vat een deel van een Nederlands document samen voor de eigenaar. "
+    "Noem alle belangrijke feiten, namen, data, bedragen, afspraken en koppen uit dit deel in korte punten. "
+    "Verzin niets. Gebruik gewone Nederlandse tekst zonder markdown-kopjes."
+)
+SYSTEEM_DOC_SAMENVAT_EIND = (
+    "Je voegt de puntsgewijze samenvattingen van alle delen van een document samen tot een heldere, volledige "
+    "Nederlandse eind-samenvatting. Bewaar belangrijke namen, data, bedragen en besluiten. Verzin niets."
+)
+SYSTEEM_DOC_ZOEK = (
+    "Je leest een deel van een document om een specifieke vraag te beantwoorden. "
+    "Staat er iets relevants voor de vraag in dit deel, haal dan alle concrete feiten eruit en vermeld de "
+    "pagina, dia of het werkblad als die in de kop staat. Verzin niets. "
+    "Staat er niets relevants in dit deel, antwoord dan uitsluitend: NIETS"
+)
+SYSTEEM_DOC_ANTWOORD = (
+    "Je beantwoordt een vraag over een document op basis van de gevonden fragmenten uit alle delen. "
+    "Geef een volledig, direct Nederlands antwoord en noem waar de informatie staat (pagina, dia of werkblad) "
+    "als dat bekend is. Gebruik eventuele exacte Python-berekeningen voor cijfervragen. Verzin niets."
+)
+
+
+def open_documenten(verbinding):
+    verbinding.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS documenten_catalogus (
+            sleutel TEXT PRIMARY KEY,
+            naam TEXT NOT NULL,
+            map TEXT NOT NULL DEFAULT '',
+            ext TEXT NOT NULL,
+            mime TEXT NOT NULL DEFAULT '',
+            grootte INTEGER NOT NULL DEFAULT 0,
+            gewijzigd INTEGER NOT NULL DEFAULT 0,
+            bijgewerkt TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS documenten_geheugen (
+            sleutel TEXT PRIMARY KEY,
+            naam TEXT NOT NULL,
+            map TEXT NOT NULL DEFAULT '',
+            ext TEXT NOT NULL,
+            grootte INTEGER NOT NULL DEFAULT 0,
+            gewijzigd INTEGER NOT NULL DEFAULT 0,
+            sha256 TEXT NOT NULL,
+            bestand TEXT NOT NULL,
+            tekens INTEGER NOT NULL DEFAULT 0,
+            delen INTEGER NOT NULL DEFAULT 0,
+            samenvatting TEXT NOT NULL DEFAULT '',
+            gelezen_op TEXT NOT NULL
+        );
+        """
+    )
+
+
+def _doc_slug(naam):
+    basis = Path(naam).stem
+    norm = unicodedata.normalize("NFKD", basis).encode("ascii", "ignore").decode("ascii")
+    schoon = re.sub(r"[^a-zA-Z0-9_-]+", "_", norm).strip("_")[:40]
+    return schoon or "document"
+
+
+def _doc_decode(data):
+    for enc in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
+        try:
+            return data.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return data.decode("utf-8", errors="replace")
+
+
+def _zip_lees(zf, pad, gebruikt):
+    info = zf.getinfo(pad)
+    if info.file_size > MAX_ZIP_XML_BYTES or gebruikt[0] + info.file_size > MAX_ZIP_TOTAAL_BYTES:
+        raise ValueError("Bestand is intern te groot om veilig uit te pakken.")
+    gebruikt[0] += info.file_size
+    return zf.read(info)
+
+
+def _xml_lokaal(tag):
+    return tag.rsplit("}", 1)[-1] if "}" in tag else tag
+
+
+def _docx_tekst(data):
+    gebruikt = [0]
+    regels = []
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        namen = sorted(n for n in zf.namelist() if n == "word/document.xml" or re.fullmatch(r"word/(header|footer)\d+\.xml", n))
+        if "word/document.xml" not in namen:
+            raise ValueError("Dit Word-bestand heeft geen leesbare inhoud.")
+        headers = [n for n in namen if n.startswith("word/header")]
+        footers = [n for n in namen if n.startswith("word/footer")]
+        for pad in [*headers, "word/document.xml", *footers]:
+            wortel = ET.fromstring(_zip_lees(zf, pad, gebruikt))
+            houder = next((k for k in wortel if _xml_lokaal(k.tag) == "body"), wortel)
+            for kind in houder:
+                lk = _xml_lokaal(kind.tag)
+                if lk == "p":
+                    zin = "".join(t.text or "" for t in kind.iter() if _xml_lokaal(t.tag) == "t").strip()
+                    if zin:
+                        regels.append(zin)
+                elif lk == "tbl":
+                    for rij in kind:
+                        if _xml_lokaal(rij.tag) != "tr":
+                            continue
+                        cellen = []
+                        for cel in rij:
+                            if _xml_lokaal(cel.tag) != "tc":
+                                continue
+                            ct = " ".join("".join(t.text or "" for t in p.iter() if _xml_lokaal(t.tag) == "t").strip()
+                                          for p in cel.iter() if _xml_lokaal(p.tag) == "p")
+                            cellen.append(ct.strip())
+                        if any(cellen):
+                            regels.append(" | ".join(cellen))
+    return "\n".join(regels).strip()
+
+
+def _xlsx_kolom_idx(ref):
+    letters = "".join(ch for ch in ref if ch.isalpha()).upper()
+    idx = 0
+    for ch in letters:
+        idx = idx * 26 + (ord(ch) - 64)
+    return max(0, idx - 1)
+
+
+def _xlsx_bladen(data):
+    """Leest Excel (.xlsx) als [(bladnaam, [rijen])]."""
+    gebruikt = [0]
+    bladen = []
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        gedeeld = []
+        if "xl/sharedStrings.xml" in zf.namelist():
+            sst = ET.fromstring(_zip_lees(zf, "xl/sharedStrings.xml", gebruikt))
+            for si in sst:
+                if _xml_lokaal(si.tag) == "si":
+                    gedeeld.append("".join(t.text or "" for t in si.iter() if _xml_lokaal(t.tag) == "t"))
+        sheet_paden = []
+        if "xl/workbook.xml" in zf.namelist() and "xl/_rels/workbook.xml.rels" in zf.namelist():
+            wb = ET.fromstring(_zip_lees(zf, "xl/workbook.xml", gebruikt))
+            rels_xml = ET.fromstring(_zip_lees(zf, "xl/_rels/workbook.xml.rels", gebruikt))
+            rels = {r.attrib.get("Id", ""): r.attrib.get("Target", "") for r in rels_xml}
+            for s in wb.iter():
+                if _xml_lokaal(s.tag) == "sheet":
+                    naam = s.attrib.get("name", "Blad")
+                    rid = next((v for k, v in s.attrib.items() if k.endswith("id")), "")
+                    doel = rels.get(rid, "").lstrip("/")
+                    if doel and not doel.startswith("xl/"):
+                        doel = "xl/" + doel
+                    if doel in zf.namelist():
+                        sheet_paden.append((naam, doel))
+        if not sheet_paden:
+            paden = sorted((n for n in zf.namelist() if re.fullmatch(r"xl/worksheets/sheet\d+\.xml", n)),
+                           key=lambda n: int(re.search(r"(\d+)", n)[1]))
+            sheet_paden = [(f"Blad {i}", p) for i, p in enumerate(paden, 1)]
+        for bladnaam, pad in sheet_paden:
+            wortel = ET.fromstring(_zip_lees(zf, pad, gebruikt))
+            rijen = []
+            for row in wortel.iter():
+                if _xml_lokaal(row.tag) != "row":
+                    continue
+                waarden = {}
+                max_col = -1
+                for cel in row:
+                    if _xml_lokaal(cel.tag) != "c":
+                        continue
+                    idx = _xlsx_kolom_idx(cel.attrib.get("r", "")) if cel.attrib.get("r") else max_col + 1
+                    soort = cel.attrib.get("t", "")
+                    waarde = ""
+                    if soort == "inlineStr":
+                        waarde = "".join(t.text or "" for t in cel.iter() if _xml_lokaal(t.tag) == "t")
+                    else:
+                        vk = next((c for c in cel if _xml_lokaal(c.tag) == "v"), None)
+                        raw = vk.text if vk is not None and vk.text is not None else ""
+                        if soort == "s" and raw.isdigit() and int(raw) < len(gedeeld):
+                            waarde = gedeeld[int(raw)]
+                        elif soort == "b":
+                            waarde = "WAAR" if raw == "1" else "ONWAAR"
+                        else:
+                            waarde = raw
+                    waarden[idx] = str(waarde).replace("\n", " ").strip()
+                    max_col = max(max_col, idx)
+                if max_col >= 0:
+                    rij = [waarden.get(i, "") for i in range(max_col + 1)]
+                    if any(rij):
+                        rijen.append(rij)
+            if rijen:
+                bladen.append((bladnaam, rijen))
+    return bladen
+
+
+def _xlsx_tekst(data):
+    delen = []
+    for bladnaam, rijen in _xlsx_bladen(data):
+        regels = [f"[Werkblad: {bladnaam}]"]
+        for r in rijen:
+            regels.append(" | ".join(r))
+        delen.append("\n".join(regels))
+    return "\n\n".join(delen).strip()
+
+
+def _reken_getal(tekst):
+    t = str(tekst or "").strip().replace("€", "").replace("%", "").replace(" ", "")
+    if not t:
+        return None
+    if "," in t and "." in t:
+        t = t.replace(".", "").replace(",", ".") if t.rfind(",") > t.rfind(".") else t.replace(",", "")
+    elif "," in t:
+        t = t.replace(",", ".")
+    try:
+        v = float(t)
+        return v if math.isfinite(v) else None
+    except ValueError:
+        return None
+
+
+def _excel_stats(data, vraag):
+    """Exacte Python-berekeningen voor cijfervragen op Excel-werkbladen."""
+    if not re.search(r"(?i)\b(?:som|totaal|totaalbedrag|gemiddeld\w*|aantal|hoeveel|hoogste|laagste|max(?:imum)?|min(?:imum)?)\b", vraag):
+        return ""
+    try:
+        bladen = _xlsx_bladen(data)
+    except (zipfile.BadZipFile, ET.ParseError, ValueError, KeyError):
+        return ""
+    regels = []
+    vraag_woorden = set(re.findall(r"\w{3,}", vraag.casefold()))
+    for bladnaam, rijen in bladen:
+        if len(rijen) < 2:
+            continue
+        kop, lijf = rijen[0], rijen[1:]
+        regels.append(f"Werkblad '{bladnaam}': {len(lijf)} datarijen.")
+        for idx, kolom in enumerate(kop):
+            naam = kolom.strip() or f"Kolom {idx + 1}"
+            getallen = [v for r in lijf if idx < len(r) and (v := _reken_getal(r[idx])) is not None]
+            if not getallen:
+                continue
+            relev = bool(vraag_woorden & set(re.findall(r"\w{3,}", naam.casefold())))
+            if len(kop) <= 8 or relev:
+                regels.append(f"- {naam}: aantal={len(getallen)}, som={sum(getallen):.2f}, gemiddelde={sum(getallen)/len(getallen):.2f}, min={min(getallen):.2f}, max={max(getallen):.2f}")
+    return "\n".join(regels[:25])
+
+
+def _pptx_tekst(data):
+    gebruikt = [0]
+    delen = []
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        dias = sorted((n for n in zf.namelist() if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)),
+                      key=lambda n: int(re.search(r"(\d+)", n)[1]))
+        notities = {int(re.search(r"(\d+)", n)[1]): n
+                    for n in zf.namelist() if re.fullmatch(r"ppt/notesSlides/notesSlide\d+\.xml", n)}
+        for pad in dias:
+            nr = int(re.search(r"(\d+)", pad)[1])
+            wortel = ET.fromstring(_zip_lees(zf, pad, gebruikt))
+            zinnen = []
+            for p in wortel.iter():
+                if _xml_lokaal(p.tag) == "p":
+                    zin = "".join(t.text or "" for t in p.iter() if _xml_lokaal(t.tag) == "t").strip()
+                    if zin:
+                        zinnen.append(zin)
+            blok = f"[Dia {nr}]\n" + "\n".join(zinnen)
+            if nr in notities:
+                nw = ET.fromstring(_zip_lees(zf, notities[nr], gebruikt))
+                nz = ["".join(t.text or "" for t in p.iter() if _xml_lokaal(t.tag) == "t").strip()
+                      for p in nw.iter() if _xml_lokaal(p.tag) == "p"]
+                nz = [z for z in nz if z and not z.isdigit()]
+                if nz:
+                    blok += "\n[Notities dia " + str(nr) + "]\n" + "\n".join(nz)
+            if zinnen or nr in notities:
+                delen.append(blok)
+    return "\n\n".join(delen).strip()
+
+
+def _odt_tekst(data):
+    gebruikt = [0]
+    regels = []
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        if "content.xml" not in zf.namelist():
+            raise ValueError("Dit ODT-bestand heeft geen leesbare inhoud.")
+        wortel = ET.fromstring(_zip_lees(zf, "content.xml", gebruikt))
+        for knoop in wortel.iter():
+            if _xml_lokaal(knoop.tag) in ("p", "h"):
+                zin = "".join(knoop.itertext()).strip()
+                if zin:
+                    regels.append(zin)
+    return "\n".join(regels).strip()
+
+
+def _pdf_tekst(data):
+    if not shutil.which("pdftotext"):
+        raise ValueError("Voor PDF-bestanden is 'poppler' nodig op de server. Voer in Termux eenmalig uit: pkg install poppler")
+    try:
+        r = subprocess.run(["pdftotext", "-layout", "-enc", "UTF-8", "-", "-"],
+                           input=data, capture_output=True, timeout=45, check=False)
+    except subprocess.TimeoutExpired as fout:
+        raise ValueError("Deze PDF deed er te lang over om tekst uit te lezen.") from fout
+    if r.returncode != 0:
+        raise ValueError("Ik kon de tekst niet uit deze PDF halen. Is het bestand beschadigd of beveiligd met een wachtwoord?")
+    raw = _doc_decode(r.stdout).strip()
+    if not raw:
+        raise ValueError("Deze PDF bevat geen leesbare tekst (waarschijnlijk een scan/afbeelding). OCR is nog niet ingesteld.")
+    paginas = [p.strip() for p in raw.split("\f")]
+    blokken = [f"[Pagina {i}]\n{p}" for i, p in enumerate(paginas, 1) if p]
+    return "\n\n".join(blokken).strip()
+
+
+def lees_document_tekst(naam, data):
+    """Zet ondersteunde documenten om naar gestructureerde tekst met pagina-/dia-/werkbladkoppen."""
+    ext = Path(naam).suffix.casefold()
+    if ext in (".txt", ".md"):
+        return _doc_decode(data).strip()
+    if ext == ".csv":
+        tekst = _doc_decode(data)
+        regels = []
+        try:
+            snuffel = csv.Sniffer().sniff(tekst[:4096], delimiters=";,|\t")
+            lezer = csv.reader(io.StringIO(tekst), snuffel)
+        except csv.Error:
+            lezer = csv.reader(io.StringIO(tekst), delimiter=";" if tekst.count(";") > tekst.count(",") else ",")
+        for rij in lezer:
+            if any(c.strip() for c in rij):
+                regels.append(" | ".join(c.strip() for c in rij))
+        return "\n".join(regels).strip()
+    if ext == ".docx":
+        return _docx_tekst(data)
+    if ext == ".xlsx":
+        return _xlsx_tekst(data)
+    if ext == ".pptx":
+        return _pptx_tekst(data)
+    if ext == ".odt":
+        return _odt_tekst(data)
+    if ext == ".pdf":
+        return _pdf_tekst(data)
+    if ext in (".doc", ".xls", ".ppt"):
+        raise ValueError("Oude Office-formaten (.doc/.xls/.ppt) kunnen nog niet gelezen worden. Sla het bestand op als .docx, .xlsx, .pptx of PDF.")
+    raise ValueError(f"Bestandstype '{ext or 'onbekend'}' wordt nog niet ondersteund.")
+
+
+def deel_document_op(tekst, grootte=DOC_CHUNK, overlap=DOC_OVERLAP):
+    """Deelt de volledige tekst op langs natuurlijke grenzen met kleine overlap; slaat niets over."""
+    tekst = tekst.strip()
+    if not tekst:
+        return []
+    if len(tekst) <= grootte:
+        return [tekst]
+    stukken, start, totaal = [], 0, len(tekst)
+    while start < totaal:
+        einde = min(totaal, start + grootte)
+        if einde < totaal:
+            min_knip = start + grootte // 2
+            knip = -1
+            for merker in ("\n[Pagina ", "\n[Dia ", "\n[Werkblad: ", "\n\n", "\n", ". ", " "):
+                pos = tekst.rfind(merker, min_knip, einde)
+                if pos != -1:
+                    knip = pos + (len(merker) if merker in (". ", " ") else 0)
+                    break
+            if knip > min_knip:
+                einde = knip
+        stuk = tekst[start:einde].strip()
+        if stuk:
+            stukken.append(stuk)
+        if einde >= totaal:
+            break
+        start = max(start + 1, einde - overlap)
+    return stukken
+
+
+def _doc_bestand_pad(sleutel, naam):
+    return DOC_MAP / f"{_doc_slug(naam)}-{sleutel[:8]}.txt"
+
+
+def bewaar_document_geheugen(meta, data):
+    """Leest het bestand uit, bewaart een leesbaar .txt-geheugen op de server en werkt documenten_geheugen bij."""
+    sleutel = re.sub(r"[^a-zA-Z0-9_-]", "", str(meta.get("sleutel", "")))[:40]
+    naam = Path(str(meta.get("naam", "document.txt"))).name[:160]
+    map_naam = str(meta.get("map", "")).strip()[:160]
+    ext = Path(naam).suffix.casefold()
+    gewijzigd = int(meta.get("gewijzigd") or 0)
+    if not sleutel:
+        raise ValueError("Document-sleutel ontbreekt.")
+    if ext not in DOC_EXTS:
+        raise ValueError(f"Bestandstype '{ext or 'onbekend'}' wordt niet ondersteund.")
+    sha = hashlib.sha256(data).hexdigest()
+    tekst = lees_document_tekst(naam, data)
+    if not tekst:
+        raise ValueError("Dit bestand bevat geen leesbare tekst.")
+    stukken = deel_document_op(tekst)
+    nu = datetime.now().isoformat(" ", "minutes")
+    DOC_MAP.mkdir(mode=0o700, parents=True, exist_ok=True)
+    doel = _doc_bestand_pad(sleutel, naam)
+    kop = (
+        f"# Document: {naam}\n"
+        f"Map: {map_naam or '/'}\n"
+        f"Type: {ext}\n"
+        f"Grootte: {len(data)} bytes\n"
+        f"Gelezen: {nu}\n"
+        f"SHA-256: {sha}\n"
+        f"---\n"
+    )
+    inhoud = kop + tekst
+    tijdelijk = DOC_MAP / f".bezig-{secrets.token_hex(4)}.tmp"
+    with os.fdopen(os.open(tijdelijk, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+        f.write(inhoud)
+    os.replace(tijdelijk, doel)
+    # Bewaar bij Excel ook het origineel even lokaal niet groter dan nodig; opslag op .txt houdt de map klein.
+    if ext == ".xlsx":
+        stat_tekst = _excel_stats(data, "som totaal gemiddelde aantal min max")
+        if stat_tekst:
+            with os.fdopen(os.open(str(doel) + ".stats", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+                f.write(stat_tekst)
+    with db_slot, db:
+        oud = db.execute("SELECT sha256 FROM documenten_geheugen WHERE sleutel = ?", (sleutel,)).fetchone()
+        samenvatting = ""
+        if oud and oud["sha256"] == sha:
+            sam = db.execute("SELECT samenvatting FROM documenten_geheugen WHERE sleutel = ?", (sleutel,)).fetchone()
+            samenvatting = sam["samenvatting"] if sam else ""
+        db.execute(
+            "INSERT OR REPLACE INTO documenten_geheugen "
+            "(sleutel, naam, map, ext, grootte, gewijzigd, sha256, bestand, tekens, delen, samenvatting, gelezen_op) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (sleutel, naam, map_naam, ext, len(data), gewijzigd, sha, doel.name, len(tekst), len(stukken), samenvatting, nu),
+        )
+    return {"sleutel": sleutel, "naam": naam, "tekens": len(tekst), "delen": len(stukken), "bestand": doel.name}
+
+
+def _lees_geheugen_tekst(rij):
+    pad = DOC_MAP / rij["bestand"]
+    try:
+        ruw = pad.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    if "\n---\n" in ruw:
+        return ruw.split("\n---\n", 1)[1].strip()
+    return ruw.strip()
+
+
+def sla_documentlijst_op(gegevens):
+    items = gegevens.get("documenten")
+    if not isinstance(items, list):
+        return "Ongeldige documentlijst."
+    nu = datetime.now().isoformat(" ", "minutes")
+    schoon = []
+    for it in items[:1000]:
+        if not isinstance(it, dict):
+            continue
+        sleutel = re.sub(r"[^a-zA-Z0-9_-]", "", str(it.get("sleutel", "")))[:40]
+        naam = Path(str(it.get("naam", ""))).name[:160]
+        ext = Path(naam).suffix.casefold()
+        if not sleutel or not naam or ext not in DOC_EXTS:
+            continue
+        schoon.append((
+            sleutel, naam, str(it.get("map", ""))[:160], ext,
+            str(it.get("mime", ""))[:120], max(0, int(it.get("grootte") or 0)),
+            max(0, int(it.get("gewijzigd") or 0)), nu,
+        ))
+    with db_slot, db:
+        db.execute("DELETE FROM documenten_catalogus")
+        db.executemany(
+            "INSERT OR REPLACE INTO documenten_catalogus "
+            "(sleutel, naam, map, ext, mime, grootte, gewijzigd, bijgewerkt) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            schoon,
+        )
+    return ""
+
+
+def toon_documenten():
+    with db_slot:
+        cat = [dict(r) for r in db.execute("SELECT * FROM documenten_catalogus ORDER BY map, naam")]
+        geh = {r["sleutel"]: dict(r) for r in db.execute("SELECT * FROM documenten_geheugen ORDER BY gelezen_op DESC")}
+    alle = []
+    gezien = set()
+    for r in cat:
+        gezien.add(r["sleutel"])
+        g = geh.get(r["sleutel"])
+        alle.append({
+            "sleutel": r["sleutel"], "naam": r["naam"], "map": r["map"], "ext": r["ext"],
+            "grootte": r["grootte"], "gewijzigd": r["gewijzigd"],
+            "onthouden": bool(g), "tekens": g["tekens"] if g else 0,
+            "delen": g["delen"] if g else 0, "heeft_samenvatting": bool(g and g["samenvatting"]),
+            "gelezen_op": g["gelezen_op"] if g else "",
+        })
+    for sleutel, g in geh.items():
+        if sleutel in gezien:
+            continue
+        alle.append({
+            "sleutel": sleutel, "naam": g["naam"], "map": g["map"], "ext": g["ext"],
+            "grootte": g["grootte"], "gewijzigd": g["gewijzigd"],
+            "onthouden": True, "tekens": g["tekens"], "delen": g["delen"],
+            "heeft_samenvatting": bool(g["samenvatting"]), "gelezen_op": g["gelezen_op"],
+        })
+    return {"documenten": alle, "onthouden_aantal": len(geh), "catalogus_aantal": len(cat)}
+
+
+def verwijder_document_geheugen(sleutel):
+    sleutel = re.sub(r"[^a-zA-Z0-9_-]", "", str(sleutel))[:40]
+    with db_slot, db:
+        rij = db.execute("SELECT bestand FROM documenten_geheugen WHERE sleutel = ?", (sleutel,)).fetchone()
+        if not rij:
+            return "Dat document stond niet in mijn geheugen."
+        db.execute("DELETE FROM documenten_geheugen WHERE sleutel = ?", (sleutel,))
+    pad = DOC_MAP / rij["bestand"]
+    pad.unlink(missing_ok=True)
+    Path(str(pad) + ".stats").unlink(missing_ok=True)
+    return ""
+
+
+def _doc_ollama(systeem, inhoud, max_tokens=500):
+    vraag = {
+        "model": opdracht_model(),
+        "messages": [
+            {"role": "system", "content": systeem},
+            {"role": "user", "content": inhoud},
+        ],
+        "options": {"temperature": 0.1, "num_ctx": 6144, "num_predict": max_tokens},
+    }
+    return lees_ollama(vraag).strip()
+
+
+def _doc_voortgang(tekst):
+    with stop_slot:
+        if beurt["nummer"]:
+            beurt["tekst"] = tekst
+
+
+def lees_heel_document(naam, tekst, doel="samenvat", vraag="", stats=""):
+    """Leest het volledige document stuk voor stuk (100% dekking binnen num_ctx) op Ollama lokaal."""
+    stukken = deel_document_op(tekst)
+    if not stukken:
+        return "Dit document bevat geen leesbare tekst."
+    afgekapt = len(stukken) > DOC_MAX_STUKKEN
+    if afgekapt:
+        stukken = stukken[:DOC_MAX_STUKKEN]
+    n = len(stukken)
+    if doel == "samenvat":
+        vraag = vraag.strip()
+        opdracht_deel = f"\nFocus bij dit deel vooral op: {vraag}" if vraag else ""
+        opdracht_eind = f"\nExtra opdracht van de gebruiker: {vraag}\nVolg deze opdracht nauwkeurig bij het samenstellen van het antwoord." if vraag else ""
+        if n == 1:
+            _doc_voortgang(f"Ik lees {naam}…")
+            uit = _doc_ollama(SYSTEEM_DOC_SAMENVAT_EIND, f"Document: {naam}{opdracht_eind}\n\n{stukken[0]}", 650)
+        else:
+            notities = []
+            for i, stuk in enumerate(stukken, 1):
+                _doc_voortgang(f"Ik lees deel {i} van {n} van {naam}…")
+                notities.append(f"[Deel {i}/{n}]\n" + _doc_ollama(SYSTEEM_DOC_SAMENVAT, f"Document: {naam} (deel {i} van {n}){opdracht_deel}\n\n{stuk}", 420))
+            _doc_voortgang(f"Ik maak de eind-samenvatting van {naam}…")
+            uit = _doc_ollama(SYSTEEM_DOC_SAMENVAT_EIND, f"Document: {naam}{opdracht_eind}\n\n" + "\n\n".join(notities), 750)
+    else:
+        vondsten = []
+        extra = f"\n\nExacte Python-berekeningen uit het Excel-bestand:\n{stats}" if stats else ""
+        for i, stuk in enumerate(stukken, 1):
+            _doc_voortgang(f"Ik doorzoek deel {i} van {n} van {naam}…")
+            antwoord = _doc_ollama(
+                SYSTEEM_DOC_ZOEK,
+                f"Document: {naam} (deel {i} van {n})\nVraag: {vraag}{extra}\n\n{stuk}",
+                420,
+            )
+            if antwoord and antwoord.strip(" .!").upper() != "NIETS":
+                vondsten.append(f"[Uit deel {i}/{n}]\n{antwoord}")
+        if not vondsten:
+            uit = f"Ik heb heel {naam} ({n} {'deel' if n == 1 else 'delen'}) gelezen, maar vond niets over \"{vraag}\"."
+        elif n == 1 and not stats:
+            uit = vondsten[0].split("\n", 1)[1].strip() if "\n" in vondsten[0] else vondsten[0]
+        else:
+            _doc_voortgang(f"Ik bundel wat ik vond in {naam}…")
+            uit = _doc_ollama(
+                SYSTEEM_DOC_ANTWOORD,
+                f"Document: {naam}\nVraag: {vraag}{extra}\n\nGevonden in alle gelezen delen:\n" + "\n\n".join(vondsten),
+                650,
+            )
+    if afgekapt:
+        uit += f"\n\n(Let op: dit bestand is erg groot; ik las de eerste {DOC_MAX_STUKKEN} delen.)"
+    return uit.strip()
+
+
+def beantwoord_document(sleutel, doel="samenvat", vraag=""):
+    """Beantwoordt een vraag of vat samen op basis van het opgeslagen leesbare documentgeheugen."""
+    vraag = str(vraag or "").strip()
+    with db_slot:
+        rij = db.execute("SELECT * FROM documenten_geheugen WHERE sleutel = ?", (sleutel,)).fetchone()
+    if not rij:
+        return "Ik heb dat document nog niet kunnen uitlezen."
+    if doel == "samenvat" and not vraag and rij["samenvatting"]:
+        return f"Samenvatting van {rij['naam']}:\n{rij['samenvatting']}"
+    tekst = _lees_geheugen_tekst(rij)
+    if not tekst:
+        return f"Het opgeslagen leesbestand van {rij['naam']} is weg of onleesbaar. Vraag het opnieuw op."
+    stats = ""
+    stat_pad = DOC_MAP / (rij["bestand"] + ".stats")
+    if stat_pad.exists():
+        try:
+            stats = stat_pad.read_text(encoding="utf-8")[:2500]
+        except OSError:
+            stats = ""
+    try:
+        with ai_slot:
+            antwoord = lees_heel_document(rij["naam"], tekst, doel, vraag, stats)
+    except Gestopt:
+        return "Gestopt tijdens het lezen van het document."
+    except AIFout as fout:
+        return str(fout)
+    if doel == "samenvat" and antwoord:
+        if not vraag:
+            with db_slot, db:
+                db.execute("UPDATE documenten_geheugen SET samenvatting = ? WHERE sleutel = ?", (antwoord, sleutel))
+        kop = f"Samenvatting van {rij['naam']} ({vraag}):" if vraag else f"Samenvatting van {rij['naam']}:"
+        return f"{kop}\n{antwoord}"
+    return f"Uit {rij['naam']}:\n{antwoord}"
+
+
+def _zoek_document_matches(zoek):
+    """Zoekt op bestandsnaam, map en extensie in catalogus + onthouden documenten."""
+    alle = toon_documenten()["documenten"]
+    if not alle:
+        return []
+    q = re.sub(r"(?i)\b(?:het|een|mijn|m['’]n|onze|dat|dit|de|van|uit|op|in|het bestand|de pdf|het document|bestand|document|pdf|word|excel|powerpoint|presentatie|werkblad|spreadsheet)\b", " ", zoek)
+    q = re.sub(r"\s+", " ", q).strip(" \"'?.!").casefold()
+    if not q:
+        return []
+    q_woorden = [w for w in re.findall(r"\w{2,}", q) if w not in ("over", "naar", "voor", "met", "samen", "eens", "even", "graag")]
+    scores = []
+    for d in alle:
+        naam_lc = d["naam"].casefold()
+        stam = Path(d["naam"]).stem.casefold().replace("_", " ").replace("-", " ")
+        volledig = f"{d['map']} {stam} {d['ext']}".casefold()
+        score = 0.0
+        if q == stam or q == naam_lc:
+            score = 100.0
+        elif q in stam or q in naam_lc:
+            score = 80.0 + len(q) / max(1, len(stam))
+        elif q_woorden:
+            raak = sum(1 for w in q_woorden if w in volledig)
+            if raak:
+                score = 50.0 * (raak / len(q_woorden))
+        gelijk = difflib.SequenceMatcher(None, q, stam).ratio()
+        if gelijk >= 0.62:
+            score = max(score, 40.0 * gelijk)
+        if score >= 28.0:
+            scores.append((score, d))
+    scores.sort(key=lambda x: (-x[0], -x[1]["gewijzigd"], x[1]["naam"]))
+    if not scores:
+        return []
+    top = scores[0][0]
+    if top >= 79 and (len(scores) == 1 or scores[1][0] < top - 15):
+        return [scores[0][1]]
+    return [d for s, d in scores if s >= max(28.0, top - 18)][:5]
+
+
+_DOC_SOORT = r"(?:document|bestand|pdf|word(?:bestand)?|excel(?:bestand)?|powerpoint|presentatie|werkblad|spreadsheet|contract|factuur|offerte|dossier|handleiding)"
+_DOC_OMVANG = r"in\s+(?:\d+|een|twee|drie|vier|vijf|zes|zeven|acht|negen|tien|enkele|een\s+paar|korte)\s+(?:punten|puntjes|zinnen|regels|bullets|lijnen|woorden)(?:\s+.+)?"
+_DOC_FOCUS = r"(?:met|voor|gericht\s+op|over|rond|i\.v\.m\.|en\s+noem|en\s+geef|en\s+haal|per\s+(?:deel|hoofdstuk|punt|pagina|onderwerp))\s+.+"
+DOC_LIJST_VRAAG = re.compile(r"(?i)(?:welke|wat voor|toon|geef|laat zien)\s+(?:mijn\s+|alle\s+)?(?:documenten|bestanden)(?:\s+(?:ken je|heb ik|heeft je|onthoud je|staan er|zijn er))?")
+DOC_OPEN = re.compile(rf"(?i)(?:open|toon|laat\s+(?:me\s+|mij\s+)?zien|zoek(?:\s+en\s+open)?)\s+(?:mijn\s+|het\s+|de\s+|dat\s+)?(?:{_DOC_SOORT}\s+)?(?P<naam>.{{2,80}}?)(?:\s+op\s+mijn\s+(?:telefoon|toestel|gsm|mobiel))?$")
+DOC_SAMENVAT = re.compile(rf"(?i)(?:vat|maak\s+(?:een\s+)?samenvatting\s+van|geef\s+(?:een\s+)?samenvatting\s+van|lees(?:\s+en\s+vat)?)\s+(?:mijn\s+|het\s+|de\s+|dat\s+)?(?:{_DOC_SOORT}\s+)?(?P<rest>.{{2,180}})$")
+DOC_SAMENVATTEN = re.compile(rf"(?i)(?:mijn\s+|het\s+|de\s+|dat\s+)?(?:{_DOC_SOORT}\s+)?(?P<naam>.{{2,100}}?)\s+samenvatten(?:\s+(?P<extra>.{{2,160}}))?$")
+DOC_VRAAG = re.compile(rf"(?i)(?:wat\s+staat\s+er\s+in|zoek\s+in|kijk\s+in|vind\s+in)\s+(?:mijn\s+|het\s+|de\s+|dat\s+)?(?:{_DOC_SOORT}\s+)?(?P<naam>.{{2,70}}?)\s+(?:over|naar|voor|wat)\s+(?P<vraag>.{{2,140}})$")
+
+
+def _doc_sterke_match(zoek):
+    q = re.sub(r"\s+", " ", zoek).strip(" \"'?.!").casefold()
+    if len(q) < 4:
+        return False
+    return any(
+        q in Path(d["naam"]).stem.casefold().replace("_", " ").replace("-", " ")
+        or q in d["naam"].casefold()
+        for d in toon_documenten()["documenten"]
+    )
+
+
+def _splits_doc_samenvat(naam, extra=""):
+    """Haalt een losse samenvat-opdracht (bv. 'in 5 punten' of 'voor mechanica') los van de bestandsnaam."""
+    naam = re.sub(r"(?i)\s+en\s+vat(?:\s+(?:het|dit|dat|deze))?(?:\s+samen)?$", "", naam.strip()).strip(" ,")
+    extra = extra.strip(" ,")
+    if g := re.fullmatch(r"(?i)(.+?)\s+samen(?:\s+(.+))?", naam):
+        naam = g[1].strip(" ,")
+        extra = " ".join(filter(None, [g[2] or "", extra])).strip()
+    if g := re.fullmatch(rf"(?i)(.+?)\s+({_DOC_OMVANG})", naam):
+        naam = g[1].strip(" ,")
+        extra = " ".join(filter(None, [g[2], extra])).strip()
+    if g := re.fullmatch(rf"(?i)(.+?)\s+({_DOC_FOCUS})", naam):
+        kort = g[1].strip(" ,")
+        # Laat een bestandsnaam zoals 'Jaaroverzicht voor Janssens.pdf' intact als het geheel in de naam voorkomt.
+        if kort and not _doc_sterke_match(naam):
+            naam = kort
+            extra = " ".join(filter(None, [g[2], extra])).strip()
+    naam = re.sub(r"(?i)\s+(?:samen|voor)$", "", naam).strip(" ,")
+    return naam, extra
+
+
+def documenten_past(t):
+    t = t.strip().rstrip(" .!?")
+    if DOC_LIJST_VRAAG.fullmatch(t):
+        return {"actie": "lijst", "naam": "", "vraag": ""}
+    if g := DOC_VRAAG.fullmatch(t):
+        if _zoek_document_matches(g["naam"]):
+            return {"actie": "vraag", "naam": g["naam"].strip(), "vraag": g["vraag"].strip()}
+    heeft_docwoord = bool(re.search(rf"(?i)\b{_DOC_SOORT}\b", t))
+    if g := DOC_SAMENVATTEN.fullmatch(t):
+        naam, extra = _splits_doc_samenvat(g["naam"], g["extra"] or "")
+        if naam and len(naam.split()) <= 8 and (heeft_docwoord or _zoek_document_matches(naam)):
+            return {"actie": "samenvat", "naam": naam, "vraag": extra}
+    if g := DOC_SAMENVAT.fullmatch(t):
+        naam, extra = _splits_doc_samenvat(g["rest"])
+        if naam and naam.casefold() != "samen" and len(naam.split()) <= 8 and (heeft_docwoord or _zoek_document_matches(naam)):
+            return {"actie": "samenvat", "naam": naam, "vraag": extra}
+    if g := DOC_OPEN.fullmatch(t):
+        naam = g["naam"].strip()
+        if heeft_docwoord or _zoek_document_matches(naam):
+            return {"actie": "open", "naam": naam, "vraag": ""}
+    return None
+
+
+def doe_documenten(w):
+    if w["actie"] == "lijst":
+        docs = toon_documenten()["documenten"]
+        if not docs:
+            return bewaar_bericht("assistent", "Ik ken nog geen documenten. Open in de app de instellingen en kies bij \"Documenten\" een map op je telefoon.", "document")
+        regels = [f"- {d['naam']}" + (" (onthouden)" if d["onthouden"] else "") for d in docs[:15]]
+        extra = f"\nEn nog {len(docs) - 15} andere." if len(docs) > 15 else ""
+        return bewaar_bericht("assistent", f"Ik ken {len(docs)} {'document' if len(docs) == 1 else 'documenten'}:\n" + "\n".join(regels) + extra, "document")
+    matches = _zoek_document_matches(w["naam"])
+    if not matches:
+        return bewaar_bericht("assistent", f"Ik vond geen document met \"{w['naam']}\". Controleer of de map gekozen is in de app-instellingen.", "document")
+    if len(matches) > 1:
+        DOC_RECENT[dit_gesprek()] = (time.monotonic(), [m["sleutel"] for m in matches])
+        opties = "\n".join(f"- {m['naam']}" + (f" ({m['map']})" if m["map"] else "") for m in matches)
+        return bewaar_bericht("assistent", f"Ik vond {len(matches)} documenten. Welke bedoel je?\n{opties}", "document")
+    doc = matches[0]
+    if w["actie"] == "open":
+        if not app_kan("document"):
+            return bewaar_bericht("assistent", f"Ik vond {doc['naam']}, maar openen kan alleen in de nieuwste app op je telefoon.", "document")
+        tekst = f"Ik open {doc['naam']} op je telefoon."
+        geef_opdracht("document", actie="open", sleutel=doc["sleutel"], naam=doc["naam"], tekst=tekst)
+        return bewaar_bericht("assistent", tekst, "document")
+    # Samenvat of gerichte vraag: gebruik opgeslagen geheugen als dat actueel is (ook offline / weken later).
+    with db_slot:
+        geh = db.execute("SELECT gewijzigd FROM documenten_geheugen WHERE sleutel = ?", (doc["sleutel"],)).fetchone()
+    actueel = geh and (not doc["gewijzigd"] or geh["gewijzigd"] >= doc["gewijzigd"])
+    if actueel or not app_kan("document"):
+        if not geh:
+            return bewaar_bericht("assistent", f"Ik ken {doc['naam']}, maar heb de inhoud nog niet opgeslagen. Vraag dit via de bijgewerkte app op je telefoon zodat ik het bestand kan uitlezen.", "document")
+        return bewaar_bericht("assistent", beantwoord_document(doc["sleutel"], w["actie"], w["vraag"]), "document")
+    tekst = f"Ik haal {doc['naam']} op van je telefoon en lees het hele document."
+    geef_opdracht("document", actie="lees", sleutel=doc["sleutel"], naam=doc["naam"], doel=w["actie"], vraag=w["vraag"], tekst=tekst)
+    return bewaar_bericht("assistent", tekst, "document")
+
+
+HULP = (("documenten", documenten_past, doe_documenten), *HULP)
 
 
 # ---------------------------------------------------------------- 6d. Lara's gezicht
@@ -16038,6 +16810,8 @@ class Pagina(BaseHTTPRequestHandler):
             self.stuur(200, uren_csv(), "text/csv", bestand=f"uren-{date.today()}.csv")
         elif self.path == "/api/verslagen":
             self.stuur(200, toon_verslagen())
+        elif self.path == "/api/documenten":
+            self.stuur(200, toon_documenten())
         elif self.path.split("?")[0] == "/api/stand":
             vraag = {k: v[-1] for k, v in urllib.parse.parse_qs(self.path.partition("?")[2]).items()}
             self.stuur(200, stand(vraag))
@@ -16063,6 +16837,8 @@ class Pagina(BaseHTTPRequestHandler):
             return self.stuur(401, {"fout": "Meld je eerst aan"})
         if self.path == "/api/spraak":
             return self.neem_opname_aan()
+        if self.path == "/api/documenten-upload":
+            return self.neem_document_aan()
         # Alleen JSON: zo kan een vreemde website niet stiekem je lijst wijzigen.
         if self.headers.get_content_type() != "application/json":
             return self.stuur(415, {"fout": "Alleen JSON"})
@@ -16178,6 +16954,12 @@ class Pagina(BaseHTTPRequestHandler):
                 with db_slot, db:
                     db.execute("DELETE FROM verslagen WHERE id = ?", (int(gegevens["id"]),))
                 return self.stuur(200, {"fout": "", **toon_verslagen()})
+            elif self.path == "/api/documenten-lijst":
+                fout = sla_documentlijst_op(gegevens)
+                return self.stuur(200, {"fout": fout, **toon_documenten()})
+            elif self.path == "/api/documenten-weg":
+                fout = verwijder_document_geheugen(gegevens.get("sleutel", ""))
+                return self.stuur(200, {"fout": fout, **toon_documenten()})
             elif self.path == "/api/internet":
                 zet_instelling("internet", "1" if gegevens["aan"] else "0")
                 zet_instelling("zoekplaats", maak_schoon(gegevens["plaats"], 60))
@@ -16375,6 +17157,29 @@ class Pagina(BaseHTTPRequestHandler):
         kaal = aangesproken(tekst)[1]
         klaar = bool(kaal) and (kaal.endswith("?") or is_commando(kaal) or vlugge_opdracht(kaal) is not None)
         self.stuur(200, {"tekst": tekst, "fout": "", "klaar": klaar, **({"via": "cloud"} if stap["verstaan_door"] == "Groq" else {})})
+
+    def neem_document_aan(self):
+        if self.headers.get_content_type() != "application/octet-stream":
+            return self.stuur(415, {"fout": "Alleen binaire bestanden (application/octet-stream)"})
+        try:
+            lengte = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            lengte = 0
+        if not 0 < lengte <= MAX_DOC_BYTES:
+            return self.stuur(413, {"fout": f"Bestand te groot of leeg (max {MAX_DOC_BYTES // 1_000_000} MB)."})
+        try:
+            meta_raw = base64.b64decode(self.headers.get("X-Doc-Meta", ""), validate=True)
+            meta = json.loads(meta_raw.decode("utf-8"))
+            if not isinstance(meta, dict):
+                raise ValueError
+        except (ValueError, UnicodeDecodeError):
+            return self.stuur(400, {"fout": "Ongeldige bestandsgegevens."})
+        data = self.rfile.read(lengte)
+        try:
+            uitslag = bewaar_document_geheugen(meta, data)
+            return self.stuur(200, {"fout": "", **uitslag})
+        except (ValueError, zipfile.BadZipFile, ET.ParseError, OSError) as fout:
+            return self.stuur(200, {"fout": str(fout) or "Ik kon dit bestand niet uitlezen."})
 
 
 def stand(vraag=None):

@@ -1,0 +1,13 @@
+{
+  "name": "lara-assistent-preview",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Alleen voor de AI Studio web-preview (leest samenwerkingsdocs en versies; raakt app/ en server/ niet aan).",
+  "scripts": {
+    "dev": "node preview/server.mjs",
+    "start": "node preview/server.mjs",
+    "build": "node preview/build.mjs",
+    "lint": "node --check preview/server.mjs && node --check preview/build.mjs"
+  }
+}

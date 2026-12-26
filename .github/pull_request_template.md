@@ -18,4 +18,4 @@
 
 ## Uitgevoerde checks
 - `python3 -m py_compile server/assistent.py server/starter.py`: 
-- Tests (`KernTest.java` / `test_starter.py`):
+- Tests (`KernTest.java` / `test_starter.py`): 
