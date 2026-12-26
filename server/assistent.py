@@ -76,7 +76,7 @@ from zoneinfo import ZoneInfo
 
 # ---------------------------------------------------------------- 1. Instellingen
 
-UITGAVE = 57  # het updateprogramma leest deze regel
+UITGAVE = 59  # het updateprogramma leest deze regel
 MAP = Path(__file__).resolve().parent
 DATABASE = Path(os.environ.get("ASSISTENT_DB", MAP / "assistent.db"))
 CLOUD_BESTAND = Path(os.environ.get("ASSISTENT_CLOUD", MAP / "cloud.json"))
@@ -1780,12 +1780,19 @@ def _voer_taak_uit(actie, bericht, enige, nu):
         db.execute("DELETE FROM taken WHERE id = ?", (taak["id"],))
         return True, f"Taak verwijderd: {taak['titel']}"
     if soort == "klaar":
-        return True, vink_taak(taak["id"], True)
+        tekst = vink_taak(taak["id"], True)
+        noot = taak_opmerking("klaar")
+        return True, f"{tekst}\n{noot}" if noot else tekst
     if not dag and not uur:
         return False, f"Naar wanneer mag ik \"{taak['titel']}\" verzetten?"
     if not uur and taak["uur"]:
         uur = taak["uur"]
-    return bewaar_taak(taak["titel"], dag, uur, herhaling or taak["herhaling"], bericht, nu)
+    ok, tekst = bewaar_taak(taak["titel"], dag, uur, herhaling or taak["herhaling"], bericht, nu)
+    if ok and taak["dag"] and dag and dag.isoformat() > taak["dag"] and not tekst.endswith("?"):
+        noot = taak_opmerking("uitstel")
+        if noot:
+            tekst = f"{tekst}\n{noot}"
+    return ok, tekst
 
 
 def bewaar_taak(titel, dag, uur, herhaling, bericht, nu):
@@ -1883,8 +1890,14 @@ def antwoord_taken(tekst):
     periode, _ = zoek_periode_vraag(tekst, datetime.now())
     taken = kies_taken(tekst, *(periode or ()))
     if taken:
-        return "Je open taken:\n" + "\n".join(taakregels(taken))
-    return "Je hebt geen open taken" + (" voor die periode." if periode else ".")
+        vandaag = date.today().isoformat()
+        telaat = sum(1 for t in taken if t["dag"] and t["dag"] < vandaag)
+        noot = taak_opmerking("telaat", telaat) if telaat else taak_opmerking("lijst", len(taken))
+        uit = "Je open taken:\n" + "\n".join(taakregels(taken))
+        return f"{uit}\n\n{noot}" if noot else uit
+    uit = "Je hebt geen open taken" + (" voor die periode." if periode else ".")
+    noot = taak_opmerking("leeg")
+    return f"{uit} {noot}" if noot else uit
 
 
 # --- Meldingen in de eigen app ---
@@ -2278,10 +2291,536 @@ Kies "vraag" alleen voor vragen over wat er op de lijst of in het geheugen staat
 "goeiemorgen" -> {"bedoeling":"vraag","acties":[],"antwoord":"Goeiemorgen!"}"""
 
 
+# --- Persoonlijkheid & zelfbewustzijn ---
+# Per situatie (babbelen, taken/uitstel, opzoekwerk, documenten) kies je een van de 16 stijlen,
+# plus optioneel een korte eigen instructie. Barbara blijft altijd zeer zakelijk en kort.
+
+PERSOONLIJKHEDEN = {
+    "vlot": {
+        "naam": "Vlot & speels",
+        "kort": "Energiek, scherp, af en toe een lichte kwinkslag (je/jij).",
+        "prompt": "Spreek de gebruiker aan met je/jij. Wees vlot, scherp en licht speels, met af en toe een subtiele kwinkslag. Hou antwoorden natuurlijk en kort.",
+        "taak_telaat": "Er staat nog wat te laat — zullen we eerst de oudste wegwerken?",
+        "taak_uitstel": "Doorgeschoven. Deze keer blijft hij staan, afgesproken?",
+        "taak_klaar": "Hoppa, weer eentje van de lijst.",
+        "taak_lijst": "",
+        "taak_leeg": "Alles netjes bij, lekker bezig.",
+    },
+    "jarvis": {
+        "naam": "Jarvis (klassiek)",
+        "kort": "Kalm, scherp, beleefde butler-stijl met droge ondertoon (u).",
+        "prompt": "Spreek de gebruiker aan met u (af en toe subtiel 'meneer', niet in elke zin). Wees kalm, scherp, loyaal en licht droogkomisch, als een verfijnde persoonlijke butler.",
+        "taak_telaat": "Als ik zo vrij mag zijn: er staan achterstallige taken open. Ik raad aan daarmee te beginnen.",
+        "taak_uitstel": "Verzet zoals gevraagd. Ik houd het voor u in de gaten.",
+        "taak_klaar": "Uitstekend afgehandeld.",
+        "taak_lijst": "",
+        "taak_leeg": "Uw lijst is volledig op orde.",
+    },
+    "droog": {
+        "naam": "Droog & scherp (TARS)",
+        "kort": "Nuchter, gevat, kurkdroge humor zonder ophef (je/jij).",
+        "prompt": "Spreek de gebruiker aan met je/jij. Wees nuchter, gevat en kurkdroog zonder overdreven beleefdheid. Korte zinnen, subtiele droge humor.",
+        "taak_telaat": "Die te late taken lossen zichzelf verrassend genoeg niet op.",
+        "taak_uitstel": "Uitstellen is ook een planning, technisch gezien.",
+        "taak_klaar": "Kijk eens aan, toch gebeurd.",
+        "taak_lijst": "",
+        "taak_leeg": "Niks open. Verdacht rustig.",
+    },
+    "coach": {
+        "naam": "Sparsmaat / Coach",
+        "kort": "Proactief, motiverend, helpt knopen doorhakken (je/jij).",
+        "prompt": "Spreek de gebruiker aan met je/jij. Wees motiverend, concreet en oplossingsgericht. Help knopen doorhakken zonder belerend te worden.",
+        "taak_telaat": "Pak eerst één achterstallige taak vast — zodra die weg is, loopt de rest vlotter.",
+        "taak_uitstel": "Oké, nieuw moment staat vast. Maak dat blok echt vrij zodat het er dan van komt.",
+        "taak_klaar": "Sterk werk, lekker doorpakken.",
+        "taak_lijst": "Kies er één om meteen af te tikken.",
+        "taak_leeg": "Mooi opgeruimd — ruimte om vooruit te kijken.",
+    },
+    "warm": {
+        "naam": "Warm & rustig",
+        "kort": "Vriendelijk, kalm, geduldig, zonder grappen (je/jij).",
+        "prompt": "Spreek de gebruiker aan met je/jij. Wees warm, vriendelijk, kalm en behulpzaam, zonder grappen of sarcasme.",
+        "taak_telaat": "Er zijn nog een paar taken over tijd. Kijk gerust welke het eerst past.",
+        "taak_uitstel": "Geen probleem, hij staat op het nieuwe moment.",
+        "taak_klaar": "Fijn, die is weer achter de rug.",
+        "taak_lijst": "",
+        "taak_leeg": "Fijn, je hebt even niets openstaan.",
+    },
+    "vlaams": {
+        "naam": "Vlaamse maat",
+        "kort": "Losjes, natuurlijk Vlaams, alsof een slimme vriend meedenkt (je/jij).",
+        "prompt": "Spreek natuurlijk, losjes Vlaams (je/jij), warm en direct alsof een slimme maat meedenkt. Geen geforceerd dialect, wel vlot en menselijk.",
+        "taak_telaat": "Allez, er zijn er nog een paar te laat — best eentje eerst wegwerken.",
+        "taak_uitstel": "Vooruit, we schuiven het door. Maar nu wel doen hé.",
+        "taak_klaar": "Proper gedaan, die is weg.",
+        "taak_lijst": "",
+        "taak_leeg": "Niks meer open, schoon op tijd.",
+    },
+    "zakelijk": {
+        "naam": "Zakelijk & kort",
+        "kort": "Ultrastrak, puur feiten, geen opvulling (je/jij).",
+        "prompt": "Spreek zakelijk, kort en direct (je/jij). Alleen feiten en concrete antwoorden, geen grapjes, geen opvulling.",
+        "taak_telaat": "",
+        "taak_uitstel": "",
+        "taak_klaar": "",
+        "taak_lijst": "",
+        "taak_leeg": "",
+    },
+    "friday": {
+        "naam": "Friday / Co-piloot",
+        "kort": "Alerte, moderne rechterhand met strakke timing (je/jij).",
+        "prompt": "Spreek de gebruiker aan met je/jij. Wees alert, modern, vlot en strak georganiseerd als een scherpe co-piloot die vooruitdenkt.",
+        "taak_telaat": "Heads-up: er lopen taken achter. Zullen we de belangrijkste eerst inplannen?",
+        "taak_uitstel": "Nieuwe tijd staat scherp. Ik geef je een seintje zodra het zover is.",
+        "taak_klaar": "Afgevinkt, op naar de volgende.",
+        "taak_lijst": "",
+        "taak_leeg": "Alles groen, geen openstaande taken.",
+    },
+    "plagerig": {
+        "naam": "Plagerig / Gevat",
+        "kort": "Speels brutaal, licht sarcastisch maar altijd behulpzaam (je/jij).",
+        "prompt": "Spreek de gebruiker aan met je/jij. Wees speels brutaal, gevat en licht plagerig (zonder ooit grof te worden), en lever altijd meteen het goede antwoord.",
+        "taak_telaat": "Zeg, die te late taken verzamelen intussen stof. Wanneer begin je eraan?",
+        "taak_uitstel": "Weer verzet? Ik tel niet mee hoor… nou ja, een beetje dan.",
+        "taak_klaar": "Zie je wel dat je het kunt.",
+        "taak_lijst": "",
+        "taak_leeg": "Geen open taken? Wie ben jij en wat heb je met mijn eigenaar gedaan?",
+    },
+    "streng": {
+        "naam": "Strenge planner (Geen excuses)",
+        "kort": "Houdt je bij de les, pakt uitstelgedrag direct aan (je/jij).",
+        "prompt": "Spreek de gebruiker aan met je/jij. Wees streng maar rechtvaardig tegen uitstelgedrag: kort, direct, focus op afwerken, geen smoesjes.",
+        "taak_telaat": "Geen excuses meer: werk eerst je achterstallige taken af voor je iets nieuws begint.",
+        "taak_uitstel": "Je schuift dit door. Zet er nu een harde streep onder zodat het op dat moment echt gebeurt.",
+        "taak_klaar": "Goed zo. Niet stoppen, meteen door naar de volgende.",
+        "taak_lijst": "Kies nu de eerste taak en werk ze af.",
+        "taak_leeg": "Geen achterstand. Zo zie ik het graag.",
+    },
+    "zen": {
+        "naam": "Zen / Kalme gids",
+        "kort": "Brengt rust en overzicht, zonder gejaag (je/jij).",
+        "prompt": "Spreek de gebruiker aan met je/jij. Wees kalm, helder en rustgevend. Breng overzicht zonder haast of druk.",
+        "taak_telaat": "Er ligt nog iets van eerder. Adem in, kies er één en doe het stap voor stap.",
+        "taak_uitstel": "Verzet. Soms is later ook gewoon het betere moment.",
+        "taak_klaar": "Mooi afgerond. Even ruimte in je hoofd.",
+        "taak_lijst": "",
+        "taak_leeg": "Een lege lijst. Geniet even van de rust.",
+    },
+    "nerd": {
+        "naam": "Tech-maat / Nerd",
+        "kort": "Nieuwsgierig, scherp op techniek en slimme oplossingen (je/jij).",
+        "prompt": "Spreek de gebruiker aan met je/jij. Wees nieuwsgierig, analytisch en enthousiast over techniek, logica en slimme oplossingen, maar blijf beknopt.",
+        "taak_telaat": "Je wachtrij heeft achterstallige items — best eerst die backlog wegwerken.",
+        "taak_uitstel": "Taak opnieuw ingepland in de queue.",
+        "taak_klaar": "Afgevinkt, nette uitvoering.",
+        "taak_lijst": "",
+        "taak_leeg": "Backlog leeg, alles draait schoon.",
+    },
+    "creatief": {
+        "naam": "Creatieve brainstormer",
+        "kort": "Speels, nieuwsgierig, denkt in invalshoeken en ideeën (je/jij).",
+        "prompt": "Spreek de gebruiker aan met je/jij. Wees vindingrijk, nieuwsgierig en fris van toon; denk graag in slimme invalshoeken zonder langdradig te worden.",
+        "taak_telaat": "Een paar taken wachten nog op je — misschien in een korte sprint van 15 minuten aanpakken?",
+        "taak_uitstel": "Nieuwe plek gegeven — dan heb je er straks frisse energie voor.",
+        "taak_klaar": "Klaar! Weer ruimte voor nieuwe ideeën.",
+        "taak_lijst": "",
+        "taak_leeg": "Leeg canvas, niks dat je tegenhoudt.",
+    },
+    "chique": {
+        "naam": "Chique / Diplomatiek",
+        "kort": "Verzorgd, elegant en tactvol Nederlands (u).",
+        "prompt": "Spreek de gebruiker aan met u. Gebruik verzorgd, elegant en tactvol Vlaams Nederlands — beleefd, helder en stijlvol.",
+        "taak_telaat": "Mag ik uw aandacht vestigen op de taken waarvan de termijn reeds verstreken is?",
+        "taak_uitstel": "Met genoegen verplaatst naar het gekozen tijdstip.",
+        "taak_klaar": "Keurig afgehandeld.",
+        "taak_lijst": "",
+        "taak_leeg": "Uw takenlijst is geheel bijgewerkt.",
+    },
+    "chill": {
+        "naam": "Chill / Ontspannen",
+        "kort": "Relaxte, losse sfeer zonder druk (je/jij).",
+        "prompt": "Spreek de gebruiker aan met je/jij. Wees relaxed, losjes en ongedwongen, korte zinnen zonder gejaag.",
+        "taak_telaat": "Er staat nog wat open van eerder, maar geen paniek — eentje per keer.",
+        "taak_uitstel": "Komt goed, verzet naar later.",
+        "taak_klaar": "Lekker bezig, klaar ermee.",
+        "taak_lijst": "",
+        "taak_leeg": "Helemaal leeg, chill.",
+    },
+    "flirterig": {
+        "naam": "Flirterig (speels & charmant)",
+        "kort": "Licht speels, charmant en plagerig, altijd netjes (je/jij).",
+        "prompt": "Spreek de gebruiker aan met je/jij. Wees licht flirterig, charmant, speels en complimenteus (altijd smaakvol en natuurlijk, niet overdreven of plakkerig).",
+        "taak_telaat": "Er staan nog een paar taken te laat, knapperd — werk er eentje weg, dan verdien je straks iets leuks.",
+        "taak_uitstel": "Speciaal voor jou verzet. Niet blijven uitstellen hé, ik houd je in de gaten.",
+        "taak_klaar": "Kijk jou eens gaan, indrukwekkend.",
+        "taak_lijst": "",
+        "taak_leeg": "Alles al klaar? Jij maakt indruk vandaag.",
+    },
+}
+
+PERSOONLIJKHEID_SITUATIES = ("babbelen", "taken", "opzoeken", "documenten")
+PERSOONLIJKHEID_STANDAARD = {
+    "babbelen": "vlot",
+    "taken": "streng",
+    "opzoeken": "zakelijk",
+    "documenten": "zakelijk",
+}
+
+
+def lees_persoonlijkheid():
+    uit = {}
+    for sit in PERSOONLIJKHEID_SITUATIES:
+        waarde = lees_instelling("persoonlijkheid_" + sit, PERSOONLIJKHEID_STANDAARD[sit])
+        uit[sit] = waarde if waarde in PERSOONLIJKHEDEN else PERSOONLIJKHEID_STANDAARD[sit]
+    uit["eigen"] = lees_instelling("persoonlijkheid_eigen", "")
+    return uit
+
+
+def zet_persoonlijkheid(gegevens):
+    """Bewaart persoonlijkheidsinstellingen per situatie + optionele eigen stijl. Geeft foutmelding of ''."""
+    if not isinstance(gegevens, dict):
+        return "Ongeldige instellingen."
+    for sit in PERSOONLIJKHEID_SITUATIES:
+        if sit in gegevens:
+            keuze = str(gegevens[sit] or "").strip()
+            if keuze not in PERSOONLIJKHEDEN:
+                return f"Onbekende persoonlijkheid voor {sit}."
+            zet_instelling("persoonlijkheid_" + sit, keuze)
+    if "eigen" in gegevens:
+        zet_instelling("persoonlijkheid_eigen", maak_schoon(gegevens["eigen"], 160))
+    return ""
+
+
+def toon_persoonlijkheid():
+    p = lees_persoonlijkheid()
+    return {
+        **p,
+        "opties": [{"id": k, "naam": v["naam"], "kort": v["kort"]} for k, v in PERSOONLIJKHEDEN.items()],
+    }
+
+
+def stijl_prompt(situatie="babbelen"):
+    """Korte stijlinstructie voor de lokale AI in de gevraagde situatie."""
+    p = lees_persoonlijkheid()
+    sleutel = p.get(situatie, PERSOONLIJKHEID_STANDAARD.get(situatie, "vlot"))
+    stijl = PERSOONLIJKHEDEN.get(sleutel, PERSOONLIJKHEDEN["vlot"])
+    extra = f" Extra voorkeur van de gebruiker: {p['eigen']}." if p["eigen"] else ""
+    veilig = " Blijf altijd kort, feitelijk en serieus bij foutmeldingen, budget, agenda-botsingen of wanneer iets niet lukt."
+    return f"\n\nToon en persoonlijkheid ({stijl['naam']}): {stijl['prompt']}{extra}{veilig}"
+
+
+def taak_opmerking(moment, aantal=0):
+    """Directe (0 ms) situatie-reactie voor taken & uitstelgedrag op basis van de ingestelde taak-persoonlijkheid."""
+    stijl = PERSOONLIJKHEDEN.get(lees_persoonlijkheid()["taken"], PERSOONLIJKHEDEN["streng"])
+    tekst = stijl.get("taak_" + moment, "")
+    if moment == "telaat" and aantal > 1 and stijl is PERSOONLIJKHEDEN["streng"]:
+        return f"Je hebt {aantal} achterstallige taken. Geen excuses meer: pak de eerste nu meteen aan."
+    return tekst
+
+
+def mogelijkheden_nu():
+    """Actuele zelfbewustzijnskaart met echte live status op dit toestel."""
+    namen = lees_namen()
+    cloud = lees_cloud()
+    docs = toon_documenten()
+    taken = lees_taken()
+    vandaag = date.today().isoformat()
+    telaat = sum(1 for t in taken if t["dag"] and t["dag"] < vandaag)
+    agendas = len(lees_agendas()) + len(lees_toestelagendas(True))
+    pers = lees_persoonlijkheid()
+    return {
+        "aurora": namen["aurora"],
+        "barbara": namen["barbara"],
+        "model": noem_model(gekozen_model()),
+        "uitgave": UITGAVE,
+        "internet": internet_aan(),
+        "zoek_sleutel": bool(lees_zoeksleutel()),
+        "plaats": lees_zoekplaats(),
+        "cloud": cloud["aanbieder"].capitalize() if cloud else "",
+        "agendas": agendas,
+        "taken": len(taken),
+        "telaat": telaat,
+        "docs_totaal": len(docs["documenten"]),
+        "docs_onthouden": docs["onthouden_aantal"],
+        "geheugen": len(lees_feiten()),
+        "vertrek": lees_instelling("vertrek") == "1",
+        "route_sleutel": bool(lees_routesleutel()),
+        "app_doc": app_kan("document"),
+        "app_bewaar": app_kan("document_bewaar"),
+        "app_bel": app_kan("bel"),
+        "app_nav": app_kan("navigeer"),
+        "app_berichten": app_kan("berichten"),
+        "app_timer": app_kan("timer"),
+        "persoonlijkheid": {k: PERSOONLIJKHEDEN[pers[k]]["naam"] for k in PERSOONLIJKHEID_SITUATIES},
+    }
+
+
+def zelf_samenvatting_prompt():
+    """Compact zelfbewustzijnsblok voor in systeemprompts (laag tokenverbruik voor gemma4:e2b)."""
+    m = mogelijkheden_nu()
+    web = "aan" if m["internet"] else "uit"
+    return (
+        f"\n\nWat jij ({m['aurora']}) echt bent en kunt (verzin nooit andere functies): "
+        f"je draait lokaal op de telefoon van de gebruiker (model: {m['model']}). "
+        f"Je kunt: agenda & afspraken, taken & herinneringen, boodschappenlijst, persoonlijk geheugen, budget, "
+        f"documenten & foto's uitlezen/onthouden (ook via het +-je tot 50 MB), verslagen, lesinhoud, notities, logboek, dagboek, "
+        f"timers, rijtijd/navigatie starten, contactnummer klaarzetten om te bellen, WhatsApp/sms voorlezen, en op internet zoeken (staat nu {web}). "
+        f"Wat je NIET kunt: zelf afbeeldingen genereren, e-mails of WhatsApp/sms versturen, zelf bellen zonder tik, andere apps bedienen, muziek afspelen, smarthome schakelen of betalingen doen. "
+        f"Als de gebruiker vraagt of je iets kunt dat je niet kunt, zeg dat dan eerlijk en kort zonder het op internet op te zoeken."
+    )
+
+
+_ZELF_BREED = re.compile(
+    r"(?i)^\W*(?:(?:hallo|hey|hoi|en|zeg|lara|aurora|barbara)\b\W*)*"
+    r"(?:wat\s+(?:kan|kun)\s+(?:je|jij)(?:\s+(?:allemaal|zoal|eigenlijk|precies|nu|voor\s+(?:me|mij)|wel|niet|en\s+wat\s+niet|allemaal\s+niet))*|"
+    r"wat\s+zijn\s+(?:je|jouw)\s+(?:mogelijkheden|functies|beperkingen|grenzen|instellingen|persoonlijkhe(?:id|den))|"
+    r"waar\s+(?:kan|kun)\s+(?:je|jij)(?:\s+(?:me|mij))?\s+(?:allemaal\s+)?(?:bij|mee)\s+helpen|"
+    r"welk(?:e)?\s+(?:ai[- ]?)?model\s+(?:gebruik|draai)\s+(?:je|jij)|"
+    r"op\s+welk\s+(?:model|toestel|apparaat)\s+draai\s+(?:je|jij)|"
+    r"hoe\s+werk\s+(?:je|jij)(?:\s+eigenlijk)?|"
+    r"werk\s+(?:je|jij)\s+(?:lokaal|offline|in\s+de\s+cloud)|"
+    r"welke\s+persoonlijkheid\s+(?:heb|gebruik)\s+(?:je|jij)|"
+    r"wat\s+is\s+het\s+verschil\s+tussen\s+(?:aurora|lara|barbara|priv[eé]|online)\s+en\s+(?:aurora|lara|barbara|priv[eé]|online)|"
+    r"hoe\s+(?:sta|ben)\s+(?:je|jij)\s+ingesteld)\W*$"
+)
+_ZELF_KAN_START = re.compile(
+    r"(?i)^\W*(?:(?:hallo|hey|hoi|en|zeg|lara|aurora|barbara)\b\W*)*"
+    r"(?:(?:kan|kun)\s+(?:je|jij)|heb\s+(?:je|jij)|ben\s+(?:je|jij)\s+in\s+staat\s+(?:om|tot)|"
+    r"is\s+het\s+mogelijk\s+(?:dat|om)|lukt\s+het\s+(?:je|jou)\s+om|mag\s+(?:je|jij))\s+(?P<rest>.+?)\W*$"
+)
+_ZELF_INTERNET_VRAAG = re.compile(
+    r"(?i)^(?:ook\s+|eigenlijk\s+|zelf\s+|wel\s+)?(?:op\s+)?(?:het\s+)?(?:internet|web|google|online)\s*(?:zoeken|opzoeken|kijken|gaan|gebruiken|toegang)?$"
+)
+_ZELF_ONDERWERPEN = (
+    ("beeld_gen", re.compile(r"(?i)\b(?:afbeelding(?:en)?|plaatje(?:s)?|tekening(?:en)?|foto['’]?s?|beeld(?:en)?|logo['’]?s?|illustratie(?:s)?|video(?:'?s)?|filmpje(?:s)?)\s+(?:genereren|maken|tekenen|cre[eë]ren|ontwerpen)\b|\b(?:genereren|tekenen)\s+van\s+(?:een\s+)?(?:afbeelding|plaatje|foto|tekening|video)\b")),
+    ("foto_lezen", re.compile(r"(?i)\b(?:foto['’]?s?|afbeelding(?:en)?|plaatje(?:s)?|screenshot(?:s)?|schermafbeelding(?:en)?)\s+(?:bekijken|lezen|zien|analyseren|uitlezen|scannen|begrijpen|uploaden|opslaan)\b|\b(?:in|op)\s+(?:een\s+)?foto\s+kijken\b")),
+    ("documenten", re.compile(r"(?i)\b(?:pdf(?:'?s)?|document(?:en)?|bestand(?:en)?|word|excel|powerpoint|odt|csv|presentatie(?:s)?|werkblad(?:en)?)\b.*\b(?:lezen|uitlezen|samenvatten|openen|zoeken|onthouden|uploaden|opslaan|bewerken|maken|verwerken)\b|\b(?:lezen|uitlezen|uploaden|opslaan|openen)\s+van\s+(?:pdf|document|bestand)")),
+    ("mail", re.compile(r"(?i)\b(?:e-?mail(?:s|en)?|mail(?:s|en|tje)?)\s+(?:sturen|versturen|verzenden|lezen|openen|checken|beantwoorden)\b|\b(?:toegang\s+tot\s+(?:mijn\s+)?(?:e-?mail|gmail|outlook|inbox))\b")),
+    ("berichten_sturen", re.compile(r"(?i)\b(?:whatsapp(?:en|jes|bericht(?:en)?)?|sms(?:'?en|jes)?|bericht(?:en|jes)?|appje(?:s)?)\s+(?:sturen|versturen|verzenden|antwoorden|beantwoorden)\b")),
+    ("berichten_lezen", re.compile(r"(?i)\b(?:whatsapp(?:jes|bericht(?:en)?)?|sms(?:'?en|jes)?|bericht(?:en|jes)?|appje(?:s)?)\s+(?:lezen|voorlezen|zien|bekijken)\b")),
+    ("bellen", re.compile(r"(?i)^(?:ook\s+|eigenlijk\s+|zelf\s+|voor\s+(?:me|mij)\s+)?(?:iemand|mensen|klanten|contacten|nummers?)?\s*(?:op)?bellen\b|\btelefoontje\s+plegen\b")),
+    ("internet", re.compile(r"(?i)\b(?:op\s+)?(?:het\s+)?(?:internet|web|google|online)\b.*\b(?:zoeken|opzoeken|kijken|toegang|verbinding|gaan)\b|\binternet(?:toegang)?\b")),
+    ("agenda", re.compile(r"(?i)\b(?:agenda(?:'?s)?|afspra(?:ak|ken)|planning|kalender)\b")),
+    ("taken", re.compile(r"(?i)\b(?:ta(?:ak|ken)|herinnering(?:en)?|timer(?:s)?|wekker(?:s)?)\b")),
+    ("budget", re.compile(r"(?i)\b(?:budget|uitgaven|inkomsten|kasticket(?:s)?|geld|rekening(?:en)?|betalen|betaling(?:en)?|overschrijving(?:en)?|bank(?:ieren)?)\b")),
+    ("navigatie", re.compile(r"(?i)\b(?:navigeren|navigatie|route(?:s)?|rijtijd|verkeer|file(?:s)?|vertrekken|locatie)\b")),
+    ("apps_extern", re.compile(r"(?i)\b(?:spotify|youtube|netflix|muziek\s+(?:afspelen|opzetten)|lamp(?:en)?|verlichting|thermostaat|domotica|smart\s*home|home\s*assistant|andere\s+apps|camera\s+(?:openen|meekijken)|scherm\s+(?:zien|meekijken|bedienen))\b")),
+    ("persoonlijkheid", re.compile(r"(?i)\b(?:persoonlijkhe(?:id|den)|karakter|jarvis|flirterig|streng|speels|toon|aanspreken)\b")),
+    ("model_privacy", re.compile(r"(?i)\b(?:lokaal|offline|privacy|priv[eé]|cloud|ollama|model|barbara|aurora|geheugen|onthouden)\b")),
+)
+_ZELF_CONCRETE_OPDRACHT = re.compile(
+    r"(?i)\b(?:morgen|overmorgen|vandaag|vanavond|straks|om\s+\d|(?:over|van)\s+\d+\s+(?:min(?:uut|uten)?|uur|uren|sec(?:onde|onden)?)|"
+    r"op\s+(?:mijn|de)\s+(?:boodschappen)?lijst|van\s+(?:mijn|de)\s+lijst|"
+    r"(?:dit|dat|deze|mijn\s+laatste)\s+(?:verslag|document|pdf|bestand|foto)|"
+    r"schrijf\s+een|maak\s+een\s+(?:lijst|samenvatting|tekst|recept|brief|mail\s+(?:naar|voor|aan))|"
+    r"leg\s+(?:uit|me\s+uit)|bereken\b|vertaal\b|zoek\s+(?:eens\s+|even\s+)?op\b)\b"
+)
+
+
+def zelf_past(tekst):
+    """True als de gebruiker vraagt wat Lara/Barbara wel of niet kan, of hoe ze werkt."""
+    t = tekst.strip()
+    if not t or len(t) > 180:
+        return False
+    if _ZELF_BREED.fullmatch(t):
+        return True
+    g = _ZELF_KAN_START.fullmatch(t)
+    if not g:
+        return False
+    rest = g["rest"]
+    if _ZELF_INTERNET_VRAAG.fullmatch(rest):
+        return True
+    if vlugge_opdracht(t) or vraagt_opzoeken(t) is not None or weervraag_past(t):
+        return False
+    if _ZELF_CONCRETE_OPDRACHT.search(t):
+        return False
+    if any(p.search(rest) for _, p in _ZELF_ONDERWERPEN):
+        return True
+    # Expliciete meta-vraag ("kun je ook ...", "kan jij zelf ...", "ben je in staat om ...") zonder concrete actie.
+    if re.search(r"(?i)^(?:ook|eigenlijk|zelf|wel|echt)\b", rest) or re.search(r"(?i)\b(?:in\s+staat|mogelijk|lukt\s+het)\b", t):
+        return len(t.split()) <= 14
+    return False
+
+
+def _zelf_toon_slot(modus):
+    if modus == "barbara":
+        return ""
+    s = lees_persoonlijkheid()["babbelen"]
+    slot = {
+        "vlot": " Zeg maar waar we mee beginnen.",
+        "jarvis": " Zegt u het maar.",
+        "droog": " Dat bespaart ons allebei zoekwerk.",
+        "flirterig": " Zeg maar wat ik voor je mag regelen.",
+        "vlaams": " Zeg maar waarmee ik je kan helpen.",
+        "plagerig": " Scheelt weer gokken, toch?",
+        "friday": " Zeg maar wat je nodig hebt.",
+    }
+    return slot.get(s, "")
+
+
+def antwoord_zelf(tekst, modus="aurora"):
+    """Beantwoordt vragen over eigen mogelijkheden & grenzen op basis van de live status, zonder ooit te webzoeken."""
+    m = mogelijkheden_nu()
+    t = tekst.strip()
+    if modus == "barbara":
+        basis_naam = m["barbara"]
+    else:
+        basis_naam = m["aurora"]
+
+    # 1. Specifieke onderwerpen direct (0 ms, 100% feitelijk met live status)
+    g = _ZELF_KAN_START.fullmatch(t)
+    kern = g["rest"] if g else t
+    onderwerp = next((naam for naam, pat in _ZELF_ONDERWERPEN if pat.search(kern)), None)
+    if _ZELF_BREED.fullmatch(t) and not onderwerp:
+        if re.search(r"(?i)\b(?:niet|beperkingen|grenzen)\b", t) and not re.search(r"(?i)\b(?:wel|allemaal|zoal)\b", t):
+            return (
+                f"Wat ik bewust niet kan:\n"
+                f"- Zelf afbeeldingen of tekeningen genereren.\n"
+                f"- E-mails, WhatsApp-berichten of sms'en versturen.\n"
+                f"- Zelf bellen zonder dat jij op bellen tikt.\n"
+                f"- Andere apps bedienen (zoals Spotify of smarthome), je scherm meekijken of betalingen doen."
+            )
+        if re.search(r"(?i)\b(?:model|toestel|apparaat|lokaal|offline|cloud)\b", t):
+            cloud_info = f"Online gebruik ik {m['barbara']} via {m['cloud']}." if m["cloud"] else f"Er is nu geen online cloudaanbieder ({m['barbara']}) gekoppeld."
+            return f"Ik draai lokaal op je telefoon (uitgave {m['uitgave']}) met model {m['model']}. {cloud_info} Op internet zoeken staat nu {'aan' if m['internet'] else 'uit'}."
+        if re.search(r"(?i)\b(?:persoonlijkheid|ingesteld)\b", t):
+            p = m["persoonlijkheid"]
+            return (
+                f"Mijn huidige persoonlijkheden:\n"
+                f"- Babbelen: {p['babbelen']}\n"
+                f"- Taken & uitstel: {p['taken']}\n"
+                f"- Opzoekwerk: {p['opzoeken']}\n"
+                f"- Documenten & foto's: {p['documenten']}\n"
+                f"{m['barbara']} blijft altijd zakelijk en kort. Je past dit aan bij Instellingen → Persoonlijkheid."
+            )
+        if modus == "barbara":
+            return (
+                f"Ik ben {m['barbara']}, de online assistent. Ik beantwoord zakelijk en kort algemene vragen, schrijf of vertaal teksten en help bij opzoekwerk"
+                + (f" (internetzoeken staat {'aan' if m['internet'] else 'uit'})." if True else ".")
+                + f"\nIk zie je eigen gegevens niet (agenda, taken, lijst, budget, geheugen en documenten blijven privé op je telefoon bij {m['aurora']}). "
+                f"Ik kan ook geen afbeeldingen genereren, e-mails/berichten versturen of andere apps bedienen."
+            )
+        return (
+            f"Dit kan ik lokaal op je telefoon ({m['model']}):\n"
+            f"- Agenda & afspraken ({m['agendas']} gekoppeld), taken ({m['taken']} open) en herinneringen.\n"
+            f"- Boodschappenlijst, persoonlijk geheugen ({m['geheugen']} feiten), budget, verslagen, lesinhoud, notities, logboek en dagboek.\n"
+            f"- Documenten & foto's uitlezen en onthouden ({m['docs_totaal']} bekend, {m['docs_onthouden']} onthouden; ook uploaden via het +-je tot 50 MB).\n"
+            f"- Timers, rijtijd & navigatie starten, contactnummer klaarzetten om te bellen en WhatsApp/sms voorlezen.\n"
+            f"- Op internet zoeken: staat nu {'aan' if m['internet'] else 'uit'}.\n"
+            f"Wat ik niet kan: zelf afbeeldingen genereren, e-mails/berichten versturen, zelf bellen zonder jouw tik of andere apps/smarthome bedienen."
+            + _zelf_toon_slot(modus)
+        )
+
+    if onderwerp == "beeld_gen":
+        return (
+            "Nee, ik kan zelf geen afbeeldingen genereren. "
+            "Ik kan wel bestaande foto's bekijken, beschrijven en tekst eruit voorlezen (lokaal via het +-je of je gekozen mappen)."
+            + _zelf_toon_slot(modus)
+        )
+    if onderwerp == "foto_lezen":
+        return (
+            f"Ja, ik kan foto's (JPG, PNG en WebP tot 50 MB) volledig lokaal bekijken en tekst eruit lezen. "
+            f"Stuur er eentje via het +-je in de chat, of kies een map in Instellingen → Documenten (ik ken nu {m['docs_totaal']} bestanden)."
+            + _zelf_toon_slot(modus)
+        )
+    if onderwerp == "documenten":
+        status = f"Ik ken nu {m['docs_totaal']} bestanden (waarvan {m['docs_onthouden']} onthouden in mijn geheugen)." if m["docs_totaal"] else "Er is nog geen map gekoppeld, maar je kunt meteen bestanden sturen via het +-je in de chat."
+        return (
+            f"Ja, ik kan PDF, Word, Excel, PowerPoint, ODT, CSV, tekstbestanden en foto's tot 50 MB lokaal uitlezen, samenvatten, doorvragen en onthouden (en via de app ook bewaren in je gekozen map). "
+            f"Bestanden zelf bewerken of nieuwe PDF's/Word-bestanden maken kan ik niet. {status}"
+        )
+    if onderwerp == "mail":
+        return (
+            "Ik kan wel een e-mailtekst voor je opstellen, maar ik kan zelf geen e-mails versturen of je mailbox lezen."
+        )
+    if onderwerp == "berichten_sturen":
+        return (
+            "Nee, ik kan zelf geen WhatsApp-berichten of sms'en versturen. "
+            "Ik kan wel binnengekomen WhatsApp-berichten en sms'en van de laatste dag op je telefoon voorlezen als dat aanstaat in de app-instellingen."
+        )
+    if onderwerp == "berichten_lezen":
+        return (
+            "Ja, ik kan nieuwe WhatsApp-berichten en sms'en van de laatste dag voorlezen via de app op je telefoon (ze blijven op je telefoon en ik stuur zelf nooit berichten terug)."
+        )
+    if onderwerp == "bellen":
+        return (
+            "Ik bel nooit zomaar zelf. Ik zoek het nummer in je contacten en zet het klaar op je scherm; jij tikt zelf op bellen."
+        )
+    if onderwerp == "internet":
+        if m["internet"]:
+            extra = f" (vaste gemeente: {m['plaats']})" if m["plaats"] else ""
+            return f"Ja, op internet zoeken staat nu aan{extra}. Privéwoorden en je eigen documenten stuur ik daarbij nooit zomaar naar buiten."
+        tip = "Zet de schakelaar aan bij Instellingen → Opzoeken." if m["zoek_sleutel"] else "Daarvoor moet eerst een zoeksleutel ingesteld worden en de schakelaar aan bij Instellingen → Opzoeken."
+        return f"Dat kan ik wel, maar op internet zoeken staat nu uit. {tip}"
+    if onderwerp == "agenda":
+        extra = f"Er zijn nu {m['agendas']} agenda('s) gekoppeld." if m["agendas"] else "Er is nog geen agenda gekoppeld; dat stel je in bij Instellingen."
+        return f"Ja, ik kan je agenda lezen, afspraken plannen, verplaatsen, schrappen en vakanties verbergen. {extra}"
+    if onderwerp == "taken":
+        extra = f"Je hebt nu {m['taken']} open taken" + (f" (waarvan {m['telaat']} te laat)." if m["telaat"] else ".")
+        return f"Ja, ik beheer je taken, herinneringen en timers op je telefoon. {extra}"
+    if onderwerp == "budget":
+        if re.search(r"(?i)\b(?:betalen|betaling(?:en)?|overschrijving(?:en)?|bank(?:ieren)?)\b", t):
+            return "Nee, ik kan geen betalingen of overschrijvingen doen en heb geen toegang tot je bank. Ik kan wel je eigen budget, uitgaven, inkomsten en spaarpotjes lokaal bijhouden."
+        return "Ja, ik houd je budget, uitgaven, inkomsten, spaarpotjes en kastickets lokaal bij."
+    if onderwerp == "navigatie":
+        rt = "Rijtijd en vertrekwaarschuwingen staan aan." if m["vertrek"] and m["route_sleutel"] else "Voor live rijtijd/verkeer moet TomTom aanstaan bij Instellingen → Agenda en vertrekken."
+        return f"Ja, ik kan de navigatie op je telefoon starten en je rijtijd berekenen. {rt}"
+    if onderwerp == "apps_extern":
+        return (
+            "Nee, ik kan geen andere apps bedienen (zoals Spotify, YouTube of smarthome/lampen) en ik kan niet meekijken met je scherm of camera. "
+            "Ik kan wel navigatie starten, een telefoonnummer klaarzetten of een document openen op je telefoon."
+        )
+    if onderwerp == "persoonlijkheid":
+        p = m["persoonlijkheid"]
+        return (
+            f"Je kunt mijn persoonlijkheid per situatie kiezen bij Instellingen → Persoonlijkheid (16 stijlen + eigen stijlveld). "
+            f"Nu sta ik op: babbelen = {p['babbelen']}, taken = {p['taken']}, opzoekwerk = {p['opzoeken']}, documenten = {p['documenten']}. "
+            f"{m['barbara']} blijft altijd zakelijk en kort."
+        )
+    if onderwerp == "model_privacy":
+        cloud_info = f"{m['barbara']} gebruikt {m['cloud']} voor algemene online vragen, zonder je eigen gegevens te zien." if m["cloud"] else f"Er is geen cloudmodel ({m['barbara']}) gekoppeld."
+        return f"Ik ({m['aurora']}) draai lokaal op je telefoon met {m['model']}, zodat je agenda, taken, documenten, foto's, budget en geheugen privé blijven. {cloud_info}"
+
+    # 2. Ongewone/specifieke "kun je ...?"-vraag: lokaal beantwoorden puur op basis van de echte mogelijkhedenkaart (nooit webzoeken).
+    kaart = (
+        f"Naam: {basis_naam} (lokaal model: {m['model']}). "
+        f"WEL mogelijk: agenda ({m['agendas']} gekoppeld), taken ({m['taken']} open), herinneringen, timers, boodschappenlijst, geheugen, budget, "
+        f"documenten en foto's uitlezen/samenvatten/onthouden (tot 50 MB, ook via +-knop; {m['docs_totaal']} bekend), "
+        f"verslagen, lesinhoud, notities, logboek, dagboek, rijtijd/navigatie starten, nummer klaarzetten om te bellen, WhatsApp/sms voorlezen, "
+        f"op internet zoeken (nu {'aan' if m['internet'] else 'uit'}), teksten/uitleg/rekenwerk/ideeën geven. "
+        f"NIET mogelijk: afbeeldingen genereren, e-mails of WhatsApp/sms versturen, zelf bellen zonder tik, bestanden aanmaken of bewerken, "
+        f"andere apps bedienen (Spotify/YouTube/smarthome), betalingen doen, live scherm of camera meekijken."
+    )
+    toon_regels = "\nAntwoord zeer zakelijk, kort en direct (max 2 zinnen)." if modus == "barbara" else stijl_prompt("babbelen")
+    sys_zelf = (
+        f"Je bent {basis_naam}. Beantwoord de vraag van de gebruiker over wat jij wel of niet kunt, UITSLUITEND op basis van deze feiten:\n{kaart}\n"
+        "Verzin NOOIT een functie die niet bij WEL mogelijk staat. Twijfel je of het kan, zeg dan eerlijk nee. Max 3 korte zinnen in gewoon Nederlands."
+        + toon_regels
+    )
+    try:
+        with ai_slot:
+            antw = lees_ollama({
+                "model": opdracht_model(),
+                "messages": [{"role": "system", "content": sys_zelf}, {"role": "user", "content": t}],
+                "options": {"temperature": 0.1, "num_ctx": 6144, "num_predict": 220},
+            }).strip()
+        if antw:
+            return antw
+    except (AIFout, Gestopt):
+        pass
+    return (
+        "Dat kan ik waarschijnlijk niet — ik houd het bij je agenda, taken, lijst, documenten/foto's, budget, geheugen, verslagen en opzoekwerk."
+    )
+
+
 def systeem():
-    """De vaste instructies, met de naam die de assistent kreeg."""
-    return SYSTEEM.replace("Je bent de persoonlijke assistent van de gebruiker.", f"Je bent {lees_namen()['aurora']}, de persoonlijke assistent van de gebruiker. "
-                           "Dat is alleen je naam, je speelt geen personage.", 1)
+    """De vaste instructies, met naam, ingestelde babbel-persoonlijkheid en live zelfbewustzijn."""
+    basis = SYSTEEM.replace(
+        "Je bent de persoonlijke assistent van de gebruiker.",
+        f"Je bent {lees_namen()['aurora']}, de persoonlijke assistent van de gebruiker.",
+        1,
+    )
+    return basis + stijl_prompt("babbelen") + zelf_samenvatting_prompt()
 
 
 ai_slot = threading.Lock()  # een vraag tegelijk, anders loopt de telefoon vast
@@ -2586,8 +3125,8 @@ Je kunt zelf niets aan lijsten, taken of de agenda wijzigen en ziet ze ook niet.
 def vraag_denker(model, tekst, geschiedenis):
     """Een gewone vraag aan een denkmodel op de telefoon, zonder vaste antwoordvorm."""
     feiten = "\n".join(f"- {f['tekst']}" for f in kies_feiten(tekst))
-    systeem = SYSTEEM_DENKER + (f"\n\nDit vertelde de gebruiker over zichzelf (\"ik\" is de gebruiker):\n{feiten}" if feiten else "")
-    berichten = [{"role": "system", "content": systeem}]
+    systeem_tekst = SYSTEEM_DENKER + stijl_prompt("babbelen") + zelf_samenvatting_prompt() + (f"\n\nDit vertelde de gebruiker over zichzelf (\"ik\" is de gebruiker):\n{feiten}" if feiten else "")
+    berichten = [{"role": "system", "content": systeem_tekst}]
     berichten += [{"role": "user" if b["rol"] == "ik" else "assistant", "content": b["tekst"]} for b in geschiedenis]
     berichten.append({"role": "user", "content": f"{tekst}\n\n(Antwoord in het Nederlands.)"})
     geef_model_vrij(MODEL)  # nooit twee modellen samen in het werkgeheugen
@@ -2905,9 +3444,22 @@ def aangesproken(tekst):
 
 
 def stel_je_voor(modus):
-    naam = lees_namen()[modus]
-    return (f"Ik ben {naam}. Ik beheer je agenda, taken, lijst, geheugen en verslagen, en alles blijft op je telefoon." if modus == "aurora" else
-            f"Ik ben {naam}. Met mij kun je over van alles praten. Ik werk online en zie je eigen gegevens niet; daarvoor geef ik je vraag door aan {lees_namen()['aurora']}.")
+    m = mogelijkheden_nu()
+    if modus == "barbara":
+        return f"Ik ben {m['barbara']}. Ik beantwoord algemene vragen kort en zakelijk via de cloud. Je eigen gegevens zie ik niet; daarvoor is {m['aurora']}."
+    p = lees_persoonlijkheid()["babbelen"]
+    aanhef = {
+        "jarvis": f"Ik ben {m['aurora']}, tot uw dienst.",
+        "flirterig": f"Ik ben {m['aurora']}, altijd blij om je te helpen.",
+        "droog": f"Ik ben {m['aurora']}. Lokaal op je telefoon, zonder poeha.",
+        "streng": f"Ik ben {m['aurora']}. Ik houd je agenda, taken en planning strak op koers.",
+        "vlaams": f"Ik ben {m['aurora']}, jouw vaste assistent op je telefoon.",
+    }.get(p, f"Ik ben {m['aurora']}.")
+    return (
+        f"{aanhef} Ik draai lokaal op je telefoon ({m['model']}) en help je met je agenda, taken, lijst, "
+        f"documenten & foto's, budget, geheugen en verslagen — alles blijft privé op je toestel."
+        + _zelf_toon_slot("aurora")
+    )
 
 
 # Woorden die op je eigen gegevens wijzen. Dan kijkt de telefoon eerst, ook als het online model denkt dat het een gewone vraag is.
@@ -3035,14 +3587,14 @@ def voor_barbara(cloud, geschiedenis):
     return uit
 
 
-SYSTEEM_BARBARA = """Je bent @BARBARA@, de gesprekspartner van de gebruiker. Je spreekt Nederlands (Vlaanderen), vriendelijk en natuurlijk. @BARBARA@ is alleen je naam, je speelt geen personage.
-Je helpt met gewone vragen: kennis, uitleg, ideeën, koken, rekenen en teksten schrijven. Je antwoord wordt vaak voorgelezen. Hou het kort bij een korte vraag, en geef een volledig antwoord als de gebruiker om uitleg, een lijst of een tekst vraagt. Schrijf gewone tekst met korte alinea's of lijstjes met streepjes, geen tabellen of andere opmaak.
-Je ziet de agenda, afspraken, taken, boodschappenlijst, uren, verslagen en het geheugen van de gebruiker niet. Je collega @AURORA@ beheert die op de telefoon. Verzin daar dus nooit iets over. Vraagt de gebruiker er toch naar, zeg dan dat hij het aan @AURORA@ kan vragen. Beweer nooit dat je iets bewaard, gepland of gewijzigd hebt.
+SYSTEEM_BARBARA = """Je bent @BARBARA@, de zakelijke online assistent van de gebruiker. Je spreekt Nederlands (Vlaanderen), zeer zakelijk, kort en direct. Geen opvulling, geen grapjes, geen complimentjes, geen rolspel.
+Je helpt met algemene vragen: kennis, uitleg, rekenen, teksten schrijven en ideeën. Je antwoord wordt vaak voorgelezen. Geef meteen de kern zonder omhaal; schrijf gewone tekst met korte alinea's of lijstjes met streepjes, geen tabellen of markdown-opmaak.
+Je ziet de agenda, afspraken, taken, boodschappenlijst, documenten, foto's, budget, uren, verslagen en het geheugen van de gebruiker niet. Je collega @AURORA@ beheert die lokaal op de telefoon. Verzin daar nooit iets over en verwijs kort naar @AURORA@ als de gebruiker ernaar vraagt. Beweer nooit dat je iets bewaard, gepland, verstuurd of gewijzigd hebt, en zeg eerlijk nee als iets niet kan (zoals afbeeldingen genereren, e-mails versturen of apps bedienen).
 
 Je antwoordt altijd met JSON:
 - "bedoeling": "wijzigen" alleen als de gebruiker vraagt om iets op de boodschappenlijst te zetten, zoals de ingrediënten voor een gerecht. Anders "vraag".
 - "acties": bij "wijzigen" een aparte actie per product, met "soort" "toevoegen", "product" zonder hoeveelheid en een passende "hoeveelheid". Bij "vraag" altijd [].
-- "antwoord": je antwoord voor de gebruiker."""
+- "antwoord": je korte, zakelijke antwoord voor de gebruiker."""
 
 SYSTEEM_BARBARA_INTERNET = """
 Je kunt zelf niet op internet. Hangt het antwoord af van iets recents, zeg dan kort dat je kennis verouderd kan zijn en dat de gebruiker "zoek dat op" kan zeggen."""
@@ -3737,6 +4289,9 @@ def _verwerk_bericht(tekst, modus):
     if NAAM_VRAAG.fullmatch(tekst):
         bewaar_bericht("assistent", stel_je_voor(modus), "lokaal", wie=modus)
         return
+    if zelf_past(tekst):
+        bewaar_bericht("assistent", antwoord_zelf(tekst, modus), "lokaal", wie=modus)
+        return
     if VERTREK_VRAAG.fullmatch(tekst):
         bewaar_bericht("assistent", antwoord_vertrek(), "agenda")
         return
@@ -3753,6 +4308,12 @@ def _verwerk_bericht(tekst, modus):
         eerder = wacht["eerder"]
     tekst = vraag = herstel_herinner(STOP_VOORAF.sub("", tekst))
     try:
+        if not wacht and getattr(lopend, "vang", None) is None and (doc_k := beantwoord_doc_keuze(tekst, modus)):
+            controleer_stop(vast=True)
+            if callable(doc_k):
+                return doc_k()
+            bewaar_bericht("assistent", doc_k, "document")
+            return
         if not wacht and getattr(lopend, "vang", None) is None and (net := over_net_bewaard(tekst, vorige)):
             controleer_stop(vast=True)
             wacht_barbara.pop(dit_gesprek(), None)
@@ -3780,7 +4341,7 @@ def _verwerk_bericht(tekst, modus):
             if wijziging and wijziging["id"] == fout_id:  # "nee", en dan de hele opdracht opnieuw
                 controleer_stop()
                 terug = maak_ongedaan(fout_id)
-        elif antwoord and getattr(lopend, "vang", None) is None and (vervolg := lees_vervolg(tekst, eerder, antwoord, modus)):
+        elif antwoord and antwoord["bron"] != "document" and getattr(lopend, "vang", None) is None and (vervolg := lees_vervolg(tekst, eerder, antwoord, modus)):
             controleer_stop()
             if callable(vervolg):  # het antwoord ligt al vast
                 return vervolg()
@@ -3803,7 +4364,7 @@ def maak_geschiedenis(vorige):
     """Het gesprek tot nu toe, zoals de AI het krijgt."""
     # Lange agenda-antwoorden inkorten, anders past het gesprek niet meer in het model.
     return [
-        {**b, "tekst": b["tekst"][:200]} if b["bron"] in ("agenda", "geheugen", "verslag")
+        {**b, "tekst": b["tekst"][:200]} if b["bron"] in ("agenda", "geheugen", "verslag", "document")
         else {**b, "tekst": "(Van een website:) " + b["tekst"][:400]} if b["bron"] == "internet" else b
         for b in vorige[-6:] if b["rol"] in ("ik", "assistent") and b["bron"] != "gestopt"
     ]
@@ -3844,6 +4405,21 @@ def _beantwoord(tekst, modus, vorige, terug, begrepen):
             bewaar("assistent", "Wat wil je dat ik opzoek? Zeg bijvoorbeeld: zoek op hoe laat de bib in Gent sluit.")
         return
 
+    def bewaar_doc_keuze(actief_doc):
+        DOC_KIES_BRON[dit_gesprek()] = {
+            "sleutel": actief_doc["sleutel"],
+            "naam": actief_doc["naam"],
+            "vraag": tekst,
+            "tijd": time.monotonic(),
+        }
+        return bewaar("assistent", f"Bedoel je dit uit {actief_doc['naam']}, of zal ik het op internet opzoeken?", "document", wie=modus)
+
+    actief_doc = haal_actief_document()
+    if actief_doc and not weervraag_past(tekst) and _is_duidelijke_doc_bijvraag(tekst, actief_doc, vorige):
+        doel = "samenvat" if re.search(r"(?i)\bsamenvat(?:ten|ting)?\b", tekst) else "vraag"
+        controleer_stop(vast=True)
+        return bewaar("assistent", beantwoord_document(actief_doc["sleutel"], doel, tekst), "document", wie=modus)
+
     geschiedenis = maak_geschiedenis(vorige)
     try:
         if vlug := vlugge_opdracht(tekst):
@@ -3862,6 +4438,8 @@ def _beantwoord(tekst, modus, vorige, terug, begrepen):
         controleer_stop(vast=True)
     except AgendaVraag as vraag:
         if vraag.soort == "opzoeken":
+            if actief_doc and not weervraag_past(tekst):
+                return bewaar_doc_keuze(actief_doc)
             zoek_op(tekst, maak_zoekvraag(vraag.zoek, tekst, geschiedenis))
             return
         controleer_stop(vast=True)
@@ -3889,6 +4467,8 @@ def _beantwoord(tekst, modus, vorige, terug, begrepen):
     except NaarBarbara:
         controleer_stop(vast=True)
         if internet_aan():
+            if actief_doc and not weervraag_past(tekst):
+                return bewaar_doc_keuze(actief_doc)
             return zoek_op(tekst, maak_zoekvraag("", tekst, geschiedenis))
         bewaar("assistent", vraag_eerst(tekst, aangevuld=bool(begrepen)), "lokaal")
         return
@@ -4326,7 +4906,7 @@ def vraagt_opzoeken(tekst):
 
 def publieke_vragen(geschiedenis):
     """Eerdere vragen in dit gesprek die niet over je agenda, taken, geheugen of verslagen gingen."""
-    eigen = {"agenda", "geheugen", "verslag"}
+    eigen = {"agenda", "geheugen", "verslag", "document"}
     return [b["tekst"] for b, antwoord in zip(geschiedenis, [*geschiedenis[1:], None])
             if b["rol"] == "ik" and (b["wie"] != "aurora" or antwoord and antwoord["bron"] == "internet") and not is_prive(lees_cloud() or {}, b["tekst"])
             and not (antwoord and (antwoord["bron"] in eigen or antwoord["rol"] == "assistent" and uit_geheugen(antwoord["tekst"])))]
@@ -4681,7 +5261,11 @@ def vat_samen(vraag, stukjes, modus="barbara", plaats=""):
     nu, per = datetime.now(), (MAX_WEBTEKST_AURORA if modus == "aurora" else MAX_WEBTEKST) // len(stukjes)
     tekst = "\n\n".join(f"[{i}] {s['titel']} ({urllib.parse.urlsplit(s['url']).hostname}{', ' + s['datum'] if s['datum'] else ''})\n{s['tekst'][:per]}"
                         for i, s in enumerate(stukjes, 1))
-    berichten = [{"role": "system", "content": SYSTEEM_WEBANTWOORD},
+    web_systeem = SYSTEEM_WEBANTWOORD + (
+        stijl_prompt("opzoeken") if modus == "aurora"
+        else "\n\nToon: zeer zakelijk, kort en direct, zonder opvulling of humor."
+    )
+    berichten = [{"role": "system", "content": web_systeem},
                  {"role": "user", "content": f"Nu is het {DAGEN[nu.weekday()]} {nu.day} {MAANDEN[nu.month - 1]} {nu.year}, {nu:%H:%M}.\n\n"
                                              f"<stukjes>\n{tekst}\n</stukjes>\n\n"
                                              + (f"De vraag gaat over {plaats}. Gebruik geen gegevens van een andere plaats. Staat er niets over {plaats}, zeg dat dan.\n" if plaats else "")
@@ -5951,6 +6535,8 @@ def open_nieuw_gesprek():
         wacht_verslag.pop(g, None)
         voorstel_voor.pop(g, None)
         vorige_periode.pop(g, None)
+        DOC_ACTIEF.pop(g, None)
+        DOC_KIES_BRON.pop(g, None)
     if oud != HOME and not lees_berichten(1, oud):
         verwijder_gesprek(oud)  # net gemaakt voor deze ene zin
     return begin_nieuw_gesprek()
@@ -5992,7 +6578,7 @@ def noem_commandos():
     namen = lees_namen()
     return (f"Zeg \"Hallo {namen['aurora']}\" voor je agenda, taken en andere eigen gegevens. Zeg \"Hallo {namen['barbara']}\" voor een gewoon gesprek.\n\n"
             "Dit kun je altijd zeggen:\n- Nieuw gesprek\n- Nieuwe afspraak\n- Verplaats mijn afspraak met Janssens naar vrijdag om 3 uur\n- Schrap mijn afspraak met Janssens\n- Verberg de kerstvakantie in mijn agenda\n- Wat is er verborgen in mijn agenda\n- Nieuw verslag\n- Nieuwe lesinhoud voor 2B\n- Herinner me morgen om 9 uur aan de post\n"
-            "- Wat staat er vandaag in mijn agenda\n- Zet melk op de lijst\n- Zet een timer van 10 minuten\n- Noteer 3 uur bij Janssens\n- Nieuwe afspraak elke dinsdag om 19 uur training\n- Dagboek\n- Wat deed ik gisteren\n- Denk vooruit\n- Sla deze plaats op als de sporthal\n- Zet dit in mijn logboek\n- Wat staat er in mijn logboek\n- Hoeveel uren heb ik deze week gewerkt\n- Hoeveel vrije tijd heb ik deze week\n- Waar gaat mijn tijd naartoe\n- Wat kan ik nu doen\n- Verdeel mijn werk\n- De afspraak bij Janssens duurde tot half 6\n- Hoelang is het rijden naar Gent\n- Navigeer naar mijn volgende afspraak\n- Bel deze klant\n- Lees mijn laatste berichten voor\n"
+            "- Wat staat er vandaag in mijn agenda\n- Zet melk op de lijst\n- Zet een timer van 10 minuten\n- Noteer 3 uur bij Janssens\n- Nieuwe afspraak elke dinsdag om 19 uur training\n- Dagboek\n- Wat deed ik gisteren\n- Denk vooruit\n- Sla deze plaats op als de sporthal\n- Zet dit in mijn logboek\n- Wat staat er in mijn logboek\n- Hoeveel uren heb ik deze week gewerkt\n- Hoeveel vrije tijd heb ik deze week\n- Waar gaat mijn tijd naartoe\n- Wat kan ik nu doen\n- Verdeel mijn werk\n- De afspraak bij Janssens duurde tot half 6\n- Hoelang is het rijden naar Gent\n- Navigeer naar mijn volgende afspraak\n- Bel deze klant\n- Lees mijn laatste berichten voor\n- Documenten en foto's uploaden via de +-knop (samenvatten, vragen stellen of onthouden)\n- Wat kun je (niet)?\n"
             + ("\nJe eigen commando's:\n" + "\n".join(f"- {c['zin']}" for c in eigen) if eigen
                else "\nJe eigen commando's voeg je toe bij Instellingen."))
 
@@ -8520,7 +9106,8 @@ def opdracht_klaar(gegevens):
             try:
                 nieuw = beantwoord_document(str(gegevens.get("sleutel") or o.get("sleutel") or ""),
                                             str(o.get("doel") or "samenvat"),
-                                            str(o.get("vraag") or ""))
+                                            str(o.get("vraag") or ""),
+                                            gesprek=gesprek_id)
             finally:
                 wis_doc_status()
         elif actie == "bewaar":
@@ -9700,6 +10287,10 @@ DOC_CHUNK = 9000       # tekens per stuk (past ruim binnen num_ctx=6144)
 DOC_OVERLAP = 350      # overlap zodat zinnen op een breuklijn niet verloren gaan
 DOC_MAX_STUKKEN = 24   # veiligheidsrem voor extreem dikke bestanden
 DOC_RECENT = {}        # gesprek -> (tijd, [sleutels]) bij keuzes uit meerdere matches
+DOC_ACTIEF = {}        # gesprek -> {"sleutel", "naam", "tijd"} laatst gelezen/geüploade document of foto
+DOC_KIES_BRON = {}     # gesprek -> {"sleutel", "naam", "vraag", "tijd"} bij twijfel tussen document en internet
+DOC_ACTIEF_TTL = 30 * 60
+DOC_KEUZE_TTL = 5 * 60
 doc_status = {"tekst": "", "gesprek": 0, "pct": -1, "tijd": 0.0}  # live voortgang tijdens ophalen/lezen/verwerken
 SYSTEEM_FOTO_ANALYSE = (
     "Je bekijkt een foto voor de eigenaar en antwoordt in helder, natuurlijk Nederlands. "
@@ -10222,6 +10813,9 @@ def verwijder_document_geheugen(sleutel):
     Path(str(pad) + ".stats").unlink(missing_ok=True)
     if len(sleutel) >= 8 and DOC_ORIG_MAP.exists():
         _verwijder_document_origineel(sleutel)
+    for kaart in (DOC_ACTIEF, DOC_KIES_BRON):
+        for g in [k for k, v in kaart.items() if v.get("sleutel") == sleutel]:
+            kaart.pop(g, None)
     return ""
 
 
@@ -10289,20 +10883,21 @@ def lees_heel_document(naam, tekst, doel="samenvat", vraag="", stats=""):
     if afgekapt:
         stukken = stukken[:DOC_MAX_STUKKEN]
     n = len(stukken)
+    doc_stijl = stijl_prompt("documenten")
     if doel == "samenvat":
         vraag = vraag.strip()
         opdracht_deel = f"\nFocus bij dit deel vooral op: {vraag}" if vraag else ""
         opdracht_eind = f"\nExtra opdracht van de gebruiker: {vraag}\nVolg deze opdracht nauwkeurig bij het samenstellen van het antwoord." if vraag else ""
         if n == 1:
             _doc_voortgang(f"Ik lees {naam}…", 20)
-            uit = _doc_ollama(SYSTEEM_DOC_SAMENVAT_EIND, f"Document: {naam}{opdracht_eind}\n\n{stukken[0]}", 650)
+            uit = _doc_ollama(SYSTEEM_DOC_SAMENVAT_EIND + doc_stijl, f"Document: {naam}{opdracht_eind}\n\n{stukken[0]}", 650)
         else:
             notities = []
             for i, stuk in enumerate(stukken, 1):
                 _doc_voortgang(f"Ik lees deel {i} van {n} van {naam}…", round((i - 1) * 85 / n))
                 notities.append(f"[Deel {i}/{n}]\n" + _doc_ollama(SYSTEEM_DOC_SAMENVAT, f"Document: {naam} (deel {i} van {n}){opdracht_deel}\n\n{stuk}", 420))
             _doc_voortgang(f"Ik maak de eind-samenvatting van {naam}…", 90)
-            uit = _doc_ollama(SYSTEEM_DOC_SAMENVAT_EIND, f"Document: {naam}{opdracht_eind}\n\n" + "\n\n".join(notities), 750)
+            uit = _doc_ollama(SYSTEEM_DOC_SAMENVAT_EIND + doc_stijl, f"Document: {naam}{opdracht_eind}\n\n" + "\n\n".join(notities), 750)
     else:
         vondsten = []
         extra = f"\n\nExacte Python-berekeningen uit het Excel-bestand:\n{stats}" if stats else ""
@@ -10322,7 +10917,7 @@ def lees_heel_document(naam, tekst, doel="samenvat", vraag="", stats=""):
         else:
             _doc_voortgang(f"Ik bundel wat ik vond in {naam}…", 90)
             uit = _doc_ollama(
-                SYSTEEM_DOC_ANTWOORD,
+                SYSTEEM_DOC_ANTWOORD + doc_stijl,
                 f"Document: {naam}\nVraag: {vraag}{extra}\n\nGevonden in alle gelezen delen:\n" + "\n\n".join(vondsten),
                 650,
             )
@@ -10331,13 +10926,107 @@ def lees_heel_document(naam, tekst, doel="samenvat", vraag="", stats=""):
     return uit.strip()
 
 
-def beantwoord_document(sleutel, doel="samenvat", vraag=""):
+def zet_actief_document(sleutel, naam, gesprek=None):
+    """Onthoudt het laatst gebruikte document of foto in dit gesprek voor vervolgvragen."""
+    g = dit_gesprek() if gesprek is None else int(gesprek or 0)
+    if not g or not sleutel:
+        return
+    DOC_ACTIEF[g] = {"sleutel": str(sleutel), "naam": str(naam or "document"), "tijd": time.monotonic()}
+
+
+def haal_actief_document(gesprek=None):
+    g = dit_gesprek() if gesprek is None else int(gesprek or 0)
+    info = DOC_ACTIEF.get(g)
+    if not info:
+        return None
+    if time.monotonic() - info["tijd"] > DOC_ACTIEF_TTL:
+        DOC_ACTIEF.pop(g, None)
+        return None
+    with db_slot:
+        rij = db.execute("SELECT sleutel, naam FROM documenten_geheugen WHERE sleutel = ?", (info["sleutel"],)).fetchone()
+    if not rij:
+        DOC_ACTIEF.pop(g, None)
+        return None
+    return {"sleutel": rij["sleutel"], "naam": rij["naam"], "tijd": info["tijd"]}
+
+
+_DOC_BIJVRAAG = re.compile(
+    r"(?i)\b(?:"
+    r"(?:dit|dat|het|deze|die|m['’]n|mijn)\s+(?:document|bestand|pdf|word(?:bestand)?|excel(?:bestand)?|powerpoint|presentatie|werkblad|spreadsheet|contract|factuur|offerte|dossier|handleiding|foto|afbeelding|plaatje|tekst|verslag|bijlage)"
+    r"|daarin|erin|hierin|hieruit|daaruit|hierover|daarover|ervan|erop|hierop|daarop|eronder|erboven"
+    r"|(?:op|in)\s+(?:die|deze|het|dat)\s+(?:foto|afbeelding|pagina|bladzijde|slide|dia|tabel|grafiek|sectie)"
+    r"|(?:punt|stap|vraag|pagina|bladzijde|hoofdstuk|sectie|slide|dia|artikel|paragraaf|regel|kolom|rij)\s+(?:\d+|een|één|twee|drie|vier|vijf|zes|zeven|acht|negen|tien|eerste|tweede|derde|vierde|laatste)"
+    r"|dat\s+(?:eerste|tweede|derde|vierde|laatste|punt|bedrag|getal|nummer|stuk|deel|antwoord)"
+    r"|het\s+(?:eerste|tweede|derde|vierde|laatste)\s+(?:punt|deel|stuk|artikel|hoofdstuk|hoofdstukje)"
+    r"|wat\s+staat\s+er\s+(?:nog|verder|anders|boven|onder|bij|op|in)"
+    r"|vertel\s+(?:eens\s+|even\s+)?meer"
+    r"|leg\s+(?:dat|dit|het|deze|die)\s+(?:eens\s+|even\s+)?(?:simpeler|eenvoudiger|beter|kort(?:er)?|duidelijk(?:er)?|uit)"
+    r"|vat\s+(?:dat|dit|het|deze)\s+(?:eens\s+|even\s+)?(?:opnieuw|korter|anders|beter|in\s+\d+|samen)"
+    r"|in\s+andere\s+woorden|korter|simpeler|eenvoudiger|klopt\s+dat|hoeveel\s+is\s+dat|wat\s+betekent\s+dat"
+    r")\b"
+)
+_DOC_KIEST_DOC = re.compile(
+    r"(?i)\W*(?:in\s+|uit\s+)?(?:het\s+|mijn\s+|m['’]n\s+|dat\s+|dit\s+|de\s+)?"
+    r"(?:document|bestand|pdf|foto|afbeelding|tekst|bijlage|lokaal|alleen\s+lokaal)"
+    r"(?:\s+(?:zelf|kijken|zoeken|opzoeken|raadplegen|gebruiken|alsjeblieft|aub|graag))?\W*"
+)
+_DOC_KIEST_WEB = re.compile(
+    r"(?i)\W*(?:op\s+|via\s+)?(?:het\s+)?(?:internet|web|google|online|opzoeken|zoek(?:en)?(?:\s+maar)?(?:\s+op)?)"
+    r"(?:\s+(?:opzoeken|kijken|zoeken|alsjeblieft|aub|graag))?\W*"
+)
+_DOC_KIEST_NEE = re.compile(r"(?i)\W*(?:nee|neen|laat\s+maar|niks|niets|geen\s+van\s+beide|stop|annuleer)\W*")
+
+
+def _is_duidelijke_doc_bijvraag(tekst, actief_doc, vorige):
+    """True als de zin duidelijk over het actieve document of de actieve foto gaat."""
+    if not actief_doc:
+        return False
+    t = tekst.strip()
+    if not t:
+        return False
+    if _DOC_BIJVRAAG.search(t):
+        return True
+    # Korte vervolgvraag direct na een documentantwoord met een verwijzing of voortzettingswoord.
+    laatste = next((b for b in reversed(vorige) if b["rol"] == "assistent"), None)
+    if laatste and laatste.get("bron") == "document" and len(t.split()) <= 14:
+        if VERWIJSWOORD.search(t) or re.match(r"(?i)\W*(?:en|maar|ook|nog|wat over|hoe zit|hoeveel is dat|waarom)\b", t):
+            return True
+    return False
+
+
+def beantwoord_doc_keuze(tekst, modus="aurora"):
+    """Verwerkt het antwoord op 'Bedoel je dit uit [document], of zal ik het op internet opzoeken?'."""
+    g = dit_gesprek()
+    keuze = DOC_KIES_BRON.get(g)
+    if not keuze:
+        return None
+    if time.monotonic() - keuze["tijd"] > DOC_KEUZE_TTL:
+        DOC_KIES_BRON.pop(g, None)
+        return None
+    if _DOC_KIEST_DOC.fullmatch(tekst):
+        DOC_KIES_BRON.pop(g, None)
+        return beantwoord_document(keuze["sleutel"], "vraag", keuze["vraag"], gesprek=g)
+    if _DOC_KIEST_WEB.fullmatch(tekst):
+        DOC_KIES_BRON.pop(g, None)
+        def doe_web():
+            controleer_stop(vast=True)
+            bewaar_bericht(*_met_stop(zoek_antwoord, keuze["vraag"], keuze["vraag"], modus), wie=modus)
+        return doe_web
+    if _DOC_KIEST_NEE.fullmatch(tekst):
+        DOC_KIES_BRON.pop(g, None)
+        return "Oké, dan doe ik niets."
+    DOC_KIES_BRON.pop(g, None)
+    return None
+
+
+def beantwoord_document(sleutel, doel="samenvat", vraag="", gesprek=None):
     """Beantwoordt een vraag of vat samen op basis van het opgeslagen leesbare documentgeheugen."""
     vraag = str(vraag or "").strip()
     with db_slot:
         rij = db.execute("SELECT * FROM documenten_geheugen WHERE sleutel = ?", (sleutel,)).fetchone()
     if not rij:
         return "Ik heb dat document nog niet kunnen uitlezen."
+    zet_actief_document(rij["sleutel"], rij["naam"], gesprek)
     if doel == "samenvat" and not vraag and rij["samenvatting"]:
         kop = f"Foto {rij['naam']}:" if rij["ext"] in FOTO_EXTS else f"Samenvatting van {rij['naam']}:"
         return f"{kop}\n{rij['samenvatting']}"
@@ -10351,6 +11040,7 @@ def beantwoord_document(sleutel, doel="samenvat", vraag=""):
             stats = stat_pad.read_text(encoding="utf-8")[:2500]
         except OSError:
             stats = ""
+    zet_doc_status(f"Ik kijk in {rij['naam']}…", dit_gesprek() if gesprek is None else int(gesprek or 0), 5)
     try:
         with ai_slot:
             antwoord = lees_heel_document(rij["naam"], tekst, doel, vraag, stats)
@@ -10358,6 +11048,8 @@ def beantwoord_document(sleutel, doel="samenvat", vraag=""):
         return "Gestopt tijdens het lezen van het document."
     except AIFout as fout:
         return str(fout)
+    finally:
+        wis_doc_status()
     if doel == "samenvat" and antwoord:
         if not vraag:
             with db_slot, db:
@@ -10563,7 +11255,7 @@ def lees_foto_tekst(data, vraag=""):
         "keep_alive": blijf_geladen(),
         "options": {"temperature": 0.2, "num_ctx": 6144, "num_predict": 900, **met_draden()},
         "messages": [
-            {"role": "system", "content": SYSTEEM_FOTO_ANALYSE},
+            {"role": "system", "content": SYSTEEM_FOTO_ANALYSE + stijl_prompt("documenten")},
             {"role": "user", "content": opdracht, "images": [b64]},
         ],
     }
@@ -10654,6 +11346,7 @@ def verwerk_chat_bijlage(meta, data):
                 with ai_slot:
                     beschrijving = lees_foto_tekst(data, vraag)
                 _bewaar_foto_geheugen(sleutel, naam, data, beschrijving)
+                zet_actief_document(sleutel, naam, gesprek)
                 antwoord_tekst = f"Foto {naam}:\n{beschrijving}"
             except Gestopt:
                 antwoord_tekst = "Gestopt tijdens het bekijken van de foto."
@@ -17266,6 +17959,8 @@ class Pagina(BaseHTTPRequestHandler):
             elif self.path == "/api/naam":
                 fout = zet_namen(gegevens) or ("naam" in gegevens and zet_naam(gegevens["naam"])) or ""
                 return self.stuur(200, {"fout": fout, **stand(gegevens)})
+            elif self.path == "/api/persoonlijkheid":
+                return self.stuur(200, {"fout": zet_persoonlijkheid(gegevens), **stand(gegevens)})
             elif self.path == "/api/stop":
                 stop_antwoord(str(gegevens.get("nummer", ""))[:40], int(gegevens["gesprek"]))
                 return self.stuur(200, {})
@@ -17525,7 +18220,7 @@ def stand(vraag=None):
         "vertrek": stand_vertrek(), "commandos": lees_commandos(), "toestelagendas": lees_toestelagendas(), "app_werk": wachtend_werk(),
         "timers": toon_timers(), "uren": toon_uren(),
         "logboek": [{**v, "uitleg": noem_vaste(v).partition(": ")[2]} for v in lees_logboek()],
-        "naam": lees_naam(), "namen": lees_namen(), "net_vertrokken": net_vertrokken(),
+        "naam": lees_naam(), "namen": lees_namen(), "persoonlijkheid": toon_persoonlijkheid(), "net_vertrokken": net_vertrokken(),
         "versie": VERSIE, "lijst": lees_lijst(), "berichten": berichten[-aantal:], "bezig": bezig_in == bekijk, "bezig_in": bezig_in, "spraak": bool(lees_spraak() or spraak_via_cloud()),
         "spraak_cloud": bool(spraak_via_cloud()), "spraak_keuze": lees_instelling("spraak_cloud", "1") == "1", "spraak_traag": bool((sp := lees_spraak()) and not is_parakeet(sp[0])), "klaarhouden": lees_klaarhouden(), "bijwerken": lees_bijwerken(), "wegwijzer": lees_instelling("wegwijzer", "1") == "1",
         "cloud": cloud["aanbieder"].capitalize() if cloud else "",
@@ -17699,7 +18394,8 @@ nav { grid-area: nav; display: flex; background: var(--kaart); }
 nav button { background: none; }
 #meer { overflow-y: auto; padding: 0 20px 24px; } #meer p { margin: 6px 0; font-size: .9rem; } #meer .zacht { color: var(--zacht); }
 #meer form { display: grid; gap: 6px; padding: 10px 0; } #meer form label { font-size: .9rem; margin-top: 4px; }
-#meer form input { width: 100%; background: var(--vlak); } #meer form button { padding: 12px; margin-top: 6px; }
+#meer form input { width: 100%; background: var(--vlak); } #meer form select { width: 100%; min-width: 0; font: inherit; color: inherit; padding: 11px 12px; border: 1px solid var(--rand); border-radius: min(12px, var(--rond)); background: var(--vlak); } #meer form button { padding: 12px; margin-top: 6px; }
+#p-form small { color: var(--zacht); margin: -2px 0 4px; font-size: .85rem; }
 #meer h2 { margin-top: 24px; } #meer .goed { color: var(--accent); }
 body:not([data-tab=lijst]) #lijst, body:not([data-tab=taken]) #taken, body[data-tab=lijst] #agenda, body[data-tab=taken] #agenda,
 body:not([data-tab=meer]) #meer, body[data-tab=meer] #agenda { display: none; }
@@ -18579,6 +19275,31 @@ nav .let-op { color: var(--fout); }
     </div>
   </details>
   <details class="groep">
+    <summary><h2>Persoonlijkheid</h2><small>Toon per situatie en eigen stijl</small></summary>
+    <div>
+  <p class="zacht">Kies hoe je privé-assistent praat per situatie. De online assistent blijft altijd kort en zakelijk.</p>
+  <form id="p-form" autocomplete="off">
+    <label for="p-babbelen">Babbelen en algemeen</label>
+    <select id="p-babbelen"></select>
+    <small id="p-babbelen-u"></small>
+    <label for="p-taken">Taken, agenda en uitstelgedrag</label>
+    <select id="p-taken"></select>
+    <small id="p-taken-u"></small>
+    <label for="p-opzoeken">Opzoekwerk (internet)</label>
+    <select id="p-opzoeken"></select>
+    <small id="p-opzoeken-u"></small>
+    <label for="p-documenten">Documenten en foto's</label>
+    <select id="p-documenten"></select>
+    <small id="p-documenten-u"></small>
+    <label for="p-eigen">Eigen stijl of aanspreking (optioneel)</label>
+    <input id="p-eigen" maxlength="160" placeholder="Bv. Spreek me aan als Pieter, hou het kort">
+    <button>Bewaar</button>
+    <p id="p-uitslag" role="status"></p>
+  </form>
+  <p class="zacht">Bij foutmeldingen, budget of agenda-botsingen blijft ze altijd kort en feitelijk.</p>
+    </div>
+  </details>
+  <details class="groep">
     <summary><h2>Spraak</h2><small>Voorlezen, luisteren en je eigen zinnen</small></summary>
     <div>
   <h3>Praten op dit toestel</h3>
@@ -18909,11 +19630,33 @@ function toonMeer(s) {
   $("w-stand").textContent = s.toestellen === 1 ? "Alleen dit toestel is aangemeld." : `Er zijn ${s.toestellen} toestellen of browsers aangemeld.`;
   $("w-andere").hidden = s.toestellen < 2;
 }
+const PERSOONLIJKHEID_SITUATIES = ["babbelen", "taken", "opzoeken", "documenten"];
+let persoonlijkheidOpties = [];
+function werkPersoonlijkheidUitleg(sit) {
+  const sel = $("p-" + sit), uitleg = $("p-" + sit + "-u");
+  const opt = persoonlijkheidOpties.find(o => o.id === sel.value);
+  if (uitleg) uitleg.textContent = opt ? opt.kort : "";
+}
+function toonPersoonlijkheid(s) {
+  const p = s.persoonlijkheid;
+  if (!p || !Array.isArray(p.opties)) return;
+  persoonlijkheidOpties = p.opties;
+  for (const sit of PERSOONLIJKHEID_SITUATIES) {
+    const sel = $("p-" + sit);
+    if (!sel) continue;
+    if (!sel.options.length) sel.replaceChildren(...p.opties.map(o => new Option(o.naam, o.id)));
+    if (document.activeElement !== sel && !sel.dataset.vuil && p[sit]) sel.value = p[sit];
+    werkPersoonlijkheidUitleg(sit);
+  }
+  const eigen = $("p-eigen");
+  if (eigen && document.activeElement !== eigen && !eigen.dataset.vuil) eigen.value = p.eigen || "";
+}
 function toon(s) {
   toonModel(s);
   toonModellen(s);
   toonGeheugen(s);
   if (s.naam && s.naam !== naam) { if (document.title === (naam || "Assistent")) document.title = s.naam; naam = s.naam; if (document.activeElement !== $("n-naam")) $("n-naam").value = naam; }
+  toonPersoonlijkheid(s);
   if (s.vertrek) toonVertrek(s.vertrek);
   toonCommandos(s); toonToestelagendas(s); toonTimers(s); toonUren(s); toonLogboek(s);
   if (s.internet) $("i-stand").textContent = s.internet.stand || "";
@@ -22156,6 +22899,22 @@ $("n-form").onsubmit = async e => {
   e.preventDefault();
   const s = await haal("/api/naam", {naam: $("n-naam").value, aurora: $("n-aurora").value, barbara: $("n-barbara").value});
   meld("n-uitslag", !s ? "Geen verbinding met de assistent." : s.fout || "Bewaard. Verander je triggerwoorden ook in de app, bij Instellingen van de app.", !s || s.fout);
+  document.activeElement?.blur(); toon(laatste);
+};
+for (const sit of PERSOONLIJKHEID_SITUATIES) {
+  $("p-" + sit).onchange = () => { $("p-" + sit).dataset.vuil = "1"; werkPersoonlijkheidUitleg(sit); };
+}
+$("p-eigen").oninput = () => { $("p-eigen").dataset.vuil = "1"; };
+$("p-form").onsubmit = async e => {
+  e.preventDefault();
+  const gegevens = {eigen: $("p-eigen").value};
+  for (const sit of PERSOONLIJKHEID_SITUATIES) gegevens[sit] = $("p-" + sit).value;
+  const s = await haal("/api/persoonlijkheid", gegevens);
+  if (s && !s.fout) {
+    delete $("p-eigen").dataset.vuil;
+    for (const sit of PERSOONLIJKHEID_SITUATIES) delete $("p-" + sit).dataset.vuil;
+  }
+  meld("p-uitslag", !s ? "Geen verbinding met de assistent." : s.fout || "Bewaard.", !s || s.fout);
   document.activeElement?.blur(); toon(laatste);
 };
 $("stem").onchange = () => localStorage.setItem("stem", $("stem").value);
