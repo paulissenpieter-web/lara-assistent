@@ -3526,7 +3526,7 @@ def lees_vervolg(tekst, eerder, antwoord, modus):
         if woorden >= 3 and NIEUWE_ZIN.match(tekst) and not verwijst or not vraagt and (not verwijst or modus == "barbara"):
             return None
     zin = vul_aan(eerder, antwoord["tekst"], tekst, online)
-    if zin and online and (cloud := lees_cloud()) and not raakt_eigen(zin) and not WIJZIGT.match(zin) and not vlugge_opdracht(zin) and vraagt_opzoeken(zin) is None and not waarom_niet_cloud(cloud, zin) and not (is_weetvraag(zin) and zoekt_zelf(zin)):
+    if zin and online and (cloud := lees_cloud()) and not internet_aan() and not raakt_eigen(zin) and not WIJZIGT.match(zin) and not vlugge_opdracht(zin) and vraagt_opzoeken(zin) is None and not waarom_niet_cloud(cloud, zin):
         return zeg_lui(lambda: vraag_eerst(zin, aangevuld=True))  # verder over wat Barbara vertelde: dan hoeft het model niet nog eens te kiezen
     if zin and zin.casefold().strip(" .?!") != tekst.casefold().strip(" .?!"):
         return zin
@@ -3825,12 +3825,9 @@ def _beantwoord(tekst, modus, vorige, terug, begrepen):
         bewaar_bericht(rol, "\n".join(filter(None, [terug, antwoord])), bron, ", ".join(filter(None, [begrepen, melding])), spoor, bronnen, wie)
 
     def zoek_op(vraag, zoek, gevraagd=False):
-        # Aurora zoekt zelf. Alleen als er iets van jezelf in kan staan, vraagt ze het eerst.
-        if modus == "aurora" and internet_aan() and not gevraagd and not zoekt_zelf(f"{vraag} {zoek}") and not is_prive(lees_cloud() or {}, f"{vraag} {zoek}"):
-            controleer_stop(vast=True)
-            bewaar("assistent", vraag_eerst(vraag, "opzoeken", zoek, bool(begrepen)), "lokaal")
-        else:
-            bewaar(*_met_stop(zoek_antwoord, vraag, zoek, modus), wie=modus)
+        # Aurora heeft zelf internettoegang: zoek meteen zelf en vat lokaal samen.
+        # zoek_antwoord() weigert zelf nog privéwoorden en meldt het als internet uit staat.
+        bewaar(*_met_stop(zoek_antwoord, vraag, zoek, modus), wie=modus)
 
     zoek = vraagt_opzoeken(tekst)
     if zoek is not None:
@@ -3887,7 +3884,7 @@ def _beantwoord(tekst, modus, vorige, terug, begrepen):
         return
     except NaarBarbara:
         controleer_stop(vast=True)
-        if is_weetvraag(tekst) and zoekt_zelf(tekst):
+        if internet_aan():
             return zoek_op(tekst, maak_zoekvraag("", tekst, geschiedenis))
         bewaar("assistent", vraag_eerst(tekst, aangevuld=bool(begrepen)), "lokaal")
         return
