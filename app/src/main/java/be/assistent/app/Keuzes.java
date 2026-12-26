@@ -117,6 +117,14 @@ final class Keuzes {
     boolean berichten() { return p.getBoolean("berichten", false); }
     void zetBerichten(boolean aan) { p.edit().putBoolean("berichten", aan).apply(); }
 
+    // Documentmappen op dit toestel (via Androids mappenkiezer)
+    String documentMappen() { return p.getString("doc_mappen", "[]"); }
+    void zetDocumentMappen(String s) { p.edit().putString("doc_mappen", s).apply(); }
+    String documentenGemeld() { return p.getString("doc_gemeld", ""); }
+    void zetDocumentenGemeld(String s) { p.edit().putString("doc_gemeld", s).apply(); }
+    long documentOpen() { return p.getLong("doc_open", 0); }
+    void zetDocumentOpen(long t) { p.edit().putLong("doc_open", t).apply(); }
+
     // Haar tonen als je haar roept en de app niet openstaat. Vraagt "Weergeven over andere apps".
     boolean hologram() { return p.getBoolean("hologram", true); }
     void zetHologram(boolean aan) { p.edit().putBoolean("hologram", aan).apply(); }

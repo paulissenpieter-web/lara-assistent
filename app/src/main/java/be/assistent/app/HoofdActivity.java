@@ -147,6 +147,10 @@ public class HoofdActivity extends Activity {
         MeldingTaak.start(this);
         // Mag de locatie enkel als de app openstaat, dan is dit het moment om te kijken.
         if (k.vertrek() && !Vertrek.magAltijd(this) && System.currentTimeMillis() - k.vertrekOpen() > 5 * 60_000L) { k.zetVertrekOpen(System.currentTimeMillis()); VertrekTaak.start(this); }
+        if (!"[]".equals(k.documentMappen()) && System.currentTimeMillis() - k.documentOpen() > 5 * 60_000L) {
+            k.zetDocumentOpen(System.currentTimeMillis());
+            new Thread(() -> { try { Documenten.meld(getApplicationContext(), new Server(getApplicationContext()), false); } catch (java.io.IOException e) { /* later opnieuw */ } }, "documenten").start();
+        }
         if (k.meldingen() && !Meldingen.mag(this) && !k.meldingenGevraagd()) {
             k.zetMeldingenGevraagd();
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, VRAAG_MELDINGEN);

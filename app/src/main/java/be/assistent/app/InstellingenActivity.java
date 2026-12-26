@@ -26,12 +26,12 @@ import java.util.List;
 
 /** Instellingen van dit toestel. Dient ook als eerste scherm en als veilige stand na herhaalde fouten. */
 public class InstellingenActivity extends Activity {
-    private static final int MIC_THUIS = 1, AUTO = 2, ALGEMEEN = 3, LOCATIE = 4, ALTIJD = 5, AGENDA = 6, CONTACTEN = 7, MELDINGEN = 8;
+    private static final int MIC_THUIS = 1, AUTO = 2, ALGEMEEN = 3, LOCATIE = 4, ALTIJD = 5, AGENDA = 6, CONTACTEN = 7, MELDINGEN = 8, DOC_MAP = 9;
     private Keuzes k;
     private Spreker spreker;
     private EditText adres1, adres2, trigger, trigger2;
-    private TextView updateStand, vertrekStand, agendaStand;
-    private Button auto, altijd;
+    private TextView updateStand, vertrekStand, agendaStand, docStand;
+    private Button auto, altijd, docWis;
     private Switch thuis, vertrek, agenda, contacten, berichten, beeld, donker;
     private int naarBeeld;  // welke schakelaar op de toestemming wacht: 1 of 2
 
@@ -137,6 +137,22 @@ public class InstellingenActivity extends Activity {
         });
         Scherm.tekst(l, "Zeg \"lees mijn berichten voor\" of \"lees de berichten van\" met een naam. Ik lees dan de nieuwe WhatsApp-berichten en sms'en van de laatste dag. Android geeft de app daarvoor toegang tot al je meldingen; ze gebruikt alleen WhatsApp en sms. Je berichten blijven op deze telefoon en worden niet bewaard.", 14);
         Scherm.knop(l, "Lukt het aanzetten niet?", () -> beperkt("Berichten voorlezen"));
+
+        Scherm.kop(l, "Documenten");
+        Scherm.tekst(l, "Kies één of meer mappen op dit toestel (bv. Documenten, Downloads of Werk). Ze kan dan PDF, Word, Excel, PowerPoint, ODT en tekstbestanden zoeken, openen en lokaal op je server volledig uitlezen en onthouden. De inhoud blijft altijd lokaal.", 14);
+        docStand = Scherm.tekst(l, "", 14);
+        Scherm.knop(l, "Map kiezen", () -> {
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+            startActivityForResult(i, DOC_MAP);
+        });
+        Scherm.knop(l, "Documentlijst bijwerken", () -> meldDocumenten(true));
+        docWis = Scherm.knop(l, "Gekozen mappen wissen", () -> {
+            Documenten.wisMappen(this);
+            toonDocumenten();
+            meldDocumenten(true);
+        });
+        toonDocumenten();
 
         Scherm.kop(l, "Updates");
         Scherm.tekst(l, "Versie " + BuildConfig.VERSION_NAME, 16);
@@ -317,9 +333,53 @@ public class InstellingenActivity extends Activity {
         } catch (RuntimeException e) { startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)); }
     }
 
+    // --- Documenten ---
+
+    private void toonDocumenten() {
+        if (docStand == null) return;
+        org.json.JSONArray lijst = Documenten.mappen(this);
+        if (lijst.length() == 0) {
+            docStand.setText("Nog geen mappen gekozen.");
+            if (docWis != null) docWis.setVisibility(android.view.View.GONE);
+            return;
+        }
+        StringBuilder sb = new StringBuilder("Gekozen mappen: ");
+        for (int i = 0; i < lijst.length(); i++) {
+            if (i > 0) sb.append(", ");
+            sb.append(Documenten.mapNaam(this, lijst.optString(i)));
+        }
+        docStand.setText(sb.toString());
+        if (docWis != null) docWis.setVisibility(android.view.View.VISIBLE);
+    }
+
+    private void meldDocumenten(boolean altijd) {
+        if (docStand != null) docStand.setText("Even de documentlijst bijwerken…");
+        new Thread(() -> {
+            String s;
+            try {
+                int n = Documenten.meld(getApplicationContext(), new Server(getApplicationContext()), altijd);
+                s = n == 0 ? "Geen ondersteunde documenten gevonden in je gekozen mappen." : n + (n == 1 ? " document" : " documenten") + " bekend bij je assistent.";
+            } catch (java.io.IOException e) {
+                s = "Bijwerken lukte niet: " + (e.getMessage() == null ? "geen verbinding." : e.getMessage());
+            }
+            String tekst = s;
+            runOnUiThread(() -> { if (!isDestroyed() && docStand != null) docStand.setText(tekst); });
+        }).start();
+    }
+
+    @Override protected void onActivityResult(int nr, int uitslag, Intent i) {
+        super.onActivityResult(nr, uitslag, i);
+        if (nr == DOC_MAP && uitslag == RESULT_OK && i != null && i.getData() != null) {
+            Documenten.voegMapToe(this, i.getData());
+            toonDocumenten();
+            meldDocumenten(true);
+        }
+    }
+
     @Override protected void onResume() {
         super.onResume();
         toonVertrek();
+        toonDocumenten();
         if (naarBeeld > 0) {
             int nr = naarBeeld;
             naarBeeld = 0;

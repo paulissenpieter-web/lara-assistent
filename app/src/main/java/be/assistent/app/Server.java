@@ -146,6 +146,48 @@ final class Server {
         return metUitwijk(pad, "application/json", v.toString().getBytes(StandardCharsets.UTF_8), wacht, null);
     }
 
+    /** Stuurt een bestand als stream (zonder het helemaal in het geheugen te laden) naar de assistent. */
+    JSONObject uploadBestand(String pad, InputStream in, long lengte, String metaB64, int wacht) throws IOException {
+        String b = basis();
+        HttpURLConnection v = (HttpURLConnection) new URL(b + pad).openConnection();
+        try {
+            v.setRequestMethod("POST");
+            v.setInstanceFollowRedirects(false);
+            v.setConnectTimeout(6000);
+            v.setReadTimeout(wacht);
+            v.setDoOutput(true);
+            String koek = CookieManager.getInstance().getCookie(b);
+            if (koek != null) v.setRequestProperty("Cookie", koek);
+            v.setRequestProperty("Content-Type", "application/octet-stream");
+            v.setRequestProperty("X-Doc-Meta", metaB64);
+            if (lengte > 0) v.setFixedLengthStreamingMode(lengte);
+            else v.setChunkedStreamingMode(65536);
+            try (OutputStream o = v.getOutputStream()) {
+                byte[] buf = new byte[65536];
+                long totaal = 0;
+                for (int n; (n = in.read(buf)) > 0; ) {
+                    totaal += n;
+                    if (totaal > Documenten.MAX_BYTES) throw new Fout("Dit bestand is groter dan 25 MB.");
+                    o.write(buf, 0, n);
+                }
+            }
+            int code = v.getResponseCode();
+            if (code == 401) throw new Fout("Open eerst de app en meld je aan met je wachtwoord.");
+            try (InputStream resp = code < 400 ? v.getInputStream() : v.getErrorStream()) {
+                ByteArrayOutputStream uit = new ByteArrayOutputStream();
+                byte[] buf = new byte[16384];
+                for (int n; resp != null && (n = resp.read(buf)) > 0; ) uit.write(buf, 0, n);
+                JSONObject r = new JSONObject(uit.toString("UTF-8"));
+                if (code >= 400) throw new Fout(r.optString("fout", "De assistent gaf een fout (" + code + ")."));
+                return r;
+            } catch (org.json.JSONException e) {
+                throw new Fout("Op dit adres antwoordt iets anders dan je assistent.");
+            }
+        } finally {
+            v.disconnect();
+        }
+    }
+
     /** Bij het verlaten van huis wisselt het netwerk: dan een keer opnieuw zoeken. */
     private JSONObject metUitwijk(String pad, String soort, byte[] inhoud, int wacht, Verzoek verzoek) throws IOException {
         try {

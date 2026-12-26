@@ -17,7 +17,7 @@ import org.json.JSONObject;
  * Bellen doet de app nooit zelf: ze zet het nummer klaar en jij tikt op bellen.
  */
 final class Opdracht {
-    static final String KAN = "timer navigeer bel locatie berichten";
+    static final String KAN = "timer navigeer bel locatie berichten document";
     private final Context c;
     private final Server server;
     private Intent klaar, anders;
@@ -35,6 +35,7 @@ final class Opdracht {
                 case "bel": return bel(o);
                 case "locatie": return locatie(o);
                 case "berichten": return berichten(o);
+                case "document": return document(o);
                 default: return "";
             }
         } catch (JSONException | IOException e) { return ""; }
@@ -117,9 +118,31 @@ final class Opdracht {
         return antwoord.contains(kort) ? antwoord.replace(kort, u.tekst) : u.tekst;
     }
 
+    private String document(JSONObject o) throws JSONException {
+        String actie = o.optString("actie"), sleutel = o.optString("sleutel"), naam = o.optString("naam");
+        if ("open".equals(actie)) {
+            Intent i = Documenten.open(c, sleutel);
+            if (i == null) return klaar(o, new JSONObject().put("actie", "open").put("tekst", "Ik vind " + naam + " niet meer op je telefoon"), "Ik vind " + naam + " niet meer op je telefoon.");
+            zetKlaar("Open " + naam, i, null);
+            return "";
+        }
+        if ("lees".equals(actie)) {
+            String fout = Documenten.upload(c, server, sleutel);
+            if (!fout.isEmpty()) {
+                return klaar(o, new JSONObject().put("actie", "lees").put("gelukt", false).put("tekst", fout), fout);
+            }
+            return klaar(o, new JSONObject().put("actie", "lees").put("gelukt", true).put("sleutel", sleutel), "Het lezen van " + naam + " duurde te lang.", 420_000);
+        }
+        return "";
+    }
+
     private String klaar(JSONObject o, JSONObject v, String anders) throws JSONException {
+        return klaar(o, v, anders, 60_000);
+    }
+
+    private String klaar(JSONObject o, JSONObject v, String anders, int wacht) throws JSONException {
         try {
-            String t = server.json("/api/opdracht-klaar", v.put("nr", o.getString("nr")), 60_000).optString("tekst");
+            String t = server.json("/api/opdracht-klaar", v.put("nr", o.getString("nr")), wacht).optString("tekst");
             return t.isEmpty() ? anders : t;
         } catch (IOException e) { return anders; }
     }
