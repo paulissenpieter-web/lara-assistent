@@ -1,12 +1,26 @@
 name: Uitgave publiceren
 
-# Handmatige release-workflow voor branch `uitgave` (zodat gewone commits/PR's nooit per ongeluk naar de telefoon gaan).
-# Benodigde GitHub Repository Secrets (zet deze eenmalig in Settings -> Secrets and variables -> Actions):
-#   - Voor server / beide: UPDATE_SLEUTEL_PEM          (volledige inhoud van update.pem)
-#   - Voor app / beide:    ANDROID_KEYSTORE_BASE64     (base64 van de release-keystore met alias 'assistent')
-#                          ANDROID_KEYSTORE_WACHTWOORD (wachtwoord voor keystore en key)
+# Publiceert automatisch naar branch `uitgave` zodra op `main` een streng hoger
+# UITGAVE-nummer (server/assistent.py) of app code (versie.properties) staat.
+# Handmatig starten via Actions -> Run workflow blijft ook mogelijk.
+#
+# Benodigde GitHub Repository Secrets (Settings -> Secrets and variables -> Actions):
+#   - Voor server: UPDATE_SLEUTEL_PEM          (volledige inhoud van update.pem)
+#   - Voor app:    ANDROID_KEYSTORE_BASE64     (base64 van release-keystore met alias 'assistent')
+#                  ANDROID_KEYSTORE_WACHTWOORD (wachtwoord voor keystore en key)
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - "server/**"
+      - "app/**"
+      - "versie.properties"
+      - "gereedschap/**"
+      - "settings.gradle"
+      - "gradle.properties"
+      - ".github/workflows/uitgave.yml"
   workflow_dispatch:
     inputs:
       doel:
@@ -17,7 +31,7 @@ on:
           - server
           - app
           - beide
-        default: server
+        default: beide
       nieuws:
         description: "Korte Nederlandse omschrijving (komt in app.json / server.json)"
         required: false
@@ -34,9 +48,6 @@ concurrency:
 jobs:
   publiceer:
     runs-on: ubuntu-latest
-    env:
-      DOEL: ${{ inputs.doel }}
-      NIEUWS: ${{ inputs.nieuws }}
     steps:
       - name: Broncode ophalen
         uses: actions/checkout@v4
@@ -47,13 +58,6 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
-      - name: Server controleren (indien server of beide)
-        if: inputs.doel == 'server' || inputs.doel == 'beide'
-        working-directory: bron
-        run: |
-          python3 -m py_compile server/assistent.py server/starter.py
-          grep -qE '^UITGAVE[[:space:]]*=[[:space:]]*[0-9]+' server/assistent.py
 
       - name: Huidige branch uitgave ophalen (bestaande bestanden bewaren)
         env:
@@ -68,21 +72,129 @@ jobs:
             echo "Branch 'uitgave' bestaat nog niet; wordt aangemaakt."
           fi
 
-      - name: Java 17 & Gradle opzetten (indien app of beide)
-        if: inputs.doel == 'app' || inputs.doel == 'beide'
+      - name: Bepaal wat er gepubliceerd moet worden
+        id: plan
+        env:
+          EVENT_NAAM: ${{ github.event_name }}
+          INPUT_DOEL: ${{ inputs.doel }}
+          INPUT_NIEUWS: ${{ inputs.nieuws }}
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import json, os, pathlib, re, subprocess
+
+          event = os.environ["EVENT_NAAM"]
+          input_doel = os.environ.get("INPUT_DOEL", "")
+          input_nieuws = os.environ.get("INPUT_NIEUWS", "").strip()
+
+          bron = pathlib.Path("bron")
+          uit = pathlib.Path("nieuw_uitgave")
+
+          assistent_src = (bron / "server" / "assistent.py").read_text("utf-8")
+          m = re.search(r"^UITGAVE\s*=\s*(\d+)", assistent_src, re.M)
+          if not m:
+              raise SystemExit("::error::UITGAVE niet gevonden in server/assistent.py.")
+          nieuw_uitgave = int(m.group(1))
+
+          server_json = uit / "server.json"
+          oud_uitgave = int(json.loads(server_json.read_text("utf-8")).get("uitgave", 0)) if server_json.exists() else 0
+
+          vp = (bron / "versie.properties").read_text("utf-8")
+          mc = re.search(r"^code=(\d+)", vp, re.M)
+          mn = re.search(r"^naam=(.+)", vp, re.M)
+          if not mc or not mn:
+              raise SystemExit("::error::code of naam ontbreekt in versie.properties.")
+          nieuw_code = int(mc.group(1))
+          nieuw_naam = mn.group(1).strip()
+
+          app_json = uit / "app.json"
+          oud_code = int(json.loads(app_json.read_text("utf-8")).get("code", 0)) if app_json.exists() else 0
+
+          print(f"Server: lokaal={nieuw_uitgave}, uitgave-branch={oud_uitgave}")
+          print(f"App:    lokaal={nieuw_code} ({nieuw_naam}), uitgave-branch={oud_code}")
+
+          if event == "workflow_dispatch":
+              moet_server = input_doel in ("server", "beide")
+              moet_app = input_doel in ("app", "beide")
+              if moet_server and nieuw_uitgave <= oud_uitgave:
+                  raise SystemExit(f"::error::Nieuwe UITGAVE ({nieuw_uitgave}) moet hoger zijn dan op branch uitgave ({oud_uitgave}).")
+              if moet_app and nieuw_code <= oud_code:
+                  raise SystemExit(f"::error::Nieuwe app code ({nieuw_code}) moet hoger zijn dan op branch uitgave ({oud_code}).")
+          else:
+              moet_server = nieuw_uitgave > oud_uitgave
+              moet_app = nieuw_code > oud_code
+
+          if not input_nieuws:
+              try:
+                  kop = subprocess.check_output(["git", "-C", "bron", "log", "-1", "--pretty=%s"], text=True).strip()
+              except subprocess.CalledProcessError:
+                  kop = ""
+              input_nieuws = kop[:140]
+
+          doel_naam = "beide" if (moet_server and moet_app) else "server" if moet_server else "app" if moet_app else "geen"
+          print(f"Besluit: doel={doel_naam} (server={moet_server}, app={moet_app})")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"server={'true' if moet_server else 'false'}\n")
+              f.write(f"app={'true' if moet_app else 'false'}\n")
+              f.write(f"doel={doel_naam}\n")
+              f.write(f"code={nieuw_code}\n")
+              f.write(f"naam={nieuw_naam}\n")
+              f.write("nieuws<<__NIEUWS__\n")
+              f.write(input_nieuws.replace("\n", " ") + "\n")
+              f.write("__NIEUWS__\n")
+          PY
+
+      - name: Niets nieuws om te publiceren
+        if: steps.plan.outputs.server != 'true' && steps.plan.outputs.app != 'true'
+        run: echo "Geen streng hoger UITGAVE- of app-codenummer gevonden; er wordt niets gepubliceerd."
+
+      - name: Controleren op verboden bestanden
+        if: steps.plan.outputs.server == 'true' || steps.plan.outputs.app == 'true'
+        working-directory: bron
+        run: |
+          geblokkeerd=$(git ls-files '*.pem' '*.jks' '*.p12' 'sleutels/*' 'app/src/main/assets/model/*')
+          if [ -n "$geblokkeerd" ]; then
+            echo "::error::Verboden bestanden gevonden in git: $geblokkeerd"
+            exit 1
+          fi
+
+      - name: Server controleren
+        if: steps.plan.outputs.server == 'true'
+        working-directory: bron
+        run: |
+          python3 -m py_compile server/assistent.py server/starter.py
+          grep -qE '^UITGAVE[[:space:]]*=[[:space:]]*[0-9]+' server/assistent.py
+          grep -q '"/api/stand"' server/assistent.py
+
+      - name: Server-sleutel controleren
+        if: steps.plan.outputs.server == 'true'
+        env:
+          UPDATE_SLEUTEL_PEM: ${{ secrets.UPDATE_SLEUTEL_PEM }}
+        run: |
+          if [ -z "$UPDATE_SLEUTEL_PEM" ]; then
+            echo "::error::Ontbrekende GitHub Secret: UPDATE_SLEUTEL_PEM."
+            exit 1
+          fi
+          umask 077
+          printf '%s\n' "$UPDATE_SLEUTEL_PEM" > "$RUNNER_TEMP/update.pem"
+          chmod 600 "$RUNNER_TEMP/update.pem"
+
+      - name: Java 17 opzetten (indien app)
+        if: steps.plan.outputs.app == 'true'
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
-      - name: Gradle installeren (indien app of beide)
-        if: inputs.doel == 'app' || inputs.doel == 'beide'
+      - name: Gradle installeren (indien app)
+        if: steps.plan.outputs.app == 'true'
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.13"
 
-      - name: Release-sleutel klaarzetten (indien app of beide)
-        if: inputs.doel == 'app' || inputs.doel == 'beide'
+      - name: Release-sleutel klaarzetten (indien app)
+        if: steps.plan.outputs.app == 'true'
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_WACHTWOORD: ${{ secrets.ANDROID_KEYSTORE_WACHTWOORD }}
@@ -95,8 +207,8 @@ jobs:
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/assistent.jks"
           chmod 600 "$RUNNER_TEMP/assistent.jks"
 
-      - name: Vosk-model ophalen en Android APK bouwen & testen
-        if: inputs.doel == 'app' || inputs.doel == 'beide'
+      - name: Vosk-model ophalen en Android APK bouwen & testen (indien app)
+        if: steps.plan.outputs.app == 'true'
         working-directory: bron
         env:
           SLEUTEL_BESTAND: ${{ runner.temp }}/assistent.jks
@@ -110,48 +222,24 @@ jobs:
             gradle testDebugUnitTest assembleRelease
           fi
 
-      - name: Server-sleutel controleren (indien server of beide)
-        if: inputs.doel == 'server' || inputs.doel == 'beide'
-        env:
-          UPDATE_SLEUTEL_PEM: ${{ secrets.UPDATE_SLEUTEL_PEM }}
-        run: |
-          if [ -z "$UPDATE_SLEUTEL_PEM" ]; then
-            echo "::error::Ontbrekende GitHub Secret: UPDATE_SLEUTEL_PEM."
-            exit 1
-          fi
-          umask 077
-          printf '%s\n' "$UPDATE_SLEUTEL_PEM" > "$RUNNER_TEMP/update.pem"
-          chmod 600 "$RUNNER_TEMP/update.pem"
-
       - name: Uitgave-bestanden genereren met gereedschap/maak_uitgave.py
+        if: steps.plan.outputs.server == 'true' || steps.plan.outputs.app == 'true'
         working-directory: bron
         env:
           UPDATE_SLEUTEL: ${{ runner.temp }}/update.pem
+          MOET_SERVER: ${{ steps.plan.outputs.server }}
+          MOET_APP: ${{ steps.plan.outputs.app }}
+          APP_CODE: ${{ steps.plan.outputs.code }}
+          APP_NAAM: ${{ steps.plan.outputs.naam }}
+          NIEUWS: ${{ steps.plan.outputs.nieuws }}
         run: |
           set -eu
           ARGS=(--uit ../nieuw_uitgave --nieuws "$NIEUWS")
-          if [ "$DOEL" = "server" ] || [ "$DOEL" = "beide" ]; then
-            NIEUW_UITGAVE=$(python3 -c 'import re, pathlib; m=re.search(r"^UITGAVE\s*=\s*(\d+)", pathlib.Path("server/assistent.py").read_text("utf-8"), re.M); print(m.group(1) if m else "")')
-            if [ -f ../nieuw_uitgave/server.json ]; then
-              OUD_UITGAVE=$(python3 -c 'import json, pathlib; print(json.loads(pathlib.Path("../nieuw_uitgave/server.json").read_text("utf-8")).get("uitgave", 0))')
-              if [ "$NIEUW_UITGAVE" -le "$OUD_UITGAVE" ]; then
-                echo "::error::Nieuwe UITGAVE ($NIEUW_UITGAVE) moet hoger zijn dan huidige op branch uitgave ($OUD_UITGAVE)."
-                exit 1
-              fi
-            fi
+          if [ "$MOET_SERVER" = "true" ]; then
             ARGS+=(--server server/assistent.py)
           fi
-          if [ "$DOEL" = "app" ] || [ "$DOEL" = "beide" ]; then
-            CODE=$(grep -E '^code=' versie.properties | cut -d= -f2 | tr -d '[:space:]')
-            NAAM=$(grep -E '^naam=' versie.properties | cut -d= -f2- | tr -d '\r')
-            if [ -f ../nieuw_uitgave/app.json ]; then
-              OUD_CODE=$(python3 -c 'import json, pathlib; print(json.loads(pathlib.Path("../nieuw_uitgave/app.json").read_text("utf-8")).get("code", 0))')
-              if [ "$CODE" -le "$OUD_CODE" ]; then
-                echo "::error::Nieuwe app code ($CODE) moet hoger zijn dan huidige op branch uitgave ($OUD_CODE)."
-                exit 1
-              fi
-            fi
-            ARGS+=(--apk app/build/outputs/apk/release/app-release.apk --code "$CODE" --naam "$NAAM")
+          if [ "$MOET_APP" = "true" ]; then
+            ARGS+=(--apk app/build/outputs/apk/release/app-release.apk --code "$APP_CODE" --naam "$APP_NAAM")
           fi
           python3 gereedschap/maak_uitgave.py "${ARGS[@]}"
 
@@ -160,9 +248,12 @@ jobs:
         run: rm -f "$RUNNER_TEMP/update.pem" "$RUNNER_TEMP/assistent.jks"
 
       - name: Publiceren op branch uitgave
+        if: steps.plan.outputs.server == 'true' || steps.plan.outputs.app == 'true'
         working-directory: nieuw_uitgave
         env:
           GH_TOKEN: ${{ github.token }}
+          DOEL: ${{ steps.plan.outputs.doel }}
+          NIEUWS: ${{ steps.plan.outputs.nieuws }}
         run: |
           set -eu
           git init -b uitgave

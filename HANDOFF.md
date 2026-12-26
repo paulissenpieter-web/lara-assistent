@@ -16,10 +16,10 @@
 ---
 
 ## Recente wijzigingen (max 5 bullets, oudste eruit)
+- 2026-12-26 — Gemini (AI Studio) — `.github/workflows/uitgave.yml` — Automatische `push`-trigger op `main` toegevoegd (naast handmatige `workflow_dispatch`): publiceert alleen server en/of app als `UITGAVE` / `code` streng hoger is dan op branch `uitgave`, inclusief controle op verboden bestanden.
 - 2026-12-26 — Gemini (AI Studio) — `server/assistent.py` (`UITGAVE = 56`) — `DOC_SAMENVATTEN` + `_splits_doc_samenvat()` toegevoegd zodat o.a. *"... samenvatten ..."*, *"samen in 5 punten"* en *"voor het vak mechanica"* betrouwbaar matchen; extra instructie gaat mee naar Ollama en overschrijft de algemene gecachete samenvatting niet.
 - 2026-12-25 — Gemini (AI Studio) — `server/assistent.py` (`UITGAVE = 56`) + app `2.7 (code 18)` — Documententoegang via Android mappenkiezer (`ACTION_OPEN_DOCUMENT_TREE`), lichte catalogus-sync, binaire stream-upload, pure-stdlib parsers (`.txt/.md/.csv/.docx/.xlsx/.pptx/.odt`) + `pdftotext` voor `.pdf`, volledig sequentieel lezen met overlap + exacte Excel-berekeningen, blijvend leesbaar `.txt`-geheugen op server, alles lokaal via `EIGEN_WOORDEN`.
 - 2026-12-25 — Gemini (AI Studio) — `server/assistent.py` — Aurora zoekt bij `internet_aan()` direct zelf op (in `zoek_op`, `except NaarBarbara`, `lees_vervolg`) i.p.v. eerst naar Barbara te vragen; privéwoorden blijven geblokkeerd in `zoek_antwoord()` en samenvatting blijft lokaal via Ollama.
-- 2026-12-25 — Gemini (AI Studio) — `collab/ai-setup` — Handmatige release-workflow `.github/workflows/uitgave.yml` toegevoegd (`workflow_dispatch`, bewaart ongewijzigde artefacten op `uitgave`, controleert dat `UITGAVE`/`code` hoger is).
 - 2026-12-25 — Gemini (AI Studio) — `collab/ai-setup` — Volledige samenwerkingsstructuur, PR-template, CI-check, overdracht-script en geïsoleerd preview-dashboard toegevoegd; verwijzing onderaan `LEESMIJ.md` geplaatst.
 
 ## Relevante locaties voor de volgende taak (Gemma 4 upgrade)
