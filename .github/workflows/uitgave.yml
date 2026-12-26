@@ -1,0 +1,177 @@
+name: Uitgave publiceren
+
+# Handmatige release-workflow voor branch `uitgave` (zodat gewone commits/PR's nooit per ongeluk naar de telefoon gaan).
+# Benodigde GitHub Repository Secrets (zet deze eenmalig in Settings -> Secrets and variables -> Actions):
+#   - Voor server / beide: UPDATE_SLEUTEL_PEM          (volledige inhoud van update.pem)
+#   - Voor app / beide:    ANDROID_KEYSTORE_BASE64     (base64 van de release-keystore met alias 'assistent')
+#                          ANDROID_KEYSTORE_WACHTWOORD (wachtwoord voor keystore en key)
+
+on:
+  workflow_dispatch:
+    inputs:
+      doel:
+        description: "Wat wil je publiceren op branch uitgave?"
+        required: true
+        type: choice
+        options:
+          - server
+          - app
+          - beide
+        default: server
+      nieuws:
+        description: "Korte Nederlandse omschrijving (komt in app.json / server.json)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: uitgave-publiceren
+  cancel-in-progress: false
+
+jobs:
+  publiceer:
+    runs-on: ubuntu-latest
+    env:
+      DOEL: ${{ inputs.doel }}
+      NIEUWS: ${{ inputs.nieuws }}
+    steps:
+      - name: Broncode ophalen
+        uses: actions/checkout@v4
+        with:
+          path: bron
+
+      - name: Python 3.12 opzetten
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Server controleren (indien server of beide)
+        if: inputs.doel == 'server' || inputs.doel == 'beide'
+        working-directory: bron
+        run: |
+          python3 -m py_compile server/assistent.py server/starter.py
+          grep -qE '^UITGAVE[[:space:]]*=[[:space:]]*[0-9]+' server/assistent.py
+
+      - name: Huidige branch uitgave ophalen (bestaande bestanden bewaren)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p nieuw_uitgave
+          if git ls-remote --exit-code --heads origin uitgave >/dev/null 2>&1; then
+            git clone --depth 1 --branch uitgave "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" huidig_uitgave
+            cp -a huidig_uitgave/. nieuw_uitgave/
+            rm -rf nieuw_uitgave/.git
+          else
+            echo "Branch 'uitgave' bestaat nog niet; wordt aangemaakt."
+          fi
+
+      - name: Java 17 & Gradle opzetten (indien app of beide)
+        if: inputs.doel == 'app' || inputs.doel == 'beide'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Gradle installeren (indien app of beide)
+        if: inputs.doel == 'app' || inputs.doel == 'beide'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.13"
+
+      - name: Release-sleutel klaarzetten (indien app of beide)
+        if: inputs.doel == 'app' || inputs.doel == 'beide'
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_WACHTWOORD: ${{ secrets.ANDROID_KEYSTORE_WACHTWOORD }}
+        run: |
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_WACHTWOORD" ]; then
+            echo "::error::Ontbrekende GitHub Secrets: ANDROID_KEYSTORE_BASE64 en/of ANDROID_KEYSTORE_WACHTWOORD."
+            exit 1
+          fi
+          umask 077
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/assistent.jks"
+          chmod 600 "$RUNNER_TEMP/assistent.jks"
+
+      - name: Vosk-model ophalen en Android APK bouwen & testen
+        if: inputs.doel == 'app' || inputs.doel == 'beide'
+        working-directory: bron
+        env:
+          SLEUTEL_BESTAND: ${{ runner.temp }}/assistent.jks
+          SLEUTEL_WACHTWOORD: ${{ secrets.ANDROID_KEYSTORE_WACHTWOORD }}
+        run: |
+          chmod +x gereedschap/haal_model.sh
+          ./gereedschap/haal_model.sh
+          if [ -x ./gradlew ]; then
+            ./gradlew testDebugUnitTest assembleRelease
+          else
+            gradle testDebugUnitTest assembleRelease
+          fi
+
+      - name: Server-sleutel controleren (indien server of beide)
+        if: inputs.doel == 'server' || inputs.doel == 'beide'
+        env:
+          UPDATE_SLEUTEL_PEM: ${{ secrets.UPDATE_SLEUTEL_PEM }}
+        run: |
+          if [ -z "$UPDATE_SLEUTEL_PEM" ]; then
+            echo "::error::Ontbrekende GitHub Secret: UPDATE_SLEUTEL_PEM."
+            exit 1
+          fi
+          umask 077
+          printf '%s\n' "$UPDATE_SLEUTEL_PEM" > "$RUNNER_TEMP/update.pem"
+          chmod 600 "$RUNNER_TEMP/update.pem"
+
+      - name: Uitgave-bestanden genereren met gereedschap/maak_uitgave.py
+        working-directory: bron
+        env:
+          UPDATE_SLEUTEL: ${{ runner.temp }}/update.pem
+        run: |
+          set -eu
+          ARGS=(--uit ../nieuw_uitgave --nieuws "$NIEUWS")
+          if [ "$DOEL" = "server" ] || [ "$DOEL" = "beide" ]; then
+            NIEUW_UITGAVE=$(python3 -c 'import re, pathlib; m=re.search(r"^UITGAVE\s*=\s*(\d+)", pathlib.Path("server/assistent.py").read_text("utf-8"), re.M); print(m.group(1) if m else "")')
+            if [ -f ../nieuw_uitgave/server.json ]; then
+              OUD_UITGAVE=$(python3 -c 'import json, pathlib; print(json.loads(pathlib.Path("../nieuw_uitgave/server.json").read_text("utf-8")).get("uitgave", 0))')
+              if [ "$NIEUW_UITGAVE" -le "$OUD_UITGAVE" ]; then
+                echo "::error::Nieuwe UITGAVE ($NIEUW_UITGAVE) moet hoger zijn dan huidige op branch uitgave ($OUD_UITGAVE)."
+                exit 1
+              fi
+            fi
+            ARGS+=(--server server/assistent.py)
+          fi
+          if [ "$DOEL" = "app" ] || [ "$DOEL" = "beide" ]; then
+            CODE=$(grep -E '^code=' versie.properties | cut -d= -f2 | tr -d '[:space:]')
+            NAAM=$(grep -E '^naam=' versie.properties | cut -d= -f2- | tr -d '\r')
+            if [ -f ../nieuw_uitgave/app.json ]; then
+              OUD_CODE=$(python3 -c 'import json, pathlib; print(json.loads(pathlib.Path("../nieuw_uitgave/app.json").read_text("utf-8")).get("code", 0))')
+              if [ "$CODE" -le "$OUD_CODE" ]; then
+                echo "::error::Nieuwe app code ($CODE) moet hoger zijn dan huidige op branch uitgave ($OUD_CODE)."
+                exit 1
+              fi
+            fi
+            ARGS+=(--apk app/build/outputs/apk/release/app-release.apk --code "$CODE" --naam "$NAAM")
+          fi
+          python3 gereedschap/maak_uitgave.py "${ARGS[@]}"
+
+      - name: Tijdelijke sleutels opruimen
+        if: always()
+        run: rm -f "$RUNNER_TEMP/update.pem" "$RUNNER_TEMP/assistent.jks"
+
+      - name: Publiceren op branch uitgave
+        working-directory: nieuw_uitgave
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          git init -b uitgave
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "Geen wijzigingen voor branch uitgave."
+            exit 0
+          fi
+          git commit -m "Uitgave ($DOEL): ${NIEUWS:-nieuwe versie}"
+          git push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" uitgave
