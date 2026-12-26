@@ -1,0 +1,45 @@
+name: Basiscontrole
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - collab/ai-setup
+
+jobs:
+  controle:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Code ophalen
+        uses: actions/checkout@v4
+
+      - name: Python opzetten
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Python syntax controleren
+        run: python3 -m py_compile server/assistent.py server/starter.py
+
+      - name: Versievelden en contracten controleren
+        run: |
+          grep -qE '^UITGAVE[[:space:]]*=[[:space:]]*[0-9]+' server/assistent.py
+          grep -qE '^code=[0-9]+' versie.properties
+          grep -qE '^naam=.+' versie.properties
+          grep -q '"/api/stand"' server/assistent.py
+
+      - name: Controleren op verboden bestanden
+        run: |
+          geblokkeerd=$(git ls-files '*.pem' '*.jks' '*.p12' 'sleutels/*' 'app/src/main/assets/model/*')
+          if [ -n "$geblokkeerd" ]; then
+            echo "Verboden bestanden gevonden in git:"
+            echo "$geblokkeerd"
+            exit 1
+          fi
+
+      - name: Preview syntax controleren (indien aanwezig)
+        if: hashFiles('preview/server.mjs') != ''
+        run: |
+          node --check preview/server.mjs
+          node --check preview/build.mjs
