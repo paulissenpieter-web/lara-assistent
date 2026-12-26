@@ -140,7 +140,15 @@ final class PaginaBrug {
         new Thread(() -> {
             Opdracht o = new Opdracht(scherm, server);
             String t = "";
-            try { t = o.doe(new JSONObject(json)); } catch (JSONException e) { /* onbekend: niets doen */ }
+            boolean doc = false;
+            try {
+                JSONObject obj = new JSONObject(json);
+                doc = "document".equals(obj.optString("soort"));
+                t = o.doe(obj, (pct, tekst) -> stuur("doc_status", tekst, pct));
+            } catch (JSONException e) { /* onbekend: niets doen */ }
+            finally {
+                if (doc) stuur("doc_status", "", -1);
+            }
             if (o.wacht()) klaargezet = o;
             stuur("opdracht", t, 0);
         }, "opdracht").start();

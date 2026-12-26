@@ -3,6 +3,7 @@ package be.assistent.app;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.UriPermission;
 import android.database.Cursor;
 import android.net.Uri;
 import android.provider.DocumentsContract;
@@ -10,6 +11,8 @@ import android.provider.DocumentsContract.Document;
 import android.util.Base64;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -25,9 +28,12 @@ import org.json.JSONObject;
  * Alleen een lichte lijst gaat naar de server; de inhoud wordt pas opgevraagd als je ernaar vraagt.
  */
 final class Documenten {
-    static final long MAX_BYTES = 25_000_000L;
-    private static final int MAX_DIEPTE = 6, MAX_BESTANDEN = 500;
-    private static final Set<String> EXTENSIES = Set.of(".txt", ".md", ".csv", ".docx", ".xlsx", ".pptx", ".pdf", ".odt");
+    static final long MAX_BYTES = 50_000_000L;
+    private static final int MAX_DIEPTE = 6, MAX_BESTANDEN = 1000;
+    private static final Set<String> EXTENSIES = Set.of(
+            ".txt", ".md", ".csv", ".docx", ".xlsx", ".pptx", ".pdf", ".odt",
+            ".jpg", ".jpeg", ".png", ".webp"
+    );
     private static final String[] VELDEN = {
             Document.COLUMN_DOCUMENT_ID,
             Document.COLUMN_DISPLAY_NAME,
@@ -58,10 +64,23 @@ final class Documenten {
         catch (JSONException e) { return new JSONArray(); }
     }
 
+    static final class OpslagResultaat {
+        final boolean gelukt;
+        final String tekst;
+        OpslagResultaat(boolean gelukt, String tekst) {
+            this.gelukt = gelukt;
+            this.tekst = tekst;
+        }
+    }
+
     static void voegMapToe(Context c, Uri treeUri) {
+        int vlaggen = Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
         try {
-            c.getContentResolver().takePersistableUriPermission(treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        } catch (SecurityException e) { /* blijft mogelijk alleen tijdelijk geldig */ }
+            c.getContentResolver().takePersistableUriPermission(treeUri, vlaggen);
+        } catch (SecurityException e) {
+            try { c.getContentResolver().takePersistableUriPermission(treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION); }
+            catch (SecurityException f) { /* blijft mogelijk alleen tijdelijk geldig */ }
+        }
         Keuzes k = new Keuzes(c);
         JSONArray lijst = mappen(c);
         String tekst = treeUri.toString();
@@ -76,8 +95,9 @@ final class Documenten {
     static void wisMappen(Context c) {
         ContentResolver r = c.getContentResolver();
         JSONArray lijst = mappen(c);
+        int vlaggen = Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
         for (int i = 0; i < lijst.length(); i++) {
-            try { r.releasePersistableUriPermission(Uri.parse(lijst.optString(i)), Intent.FLAG_GRANT_READ_URI_PERMISSION); }
+            try { r.releasePersistableUriPermission(Uri.parse(lijst.optString(i)), vlaggen); }
             catch (RuntimeException e) { /* al ingetrokken */ }
         }
         Keuzes k = new Keuzes(c);
@@ -134,10 +154,15 @@ final class Documenten {
 
     /** Stuurt het gevraagde bestand rechtstreeks naar de server. Geeft "" bij succes, anders een foutmelding. */
     static String upload(Context c, Server server, String sleutel) {
+        return upload(c, server, sleutel, null);
+    }
+
+    static String upload(Context c, Server server, String sleutel, Server.Voortgang voortgang) {
         Gevonden g = zoek(c, sleutel);
-        if (g == null) return "Ik vind dit document niet meer in je gekozen mappen.";
-        if (g.grootte > MAX_BYTES) return "Dit bestand is groter dan 25 MB.";
+        if (g == null) return "Ik vind dit bestand niet meer in je gekozen mappen.";
+        if (g.grootte > MAX_BYTES) return "Dit bestand is groter dan 50 MB.";
         try {
+            if (voortgang != null) voortgang.op(0, "Ik stuur " + g.naam + " door naar je server…");
             JSONObject meta = new JSONObject()
                     .put("sleutel", g.sleutel)
                     .put("naam", g.naam)
@@ -147,12 +172,89 @@ final class Documenten {
             String metaB64 = Base64.encodeToString(meta.toString().getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
             try (InputStream in = c.getContentResolver().openInputStream(g.uri)) {
                 if (in == null) return "Ik kon dit bestand niet openen op je telefoon.";
-                JSONObject r = server.uploadBestand("/api/documenten-upload", in, g.grootte, metaB64, 180_000);
+                Server.Voortgang meld = voortgang == null ? null : (pct, tekst) -> voortgang.op(pct, "Ik stuur " + g.naam + " door…");
+                JSONObject r = server.uploadBestand("/api/documenten-upload", in, g.grootte, metaB64, 300_000, meld);
                 return r.optString("fout");
             }
         } catch (IOException | JSONException | SecurityException e) {
             return e.getMessage() == null || e.getMessage().isEmpty() ? "Het doorsturen lukte niet." : e.getMessage();
         }
+    }
+
+    /** Haalt een geüpload bestand op van de server en bewaart het in de eerste schrijfbare gekozen map. */
+    static OpslagResultaat slaOp(Context c, Server server, String sleutel, String naam, String mime, Server.Voortgang voortgang) {
+        JSONArray lijst = mappen(c);
+        if (lijst.length() == 0) {
+            return new OpslagResultaat(false, "Nog geen map gekozen om het bestand in op te slaan. Kies een map in Instellingen → Documenten.");
+        }
+        ContentResolver r = c.getContentResolver();
+        Uri doelTree = null;
+        String doelTreeStr = "";
+        java.util.List<UriPermission> rechten = r.getPersistedUriPermissions();
+        for (int i = 0; i < lijst.length() && doelTree == null; i++) {
+            String raw = lijst.optString(i);
+            if (raw.isEmpty()) continue;
+            Uri kandidaat = Uri.parse(raw);
+            for (UriPermission p : rechten) {
+                if (kandidaat.equals(p.getUri()) && p.isWritePermission()) {
+                    doelTree = kandidaat;
+                    doelTreeStr = raw;
+                    break;
+                }
+            }
+        }
+        if (doelTree == null) {
+            return new OpslagResultaat(false, "Kies je map eenmalig opnieuw in Instellingen → Documenten zodat ik er ook bestanden in mag opslaan.");
+        }
+        String veiligeNaam = (naam == null || naam.trim().isEmpty()) ? "bijlage" : naam.replaceAll("[\\\\/]+", "_").trim();
+        String echtMime = (mime == null || mime.isEmpty()) ? mimeVoor(veiligeNaam) : mime;
+        Uri nieuwDoc = null;
+        try {
+            if (voortgang != null) voortgang.op(0, "Ik bewaar " + veiligeNaam + " in je map…");
+            String wortelId = DocumentsContract.getTreeDocumentId(doelTree);
+            String definitieveNaam = uniekNaam(r, doelTree, wortelId, veiligeNaam);
+            Uri mapDoc = DocumentsContract.buildDocumentUriUsingTree(doelTree, wortelId);
+            nieuwDoc = DocumentsContract.createDocument(r, mapDoc, echtMime, definitieveNaam);
+            if (nieuwDoc == null) {
+                return new OpslagResultaat(false, "Ik kon geen nieuw bestand aanmaken in je gekozen map.");
+            }
+            String pad = "/api/documenten-bestand?sleutel=" + URLEncoder.encode(sleutel, StandardCharsets.UTF_8.name());
+            try (OutputStream out = r.openOutputStream(nieuwDoc, "w")) {
+                if (out == null) throw new IOException("Ik kon niet schrijven naar het nieuwe bestand.");
+                Server.Voortgang meld = voortgang == null ? null : (pct, tekst) -> voortgang.op(pct, "Ik bewaar " + definitieveNaam + " in je map…");
+                server.haalBestand(pad, out, 180_000, meld);
+            }
+            try { meld(c, server, true); } catch (IOException e) { /* bijwerken lukt de volgende keer */ }
+            return new OpslagResultaat(true, "Bewaard in map " + mapNaam(c, doelTreeStr) + " als " + definitieveNaam + ".");
+        } catch (IOException | RuntimeException e) {
+            if (nieuwDoc != null) {
+                try { DocumentsContract.deleteDocument(r, nieuwDoc); } catch (RuntimeException f) { /* al weg */ }
+            }
+            if (e instanceof SecurityException) {
+                return new OpslagResultaat(false, "Kies je map eenmalig opnieuw in Instellingen → Documenten zodat ik er bestanden in mag opslaan.");
+            }
+            String msg = e.getMessage();
+            return new OpslagResultaat(false, msg == null || msg.isEmpty() ? "Opslaan in je gekozen map lukte niet." : msg);
+        }
+    }
+
+    private static String uniekNaam(ContentResolver r, Uri tree, String parentId, String naam) {
+        Set<String> bestaand = new HashSet<>();
+        Uri kinderen = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parentId);
+        try (Cursor cur = r.query(kinderen, new String[]{Document.COLUMN_DISPLAY_NAME}, null, null, null)) {
+            while (cur != null && cur.moveToNext()) {
+                if (!cur.isNull(0)) bestaand.add(cur.getString(0).toLowerCase(Locale.ROOT));
+            }
+        } catch (RuntimeException e) { /* val terug op oorspronkelijke naam */ }
+        if (!bestaand.contains(naam.toLowerCase(Locale.ROOT))) return naam;
+        int punt = naam.lastIndexOf('.');
+        String basis = punt > 0 ? naam.substring(0, punt) : naam;
+        String ext = punt > 0 ? naam.substring(punt) : "";
+        for (int n = 2; n < 200; n++) {
+            String kandidaat = basis + " (" + n + ")" + ext;
+            if (!bestaand.contains(kandidaat.toLowerCase(Locale.ROOT))) return kandidaat;
+        }
+        return naam;
     }
 
     private static Gevonden zoek(Context c, String sleutel) {
@@ -221,6 +323,10 @@ final class Documenten {
             case ".pptx": return "application/vnd.openxmlformats-officedocument.presentationml.presentation";
             case ".odt": return "application/vnd.oasis.opendocument.text";
             case ".csv": return "text/csv";
+            case ".jpg":
+            case ".jpeg": return "image/jpeg";
+            case ".png": return "image/png";
+            case ".webp": return "image/webp";
             case ".md":
             case ".txt": return "text/plain";
             default: return "*/*";

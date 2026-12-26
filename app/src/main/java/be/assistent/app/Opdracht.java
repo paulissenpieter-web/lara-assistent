@@ -17,7 +17,7 @@ import org.json.JSONObject;
  * Bellen doet de app nooit zelf: ze zet het nummer klaar en jij tikt op bellen.
  */
 final class Opdracht {
-    static final String KAN = "timer navigeer bel locatie berichten document";
+    static final String KAN = "timer navigeer bel locatie berichten document document_bewaar";
     private final Context c;
     private final Server server;
     private Intent klaar, anders;
@@ -26,7 +26,9 @@ final class Opdracht {
     Opdracht(Context c, Server server) { this.c = c; this.server = server; }
 
     /** Doet een opdracht, of zet ze klaar tot start(). Geeft de tekst die het antwoord vervangt, of "". Niet op de hoofddraad. */
-    String doe(JSONObject o) {
+    String doe(JSONObject o) { return doe(o, null); }
+
+    String doe(JSONObject o, Server.Voortgang voortgang) {
         try {
             switch (o.optString("soort")) {
                 case "timer": Klok.zet(c, o.getInt("id"), o.getInt("seconden"), o.optString("naam")); return "";
@@ -35,7 +37,7 @@ final class Opdracht {
                 case "bel": return bel(o);
                 case "locatie": return locatie(o);
                 case "berichten": return berichten(o);
-                case "document": return document(o);
+                case "document": return document(o, voortgang);
                 default: return "";
             }
         } catch (JSONException | IOException e) { return ""; }
@@ -118,7 +120,7 @@ final class Opdracht {
         return antwoord.contains(kort) ? antwoord.replace(kort, u.tekst) : u.tekst;
     }
 
-    private String document(JSONObject o) throws JSONException {
+    private String document(JSONObject o, Server.Voortgang voortgang) throws JSONException {
         String actie = o.optString("actie"), sleutel = o.optString("sleutel"), naam = o.optString("naam");
         if ("open".equals(actie)) {
             Intent i = Documenten.open(c, sleutel);
@@ -127,11 +129,21 @@ final class Opdracht {
             return "";
         }
         if ("lees".equals(actie)) {
-            String fout = Documenten.upload(c, server, sleutel);
+            if (voortgang != null) voortgang.op(-1, "Ik haal " + naam + " op van je telefoon…");
+            String fout = Documenten.upload(c, server, sleutel, voortgang);
             if (!fout.isEmpty()) {
                 return klaar(o, new JSONObject().put("actie", "lees").put("gelukt", false).put("tekst", fout), fout);
             }
+            if (voortgang != null) voortgang.op(-1, "Ik lees " + naam + " volledig uit op je server…");
             return klaar(o, new JSONObject().put("actie", "lees").put("gelukt", true).put("sleutel", sleutel), "Het lezen van " + naam + " duurde te lang.", 420_000);
+        }
+        if ("bewaar".equals(actie)) {
+            Documenten.OpslagResultaat r = Documenten.slaOp(c, server, sleutel, naam, o.optString("mime"), voortgang);
+            return klaar(o, new JSONObject()
+                    .put("actie", "bewaar")
+                    .put("gelukt", r.gelukt)
+                    .put("sleutel", sleutel)
+                    .put("tekst", r.tekst), r.tekst, 60_000);
         }
         return "";
     }

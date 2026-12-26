@@ -12,15 +12,16 @@ const HOST = '0.0.0.0';
 const DOCS = ['HANDOFF.md', 'AGENTS.md', 'DECISIONS.md', 'CLAUDE.md', 'LEESMIJ.md'];
 
 const DOWNLOADS = [
-  { pad: 'versie.properties', groep: 'code', status: 'Gewijzigd', uitleg: 'App-versie verhoogd naar 2.7 (code 18)' },
-  { pad: 'app/src/main/java/be/assistent/app/Documenten.java', groep: 'code', status: 'Nieuw', uitleg: 'Toegang tot gekozen mappen en upload naar server' },
+  { pad: 'versie.properties', groep: 'code', status: 'Gewijzigd', uitleg: 'App-versie verhoogd naar 2.8 (code 19)' },
+  { pad: 'app/src/main/java/be/assistent/app/Documenten.java', groep: 'code', status: 'Gewijzigd', uitleg: 'Foto-scan (max 1000), schrijftoestemming, slaOp() en max 50 MB' },
   { pad: 'app/src/main/java/be/assistent/app/Keuzes.java', groep: 'code', status: 'Gewijzigd', uitleg: 'Onthoudt gekozen documentmappen en synchronisatiestatus' },
-  { pad: 'app/src/main/java/be/assistent/app/Server.java', groep: 'code', status: 'Gewijzigd', uitleg: 'Streamende uploadBestand() voor documenten tot 25 MB' },
-  { pad: 'app/src/main/java/be/assistent/app/Opdracht.java', groep: 'code', status: 'Gewijzigd', uitleg: 'Verwerkt document-opdrachten (open en lees)' },
-  { pad: 'app/src/main/java/be/assistent/app/InstellingenActivity.java', groep: 'code', status: 'Gewijzigd', uitleg: 'Nieuwe sectie Documenten (map kiezen, bijwerken, wissen)' },
+  { pad: 'app/src/main/java/be/assistent/app/Server.java', groep: 'code', status: 'Gewijzigd', uitleg: 'Streamende uploadBestand() en haalBestand() met voortgang (max 50 MB)' },
+  { pad: 'app/src/main/java/be/assistent/app/Opdracht.java', groep: 'code', status: 'Gewijzigd', uitleg: 'Capability document_bewaar, actie bewaar en live voortgang' },
+  { pad: 'app/src/main/java/be/assistent/app/PaginaBrug.java', groep: 'code', status: 'Gewijzigd', uitleg: 'Stuurt live documentvoortgang door naar de chatpagina' },
+  { pad: 'app/src/main/java/be/assistent/app/InstellingenActivity.java', groep: 'code', status: 'Gewijzigd', uitleg: 'Vraagt ook schrijftoestemming bij het kiezen van een map' },
   { pad: 'app/src/main/java/be/assistent/app/HoofdActivity.java', groep: 'code', status: 'Gewijzigd', uitleg: 'Werkt de documentlijst stil op de achtergrond bij' },
-  { pad: 'server/assistent.py', groep: 'code', status: 'Gewijzigd', uitleg: 'UITGAVE 56: document-engine, API-routes + betere samenvat-herkenning en instructiedoorgifte' },
-  { pad: 'HANDOFF.md', groep: 'docs', status: 'Gewijzigd', uitleg: 'Overdracht bijgewerkt naar app 2.7 / UITGAVE 56' },
+  { pad: 'server/assistent.py', groep: 'code', status: 'Gewijzigd', uitleg: 'UITGAVE 57: +-upload voor documenten/foto’s (50 MB), lokale fotoanalyse en live voortgangsbalk' },
+  { pad: 'HANDOFF.md', groep: 'docs', status: 'Gewijzigd', uitleg: 'Overdracht bijgewerkt naar app 2.8 / UITGAVE 57' },
   { pad: 'DECISIONS.md', groep: 'docs', status: 'Gewijzigd', uitleg: 'Ontwerpbesluit D12 voor documentverwerking toegevoegd' },
 ];
 const DOWNLOAD_MAP = new Map(DOWNLOADS.map((d) => [d.pad, d]));

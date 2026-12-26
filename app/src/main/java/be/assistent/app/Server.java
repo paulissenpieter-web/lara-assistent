@@ -146,8 +146,15 @@ final class Server {
         return metUitwijk(pad, "application/json", v.toString().getBytes(StandardCharsets.UTF_8), wacht, null);
     }
 
+    /** Geeft tussentijdse voortgang bij het doorsturen of ophalen van een bestand (pct = 0..100, of -1 als onbekend). */
+    interface Voortgang { void op(int pct, String tekst); }
+
     /** Stuurt een bestand als stream (zonder het helemaal in het geheugen te laden) naar de assistent. */
     JSONObject uploadBestand(String pad, InputStream in, long lengte, String metaB64, int wacht) throws IOException {
+        return uploadBestand(pad, in, lengte, metaB64, wacht, null);
+    }
+
+    JSONObject uploadBestand(String pad, InputStream in, long lengte, String metaB64, int wacht, Voortgang voortgang) throws IOException {
         String b = basis();
         HttpURLConnection v = (HttpURLConnection) new URL(b + pad).openConnection();
         try {
@@ -164,11 +171,21 @@ final class Server {
             else v.setChunkedStreamingMode(65536);
             try (OutputStream o = v.getOutputStream()) {
                 byte[] buf = new byte[65536];
-                long totaal = 0;
+                long totaal = 0, laatsteTijd = 0;
+                int laatstePct = -1;
                 for (int n; (n = in.read(buf)) > 0; ) {
                     totaal += n;
-                    if (totaal > Documenten.MAX_BYTES) throw new Fout("Dit bestand is groter dan 25 MB.");
+                    if (totaal > Documenten.MAX_BYTES) throw new Fout("Dit bestand is groter dan 50 MB.");
                     o.write(buf, 0, n);
+                    if (voortgang != null && lengte > 0) {
+                        int pct = (int) Math.min(100, totaal * 100 / lengte);
+                        long nu = System.currentTimeMillis();
+                        if (pct >= laatstePct + 5 || nu - laatsteTijd > 250 || pct == 100) {
+                            laatstePct = pct;
+                            laatsteTijd = nu;
+                            voortgang.op(pct, "");
+                        }
+                    }
                 }
             }
             int code = v.getResponseCode();
@@ -182,6 +199,46 @@ final class Server {
                 return r;
             } catch (org.json.JSONException e) {
                 throw new Fout("Op dit adres antwoordt iets anders dan je assistent.");
+            }
+        } finally {
+            v.disconnect();
+        }
+    }
+
+    /** Haalt een opgeslagen bestand veilig op van de server naar een stream (max 50 MB). */
+    void haalBestand(String pad, OutputStream uit, int wacht, Voortgang voortgang) throws IOException {
+        String b = basis();
+        HttpURLConnection v = (HttpURLConnection) new URL(b + pad).openConnection();
+        try {
+            v.setRequestMethod("GET");
+            v.setInstanceFollowRedirects(false);
+            v.setConnectTimeout(6000);
+            v.setReadTimeout(wacht);
+            String koek = CookieManager.getInstance().getCookie(b);
+            if (koek != null) v.setRequestProperty("Cookie", koek);
+            int code = v.getResponseCode();
+            if (code == 401) throw new Fout("Open eerst de app en meld je aan met je wachtwoord.");
+            if (code >= 400) throw new Fout("Ik kon het bestand niet ophalen van de server (" + code + ").");
+            long lengte = v.getContentLengthLong();
+            if (lengte > Documenten.MAX_BYTES) throw new Fout("Dit bestand is groter dan 50 MB.");
+            try (InputStream in = v.getInputStream()) {
+                byte[] buf = new byte[65536];
+                long totaal = 0, laatsteTijd = 0;
+                int laatstePct = -1;
+                for (int n; (n = in.read(buf)) > 0; ) {
+                    totaal += n;
+                    if (totaal > Documenten.MAX_BYTES) throw new Fout("Dit bestand is groter dan 50 MB.");
+                    uit.write(buf, 0, n);
+                    if (voortgang != null && lengte > 0) {
+                        int pct = (int) Math.min(100, totaal * 100 / lengte);
+                        long nu = System.currentTimeMillis();
+                        if (pct >= laatstePct + 5 || nu - laatsteTijd > 250 || pct == 100) {
+                            laatstePct = pct;
+                            laatsteTijd = nu;
+                            voortgang.op(pct, "");
+                        }
+                    }
+                }
             }
         } finally {
             v.disconnect();

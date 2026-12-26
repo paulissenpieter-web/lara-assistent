@@ -139,11 +139,13 @@ public class InstellingenActivity extends Activity {
         Scherm.knop(l, "Lukt het aanzetten niet?", () -> beperkt("Berichten voorlezen"));
 
         Scherm.kop(l, "Documenten");
-        Scherm.tekst(l, "Kies één of meer mappen op dit toestel (bv. Documenten, Downloads of Werk). Ze kan dan PDF, Word, Excel, PowerPoint, ODT en tekstbestanden zoeken, openen en lokaal op je server volledig uitlezen en onthouden. De inhoud blijft altijd lokaal.", 14);
+        Scherm.tekst(l, "Kies één of meer mappen op dit toestel (bv. Documenten, Downloads of Werk). Ze kan dan PDF, Word, Excel, PowerPoint, ODT, tekstbestanden en foto's zoeken, openen en lokaal op je server volledig uitlezen en onthouden. Bestanden die je via het +-je in de chat toevoegt, kan ze hier ook bewaren.", 14);
         docStand = Scherm.tekst(l, "", 14);
         Scherm.knop(l, "Map kiezen", () -> {
             Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
-                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                            | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                            | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
             startActivityForResult(i, DOC_MAP);
         });
         Scherm.knop(l, "Documentlijst bijwerken", () -> meldDocumenten(true));

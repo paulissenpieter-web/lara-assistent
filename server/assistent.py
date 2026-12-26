@@ -76,7 +76,7 @@ from zoneinfo import ZoneInfo
 
 # ---------------------------------------------------------------- 1. Instellingen
 
-UITGAVE = 56  # het updateprogramma leest deze regel
+UITGAVE = 57  # het updateprogramma leest deze regel
 MAP = Path(__file__).resolve().parent
 DATABASE = Path(os.environ.get("ASSISTENT_DB", MAP / "assistent.db"))
 CLOUD_BESTAND = Path(os.environ.get("ASSISTENT_CLOUD", MAP / "cloud.json"))
@@ -8512,10 +8512,31 @@ def opdracht_klaar(gegevens):
             zet_locatie(datetime.now(), float(gegevens["lat"]), float(gegevens["lon"]))
         nieuw = antwoord_rijtijd({**o["doel"]})
     elif o["soort"] == "document":
-        if gegevens.get("actie") == "lees" and gegevens.get("gelukt") is True:
-            nieuw = beantwoord_document(str(gegevens.get("sleutel") or o.get("sleutel") or ""),
-                                        str(o.get("doel") or "samenvat"),
-                                        str(o.get("vraag") or ""))
+        actie = gegevens.get("actie") or o.get("actie")
+        if actie == "lees" and gegevens.get("gelukt") is True:
+            gesprek_id = int(o.get("gesprek") or 0)
+            doc_naam = str(o.get("naam") or "document")
+            zet_doc_status(f"Ik begin met het lezen van {doc_naam}…", gesprek_id, 0)
+            try:
+                nieuw = beantwoord_document(str(gegevens.get("sleutel") or o.get("sleutel") or ""),
+                                            str(o.get("doel") or "samenvat"),
+                                            str(o.get("vraag") or ""))
+            finally:
+                wis_doc_status()
+        elif actie == "bewaar":
+            gelukt = gegevens.get("gelukt") is True
+            if gelukt:
+                _verwijder_document_origineel(str(gegevens.get("sleutel") or o.get("sleutel") or ""))
+            standaard = "Bewaard in je gekozen map." if gelukt else "Opslaan in je gekozen map lukte niet."
+            nieuw = maak_schoon(gegevens.get("tekst", ""), 400) or standaard
+            nieuw += "" if nieuw[-1] in ".?!" else "."
+            with db_slot, db:
+                rij = db.execute("SELECT tekst FROM berichten WHERE id = ?", (o["bericht"],)).fetchone()
+                if not rij:
+                    return nieuw
+                tekst = f"{rij['tekst']}\n\n{nieuw}" if rij["tekst"].strip() else nieuw
+                db.execute("UPDATE berichten SET tekst = ? WHERE id = ?", (tekst, o["bericht"]))
+            return tekst
         else:
             nieuw = maak_schoon(gegevens.get("tekst", ""), 400) or "Dat lukte niet."
             nieuw += "" if nieuw[-1] in ".?!" else "."
@@ -9654,14 +9675,37 @@ HULP = (("berichten", berichten_past, doe_berichten), *HULP)
 # De server leest het bestand volledig in stukken (binnen num_ctx, altijd lokaal) en bewaart een leesbaar .txt-geheugen.
 
 DOC_MAP = Path(os.environ.get("ASSISTENT_DOCUMENTEN", MAP / "documenten"))
-DOC_EXTS = {".txt", ".md", ".csv", ".docx", ".xlsx", ".pptx", ".pdf", ".odt"}
-MAX_DOC_BYTES = 25_000_000
+DOC_ORIG_MAP = DOC_MAP / "originelen"
+FOTO_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+DOC_EXTS = {".txt", ".md", ".csv", ".docx", ".xlsx", ".pptx", ".pdf", ".odt"} | FOTO_EXTS
+DOC_UPLOAD_EXTS = DOC_EXTS
+DOC_MIMES = {
+    ".pdf": "application/pdf",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ".odt": "application/vnd.oasis.opendocument.text",
+    ".csv": "text/csv",
+    ".md": "text/plain",
+    ".txt": "text/plain",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+}
+MAX_DOC_BYTES = 50_000_000
 MAX_ZIP_XML_BYTES = 20_000_000
 MAX_ZIP_TOTAAL_BYTES = 50_000_000
 DOC_CHUNK = 9000       # tekens per stuk (past ruim binnen num_ctx=6144)
 DOC_OVERLAP = 350      # overlap zodat zinnen op een breuklijn niet verloren gaan
 DOC_MAX_STUKKEN = 24   # veiligheidsrem voor extreem dikke bestanden
 DOC_RECENT = {}        # gesprek -> (tijd, [sleutels]) bij keuzes uit meerdere matches
+doc_status = {"tekst": "", "gesprek": 0, "pct": -1, "tijd": 0.0}  # live voortgang tijdens ophalen/lezen/verwerken
+SYSTEEM_FOTO_ANALYSE = (
+    "Je bekijkt een foto voor de eigenaar en antwoordt in helder, natuurlijk Nederlands. "
+    "Beschrijf nauwkeurig wat op de foto te zien is en lees alle zichtbare tekst zo volledig mogelijk uit. "
+    "Verzin niets dat niet zichtbaar is."
+)
 
 SYSTEEM_DOC_SAMENVAT = (
     "Je vat een deel van een Nederlands document samen voor de eigenaar. "
@@ -10042,6 +10086,20 @@ def bewaar_document_geheugen(meta, data):
     if ext not in DOC_EXTS:
         raise ValueError(f"Bestandstype '{ext or 'onbekend'}' wordt niet ondersteund.")
     sha = hashlib.sha256(data).hexdigest()
+    if ext in FOTO_EXTS:
+        if not _is_echte_foto(ext, data):
+            raise ValueError("Dit bestand lijkt geen geldige afbeelding (JPG, PNG of WebP) te zijn.")
+        zet_doc_status(f"Ik bekijk foto {naam} lokaal…", 0, 25)
+        try:
+            with ai_slot:
+                beschrijving = lees_foto_tekst(data, "")
+        except Gestopt:
+            raise ValueError("Gestopt tijdens het bekijken van de foto.")
+        except AIFout as fout:
+            raise ValueError(str(fout))
+        _bewaar_foto_geheugen(sleutel, naam, data, beschrijving, map_naam, gewijzigd)
+        doel = _doc_bestand_pad(sleutel, naam)
+        return {"sleutel": sleutel, "naam": naam, "tekens": len(beschrijving), "delen": 1, "bestand": doel.name}
     tekst = lees_document_tekst(naam, data)
     if not tekst:
         raise ValueError("Dit bestand bevat geen leesbare tekst.")
@@ -10162,7 +10220,48 @@ def verwijder_document_geheugen(sleutel):
     pad = DOC_MAP / rij["bestand"]
     pad.unlink(missing_ok=True)
     Path(str(pad) + ".stats").unlink(missing_ok=True)
+    if len(sleutel) >= 8 and DOC_ORIG_MAP.exists():
+        _verwijder_document_origineel(sleutel)
     return ""
+
+
+def _verwijder_document_origineel(sleutel):
+    sleutel = re.sub(r"[^a-zA-Z0-9_-]", "", str(sleutel or ""))[:40]
+    if len(sleutel) < 8 or not DOC_ORIG_MAP.exists():
+        return
+    basis = DOC_ORIG_MAP.resolve()
+    for orig in DOC_ORIG_MAP.glob(f"*-{sleutel[:8]}.*"):
+        if orig.is_file() and orig.resolve().parent == basis:
+            orig.unlink(missing_ok=True)
+
+
+def zet_doc_status(tekst, gesprek=0, pct=-1):
+    with stop_slot:
+        doc_status["tekst"] = str(tekst or "")
+        if gesprek:
+            doc_status["gesprek"] = int(gesprek)
+        doc_status["pct"] = max(-1, min(100, int(pct)))
+        doc_status["tijd"] = time.monotonic()
+        if beurt["nummer"] and tekst:
+            beurt["tekst"] = tekst
+
+
+def wis_doc_status():
+    with stop_slot:
+        doc_status["tekst"] = ""
+        doc_status["gesprek"] = 0
+        doc_status["pct"] = -1
+        doc_status["tijd"] = 0.0
+
+
+def lees_doc_status(bekijk=0):
+    with stop_slot:
+        tekst = doc_status["tekst"]
+        if not tekst or time.monotonic() - doc_status["tijd"] > 900:
+            return None
+        if doc_status["gesprek"] and bekijk and doc_status["gesprek"] != int(bekijk):
+            return None
+        return {"tekst": tekst, "pct": doc_status["pct"]}
 
 
 def _doc_ollama(systeem, inhoud, max_tokens=500):
@@ -10177,10 +10276,8 @@ def _doc_ollama(systeem, inhoud, max_tokens=500):
     return lees_ollama(vraag).strip()
 
 
-def _doc_voortgang(tekst):
-    with stop_slot:
-        if beurt["nummer"]:
-            beurt["tekst"] = tekst
+def _doc_voortgang(tekst, pct=-1):
+    zet_doc_status(tekst, 0, pct)
 
 
 def lees_heel_document(naam, tekst, doel="samenvat", vraag="", stats=""):
@@ -10197,20 +10294,20 @@ def lees_heel_document(naam, tekst, doel="samenvat", vraag="", stats=""):
         opdracht_deel = f"\nFocus bij dit deel vooral op: {vraag}" if vraag else ""
         opdracht_eind = f"\nExtra opdracht van de gebruiker: {vraag}\nVolg deze opdracht nauwkeurig bij het samenstellen van het antwoord." if vraag else ""
         if n == 1:
-            _doc_voortgang(f"Ik lees {naam}…")
+            _doc_voortgang(f"Ik lees {naam}…", 20)
             uit = _doc_ollama(SYSTEEM_DOC_SAMENVAT_EIND, f"Document: {naam}{opdracht_eind}\n\n{stukken[0]}", 650)
         else:
             notities = []
             for i, stuk in enumerate(stukken, 1):
-                _doc_voortgang(f"Ik lees deel {i} van {n} van {naam}…")
+                _doc_voortgang(f"Ik lees deel {i} van {n} van {naam}…", round((i - 1) * 85 / n))
                 notities.append(f"[Deel {i}/{n}]\n" + _doc_ollama(SYSTEEM_DOC_SAMENVAT, f"Document: {naam} (deel {i} van {n}){opdracht_deel}\n\n{stuk}", 420))
-            _doc_voortgang(f"Ik maak de eind-samenvatting van {naam}…")
+            _doc_voortgang(f"Ik maak de eind-samenvatting van {naam}…", 90)
             uit = _doc_ollama(SYSTEEM_DOC_SAMENVAT_EIND, f"Document: {naam}{opdracht_eind}\n\n" + "\n\n".join(notities), 750)
     else:
         vondsten = []
         extra = f"\n\nExacte Python-berekeningen uit het Excel-bestand:\n{stats}" if stats else ""
         for i, stuk in enumerate(stukken, 1):
-            _doc_voortgang(f"Ik doorzoek deel {i} van {n} van {naam}…")
+            _doc_voortgang(f"Ik doorzoek deel {i} van {n} van {naam}…", round((i - 1) * 85 / n))
             antwoord = _doc_ollama(
                 SYSTEEM_DOC_ZOEK,
                 f"Document: {naam} (deel {i} van {n})\nVraag: {vraag}{extra}\n\n{stuk}",
@@ -10223,7 +10320,7 @@ def lees_heel_document(naam, tekst, doel="samenvat", vraag="", stats=""):
         elif n == 1 and not stats:
             uit = vondsten[0].split("\n", 1)[1].strip() if "\n" in vondsten[0] else vondsten[0]
         else:
-            _doc_voortgang(f"Ik bundel wat ik vond in {naam}…")
+            _doc_voortgang(f"Ik bundel wat ik vond in {naam}…", 90)
             uit = _doc_ollama(
                 SYSTEEM_DOC_ANTWOORD,
                 f"Document: {naam}\nVraag: {vraag}{extra}\n\nGevonden in alle gelezen delen:\n" + "\n\n".join(vondsten),
@@ -10242,7 +10339,8 @@ def beantwoord_document(sleutel, doel="samenvat", vraag=""):
     if not rij:
         return "Ik heb dat document nog niet kunnen uitlezen."
     if doel == "samenvat" and not vraag and rij["samenvatting"]:
-        return f"Samenvatting van {rij['naam']}:\n{rij['samenvatting']}"
+        kop = f"Foto {rij['naam']}:" if rij["ext"] in FOTO_EXTS else f"Samenvatting van {rij['naam']}:"
+        return f"{kop}\n{rij['samenvatting']}"
     tekst = _lees_geheugen_tekst(rij)
     if not tekst:
         return f"Het opgeslagen leesbestand van {rij['naam']} is weg of onleesbaar. Vraag het opnieuw op."
@@ -10307,14 +10405,14 @@ def _zoek_document_matches(zoek):
     return [d for s, d in scores if s >= max(28.0, top - 18)][:5]
 
 
-_DOC_SOORT = r"(?:document|bestand|pdf|word(?:bestand)?|excel(?:bestand)?|powerpoint|presentatie|werkblad|spreadsheet|contract|factuur|offerte|dossier|handleiding)"
+_DOC_SOORT = r"(?:document|bestand|pdf|word(?:bestand)?|excel(?:bestand)?|powerpoint|presentatie|werkblad|spreadsheet|contract|factuur|offerte|dossier|handleiding|foto|afbeelding|plaatje)"
 _DOC_OMVANG = r"in\s+(?:\d+|een|twee|drie|vier|vijf|zes|zeven|acht|negen|tien|enkele|een\s+paar|korte)\s+(?:punten|puntjes|zinnen|regels|bullets|lijnen|woorden)(?:\s+.+)?"
 _DOC_FOCUS = r"(?:met|voor|gericht\s+op|over|rond|i\.v\.m\.|en\s+noem|en\s+geef|en\s+haal|per\s+(?:deel|hoofdstuk|punt|pagina|onderwerp))\s+.+"
-DOC_LIJST_VRAAG = re.compile(r"(?i)(?:welke|wat voor|toon|geef|laat zien)\s+(?:mijn\s+|alle\s+)?(?:documenten|bestanden)(?:\s+(?:ken je|heb ik|heeft je|onthoud je|staan er|zijn er))?")
+DOC_LIJST_VRAAG = re.compile(r"(?i)(?:welke|wat voor|toon|geef|laat zien)\s+(?:mijn\s+|alle\s+)?(?:documenten|bestanden|foto['’]?s)(?:\s+(?:ken je|heb ik|heeft je|onthoud je|staan er|zijn er))?")
 DOC_OPEN = re.compile(rf"(?i)(?:open|toon|laat\s+(?:me\s+|mij\s+)?zien|zoek(?:\s+en\s+open)?)\s+(?:mijn\s+|het\s+|de\s+|dat\s+)?(?:{_DOC_SOORT}\s+)?(?P<naam>.{{2,80}}?)(?:\s+op\s+mijn\s+(?:telefoon|toestel|gsm|mobiel))?$")
 DOC_SAMENVAT = re.compile(rf"(?i)(?:vat|maak\s+(?:een\s+)?samenvatting\s+van|geef\s+(?:een\s+)?samenvatting\s+van|lees(?:\s+en\s+vat)?)\s+(?:mijn\s+|het\s+|de\s+|dat\s+)?(?:{_DOC_SOORT}\s+)?(?P<rest>.{{2,180}})$")
 DOC_SAMENVATTEN = re.compile(rf"(?i)(?:mijn\s+|het\s+|de\s+|dat\s+)?(?:{_DOC_SOORT}\s+)?(?P<naam>.{{2,100}}?)\s+samenvatten(?:\s+(?P<extra>.{{2,160}}))?$")
-DOC_VRAAG = re.compile(rf"(?i)(?:wat\s+staat\s+er\s+in|zoek\s+in|kijk\s+in|vind\s+in)\s+(?:mijn\s+|het\s+|de\s+|dat\s+)?(?:{_DOC_SOORT}\s+)?(?P<naam>.{{2,70}}?)\s+(?:over|naar|voor|wat)\s+(?P<vraag>.{{2,140}})$")
+DOC_VRAAG = re.compile(rf"(?i)(?:wat\s+staat\s+er\s+(?:in|op)|zoek\s+in|kijk\s+(?:in|op)|vind\s+in)\s+(?:mijn\s+|het\s+|de\s+|dat\s+)?(?:{_DOC_SOORT}\s+)?(?P<naam>.{{2,70}}?)\s+(?:over|naar|voor|wat)\s+(?P<vraag>.{{2,140}})$")
 
 
 def _doc_sterke_match(zoek):
@@ -10402,8 +10500,189 @@ def doe_documenten(w):
             return bewaar_bericht("assistent", f"Ik ken {doc['naam']}, maar heb de inhoud nog niet opgeslagen. Vraag dit via de bijgewerkte app op je telefoon zodat ik het bestand kan uitlezen.", "document")
         return bewaar_bericht("assistent", beantwoord_document(doc["sleutel"], w["actie"], w["vraag"]), "document")
     tekst = f"Ik haal {doc['naam']} op van je telefoon en lees het hele document."
-    geef_opdracht("document", actie="lees", sleutel=doc["sleutel"], naam=doc["naam"], doel=w["actie"], vraag=w["vraag"], tekst=tekst)
+    geef_opdracht("document", actie="lees", sleutel=doc["sleutel"], naam=doc["naam"], doel=w["actie"], vraag=w["vraag"], tekst=tekst, gesprek=dit_gesprek())
     return bewaar_bericht("assistent", tekst, "document")
+
+
+def _is_echte_foto(ext, data):
+    if ext in (".jpg", ".jpeg"):
+        return data[:3] == b"\xff\xd8\xff"
+    if ext == ".png":
+        return data[:8] == b"\x89PNG\r\n\x1a\n"
+    if ext == ".webp":
+        return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    return False
+
+
+def _doc_orig_pad(sleutel, naam):
+    ext = Path(naam).suffix.casefold()
+    return DOC_ORIG_MAP / f"{_doc_slug(naam)}-{sleutel[:8]}{ext}"
+
+
+def bewaar_document_origineel(sleutel, naam, data):
+    """Bewaart het geüploade bestand atomair in DOC_ORIG_MAP zodat de app het in de gekozen map kan opslaan."""
+    sleutel = re.sub(r"[^a-zA-Z0-9_-]", "", str(sleutel))[:40]
+    ext = Path(naam).suffix.casefold()
+    if len(sleutel) < 8 or ext not in DOC_UPLOAD_EXTS:
+        raise ValueError("Ongeldige bestandsgegevens.")
+    DOC_ORIG_MAP.mkdir(mode=0o700, parents=True, exist_ok=True)
+    doel = _doc_orig_pad(sleutel, naam)
+    if doel.resolve().parent != DOC_ORIG_MAP.resolve():
+        raise ValueError("Ongeldig bestandspad.")
+    tijdelijk = DOC_ORIG_MAP / f".bezig-{secrets.token_hex(4)}.tmp"
+    with os.fdopen(os.open(tijdelijk, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
+        f.write(data)
+    os.replace(tijdelijk, doel)
+    return doel
+
+
+def vind_document_origineel(sleutel):
+    """Geeft (pad, bestandsnaam) voor een geüpload origineel, of (None, '') als het niet bestaat."""
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{8,40}", str(sleutel or "")):
+        return None, ""
+    if not DOC_ORIG_MAP.exists():
+        return None, ""
+    basis = DOC_ORIG_MAP.resolve()
+    hits = sorted(DOC_ORIG_MAP.glob(f"*-{sleutel[:8]}.*"))
+    for p in hits:
+        if p.is_file() and p.resolve().parent == basis and p.suffix.casefold() in DOC_UPLOAD_EXTS:
+            with db_slot:
+                rij = db.execute("SELECT naam FROM documenten_geheugen WHERE sleutel = ?", (sleutel,)).fetchone()
+            return p, (rij["naam"] if rij else p.name)
+    return None, ""
+
+
+def lees_foto_tekst(data, vraag=""):
+    """Analyseert een foto volledig lokaal met het actieve Ollama-model."""
+    b64 = base64.b64encode(data).decode("ascii")
+    opdracht = vraag.strip() or "Beschrijf wat je op deze foto ziet en lees eventuele tekst nauwkeurig uit."
+    verzoek = {
+        "model": MODEL,
+        "stream": False,
+        "think": False,
+        "keep_alive": blijf_geladen(),
+        "options": {"temperature": 0.2, "num_ctx": 6144, "num_predict": 900, **met_draden()},
+        "messages": [
+            {"role": "system", "content": SYSTEEM_FOTO_ANALYSE},
+            {"role": "user", "content": opdracht, "images": [b64]},
+        ],
+    }
+    try:
+        req = urllib.request.Request(
+            OLLAMA_URL + "/api/chat",
+            json.dumps(verzoek).encode("utf-8"),
+            {"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=300) as r:
+            antwoord = str(json.load(r).get("message", {}).get("content", "")).strip()
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError, KeyError):
+        raise AIFout("Ik kon de foto niet analyseren met het lokale model. Controleer of Ollama draait en het model foto's ondersteunt.")
+    if not antwoord:
+        raise AIFout("Het lokale model gaf geen beschrijving terug voor deze foto.")
+    return antwoord
+
+
+def _bewaar_foto_geheugen(sleutel, naam, data, beschrijving, map_naam="Geüpload", gewijzigd=0):
+    """Bewaart de tekstuele beschrijving van een foto in documenten_geheugen zodat vervolgvragen werken."""
+    ext = Path(naam).suffix.casefold()
+    sha = hashlib.sha256(data).hexdigest()
+    nu = datetime.now().isoformat(" ", "minutes")
+    DOC_MAP.mkdir(mode=0o700, parents=True, exist_ok=True)
+    doel = _doc_bestand_pad(sleutel, naam)
+    kop = (
+        f"# Foto: {naam}\n"
+        f"Map: {map_naam or '/'}\n"
+        f"Type: {ext}\n"
+        f"Grootte: {len(data)} bytes\n"
+        f"Gelezen: {nu}\n"
+        f"SHA-256: {sha}\n"
+        f"---\n"
+    )
+    tijdelijk = DOC_MAP / f".bezig-{secrets.token_hex(4)}.tmp"
+    with os.fdopen(os.open(tijdelijk, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+        f.write(kop + beschrijving)
+    os.replace(tijdelijk, doel)
+    with db_slot, db:
+        db.execute(
+            "INSERT OR REPLACE INTO documenten_geheugen "
+            "(sleutel, naam, map, ext, grootte, gewijzigd, sha256, bestand, tekens, delen, samenvatting, gelezen_op) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (sleutel, naam, map_naam or "Geüpload", ext, len(data), int(gewijzigd or int(time.time() * 1000)), sha, doel.name, len(beschrijving), 1, beschrijving, nu),
+        )
+
+
+def _schrijf_bericht_met_id(rol, tekst, bron="", wie="", gesprek=HOME):
+    with db_slot, db:
+        cur = db.execute(
+            "INSERT INTO berichten (rol, tekst, bron, melding, spoor, bronnen, wie, gesprek) VALUES (?, ?, ?, '', '', '', ?, ?)",
+            (rol, tekst, bron, wie, gesprek),
+        )
+        return cur.lastrowid
+
+
+def verwerk_chat_bijlage(meta, data):
+    """Verwerkt een via '+' geüpload document of foto lokaal, bewaart het origineel en zet optioneel een bewaar-opdracht klaar."""
+    naam = Path(str(meta.get("naam") or "bijlage")).name.replace('"', "")[:160]
+    ext = Path(naam).suffix.casefold()
+    if not ext or ext not in DOC_UPLOAD_EXTS:
+        raise ValueError("Dit bestandstype wordt niet ondersteund. Gebruik PDF, Word, Excel, PowerPoint, ODT, tekst of een foto (JPG, PNG, WebP).")
+    is_foto = ext in FOTO_EXTS
+    if is_foto and not _is_echte_foto(ext, data):
+        raise ValueError("Dit bestand lijkt geen geldige afbeelding (JPG, PNG of WebP) te zijn.")
+    vraag = str(meta.get("vraag") or "").strip()[:MAX_BERICHT]
+    kan_raw = meta.get("kan")
+    kan = tuple(k for k in kan_raw if isinstance(k, str)) if isinstance(kan_raw, list) else ()
+    try:
+        gesprek = int(meta.get("gesprek", HOME))
+    except (ValueError, TypeError):
+        gesprek = HOME
+    if gesprek == 0:
+        gesprek = maak_gesprek(naam_uit(vraag or naam))
+    elif not bestaat_gesprek(gesprek):
+        return {**stand(meta), "fout": "Dit gesprek is verwijderd."}
+    sha = hashlib.sha256(data).hexdigest()
+    sleutel = hashlib.sha256(f"{naam}|{sha}".encode("utf-8")).hexdigest()[:16]
+    mime = DOC_MIMES.get(ext, "application/octet-stream")
+    vorig_gesprek = getattr(lopend, "gesprek", HOME)
+    lopend.gesprek = gesprek
+    try:
+        zet_doc_status(f"Ik sla {naam} veilig op…", gesprek, 5)
+        bewaar_document_origineel(sleutel, naam, data)
+        if is_foto:
+            zet_doc_status(f"Ik bekijk foto {naam} lokaal…", gesprek, 25)
+            try:
+                with ai_slot:
+                    beschrijving = lees_foto_tekst(data, vraag)
+                _bewaar_foto_geheugen(sleutel, naam, data, beschrijving)
+                antwoord_tekst = f"Foto {naam}:\n{beschrijving}"
+            except Gestopt:
+                antwoord_tekst = "Gestopt tijdens het bekijken van de foto."
+            except AIFout as fout:
+                antwoord_tekst = str(fout)
+            ik_tekst = f"📷 {naam}" + (f"\n{vraag}" if vraag else "")
+        else:
+            zet_doc_status(f"Ik haal de tekst uit {naam}…", gesprek, 10)
+            bewaar_document_geheugen(
+                {"sleutel": sleutel, "naam": naam, "map": "Geüpload", "gewijzigd": int(time.time() * 1000)},
+                data,
+            )
+            antwoord_tekst = beantwoord_document(sleutel, "samenvat", vraag)
+            ik_tekst = f"📎 {naam}" + (f"\n{vraag}" if vraag else "")
+        _schrijf_bericht_met_id("ik", ik_tekst, "", "aurora", gesprek)
+        msg_id = _schrijf_bericht_met_id("assistent", antwoord_tekst, "document", "aurora", gesprek)
+        opdrachten = []
+        if "document_bewaar" in kan:
+            nr = f"{msg_id}-0"
+            opdr = {"soort": "document", "actie": "bewaar", "sleutel": sleutel, "naam": naam, "mime": mime, "nr": nr}
+            if len(wacht_opdrachten) > 50:
+                wacht_opdrachten.clear()
+            wacht_opdrachten[nr] = {**opdr, "bericht": msg_id, "gesprek": gesprek, "tekst": ""}
+            opdrachten.append(opdr)
+        antwoord = {"id": msg_id, "tekst": antwoord_tekst, "bron": "document", "wie": "aurora", "opdrachten": opdrachten}
+        return {**stand({**meta, "bekijk": gesprek}), "fout": "", "gesprek": gesprek, "antwoord": antwoord}
+    finally:
+        lopend.gesprek = vorig_gesprek
+        wis_doc_status()
 
 
 HULP = (("documenten", documenten_past, doe_documenten), *HULP)
@@ -16812,6 +17091,12 @@ class Pagina(BaseHTTPRequestHandler):
             self.stuur(200, toon_verslagen())
         elif self.path == "/api/documenten":
             self.stuur(200, toon_documenten())
+        elif self.path.split("?")[0] == "/api/documenten-bestand":
+            vraag = urllib.parse.parse_qs(self.path.partition("?")[2])
+            pad, download_naam = vind_document_origineel(vraag.get("sleutel", [""])[0])
+            if not pad:
+                return self.stuur(404, {"fout": "Bestand niet gevonden"})
+            self.stuur_bestand(pad, download_naam)
         elif self.path.split("?")[0] == "/api/stand":
             vraag = {k: v[-1] for k, v in urllib.parse.parse_qs(self.path.partition("?")[2]).items()}
             self.stuur(200, stand(vraag))
@@ -16839,6 +17124,8 @@ class Pagina(BaseHTTPRequestHandler):
             return self.neem_opname_aan()
         if self.path == "/api/documenten-upload":
             return self.neem_document_aan()
+        if self.path == "/api/chat-upload":
+            return self.neem_chat_upload_aan()
         # Alleen JSON: zo kan een vreemde website niet stiekem je lijst wijzigen.
         if self.headers.get_content_type() != "application/json":
             return self.stuur(415, {"fout": "Alleen JSON"})
@@ -17158,28 +17445,69 @@ class Pagina(BaseHTTPRequestHandler):
         klaar = bool(kaal) and (kaal.endswith("?") or is_commando(kaal) or vlugge_opdracht(kaal) is not None)
         self.stuur(200, {"tekst": tekst, "fout": "", "klaar": klaar, **({"via": "cloud"} if stap["verstaan_door"] == "Groq" else {})})
 
-    def neem_document_aan(self):
+    def stuur_bestand(self, pad, download_naam):
+        """Stuurt een opgeslagen bijlage veilig als binaire download (zonder charset-toevoeging)."""
+        grootte = pad.stat().st_size
+        veilige_naam = re.sub(r"[^a-zA-Z0-9._-]+", "_", unicodedata.normalize("NFKD", download_naam).encode("ascii", "ignore").decode("ascii")).strip("_") or "bijlage"
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(grootte))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Disposition", f'attachment; filename="{veilige_naam}"')
+        self.end_headers()
+        with pad.open("rb") as f:
+            while True:
+                stuk = f.read(65536)
+                if not stuk:
+                    break
+                self.wfile.write(stuk)
+
+    def _lees_upload_verzoek(self):
         if self.headers.get_content_type() != "application/octet-stream":
-            return self.stuur(415, {"fout": "Alleen binaire bestanden (application/octet-stream)"})
+            self.stuur(415, {"fout": "Alleen binaire bestanden (application/octet-stream)"})
+            return None, None
         try:
             lengte = int(self.headers.get("Content-Length", 0))
         except ValueError:
             lengte = 0
         if not 0 < lengte <= MAX_DOC_BYTES:
-            return self.stuur(413, {"fout": f"Bestand te groot of leeg (max {MAX_DOC_BYTES // 1_000_000} MB)."})
+            self.stuur(413, {"fout": f"Bestand te groot of leeg (max {MAX_DOC_BYTES // 1_000_000} MB)."})
+            return None, None
         try:
             meta_raw = base64.b64decode(self.headers.get("X-Doc-Meta", ""), validate=True)
             meta = json.loads(meta_raw.decode("utf-8"))
             if not isinstance(meta, dict):
                 raise ValueError
         except (ValueError, UnicodeDecodeError):
-            return self.stuur(400, {"fout": "Ongeldige bestandsgegevens."})
-        data = self.rfile.read(lengte)
+            self.stuur(400, {"fout": "Ongeldige bestandsgegevens."})
+            return None, None
+        return meta, self.rfile.read(lengte)
+
+    def neem_document_aan(self):
+        meta, data = self._lees_upload_verzoek()
+        if meta is None:
+            return
+        doc_naam = Path(str(meta.get("naam", "document"))).name[:160]
+        zet_doc_status(f"Ik haal de tekst uit {doc_naam}…", 0, 10)
         try:
             uitslag = bewaar_document_geheugen(meta, data)
             return self.stuur(200, {"fout": "", **uitslag})
         except (ValueError, zipfile.BadZipFile, ET.ParseError, OSError) as fout:
             return self.stuur(200, {"fout": str(fout) or "Ik kon dit bestand niet uitlezen."})
+        finally:
+            wis_doc_status()
+
+    def neem_chat_upload_aan(self):
+        meta, data = self._lees_upload_verzoek()
+        if meta is None:
+            return
+        try:
+            uitslag = verwerk_chat_bijlage(meta, data)
+            return self.stuur(200, uitslag)
+        except (ValueError, zipfile.BadZipFile, ET.ParseError, OSError) as fout:
+            return self.stuur(200, {"fout": str(fout) or "Ik kon dit bestand niet verwerken."})
 
 
 def stand(vraag=None):
@@ -17219,6 +17547,7 @@ def stand(vraag=None):
             for a in zoek_afspraken(vandaag, vandaag + timedelta(days=AGENDA_SCHERM - 1))
             for dag in [max(vandaag, date.fromisoformat(a["begin"][:10]))]
         ],
+        "doc_status": lees_doc_status(bekijk),
     }
 
 
@@ -17337,7 +17666,14 @@ form { display: flex; gap: 8px; padding: 12px 20px 16px; }
 form input { flex: 1; min-width: 0; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--rand); background: var(--kaart); }
 form button { padding: 0 20px; border: 0; border-radius: 12px; background: var(--accent); color: var(--op-accent); font-weight: 600; }
 button:disabled { opacity: .5; cursor: default; }
-form #mic { flex: none; width: 48px; padding: 0; display: grid; place-items: center; background: var(--kaart); color: var(--accent); border: 1px solid var(--rand); }
+form #mic, form #bijlage-knop { flex: none; padding: 0; display: grid; place-items: center; background: var(--kaart); color: var(--accent); border: 1px solid var(--rand); }
+form #mic { width: 48px; }
+form #bijlage-knop { width: 44px; font-size: 1.4rem; font-weight: 400; line-height: 1; }
+#bijlage-strook { display: flex; align-items: center; gap: 8px; margin: 0 20px; padding: 6px 10px 6px 12px; border: 1px solid var(--rand); border-radius: 10px; background: var(--kaart); font-size: .9rem; color: var(--tekst); }
+#bijlage-naam { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#bijlage-weg { border: 0; background: none; color: var(--zacht); width: 28px; height: 28px; padding: 0; font-size: 1.2rem; display: grid; place-items: center; }
+.voortgang { display: flex; flex-direction: column; gap: 6px; min-width: min(72vw, 300px); }
+.voortgang progress { width: 100%; height: 8px; accent-color: var(--accent); }
 #stop { background: var(--fout); color: var(--kaart); }
 #mic svg { width: 22px; height: 22px; }
 #mic[aria-pressed=true] { background: var(--accent); color: var(--op-accent); box-shadow: 0 0 0 calc(var(--luid, 0) * 9px) color-mix(in srgb, var(--accent) 35%, transparent); }
@@ -17934,7 +18270,10 @@ nav .let-op { color: var(--fout); }
   <div id="wie" role="group" aria-label="Met wie praat je?">
     <button type="button" data-wie="aurora"><b></b> <small>privé</small></button><button type="button" data-wie="barbara"><b></b> <small>online</small></button>
   </div>
+  <div id="bijlage-strook" hidden><span id="bijlage-naam"></span><button type="button" id="bijlage-weg" aria-label="Bijlage verwijderen">×</button></div>
   <form id="formulier">
+    <input type="file" id="bijlage" hidden accept=".txt,.md,.csv,.docx,.xlsx,.pptx,.pdf,.odt,.jpg,.jpeg,.png,.webp,image/*">
+    <button type="button" id="bijlage-knop" aria-label="Voeg document of foto toe" title="Document of foto toevoegen">+</button>
     <input id="invoer" aria-label="Je bericht" placeholder="Bv. herinner me morgen om 9 uur aan de garage" maxlength="2000" autocomplete="off">
     <button type="button" id="mic" aria-label="Spreek je bericht in" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button>
     <button id="stuur">Stuur</button>
@@ -18594,10 +18933,22 @@ function toon(s) {
 }
 // Wat je net typte of zei, tot het bij de bewaarde berichten staat.
 function nuGezegd(s) { return onderweg || (zegt && !(!s.bezig && s.berichten.slice(-2).some(b => b.rol === "ik" && zegt.tekst.endsWith(b.tekst))) ? zegt : null); }
+let gekozenBijlage = null, docStatus = null;
+function toonBijlage() {
+  const b = gekozenBijlage;
+  $("bijlage-strook").hidden = !b;
+  if (!b) { $("bijlage-naam").textContent = ""; return; }
+  const mb = b.size >= 1_000_000 ? (b.size / 1_000_000).toFixed(1).replace(".", ",") + " MB" : Math.max(1, Math.round(b.size / 1000)) + " KB";
+  const icoon = /^image\//i.test(b.type) || /\.(jpe?g|png|webp)$/i.test(b.name) ? "📷 " : "📎 ";
+  $("bijlage-naam").textContent = `${icoon}${b.name} (${mb})`;
+}
+function wisBijlage() { gekozenBijlage = null; $("bijlage").value = ""; toonBijlage(); toonStop(); }
 function toonChat(s) {
   const chat = s.berichten.map(b => [b.rol, b.tekst, b.bron, b.melding, b.terug && b.id, b.bronnen, b.wie]), onderweg = nuGezegd(s), hier = !!onderweg;
+  const actiefDoc = s.doc_status?.tekst ? s.doc_status : docStatus?.tekst ? docStatus : null;
   if (hier && !(s.bezig && chat.some(([r, t], i) => r === "ik" && onderweg.tekst.endsWith(t) && i === chat.length - 1))) chat.push(["ik", onderweg.tekst]);
-  if (hier || s.bezig) chat.push(hier && onderweg.deel ? ["assistent", onderweg.deel + " …"] : ["wacht", "Even denken…"]);
+  if (actiefDoc) chat.push(["voortgang", actiefDoc.tekst, "", "", null, null, null, actiefDoc.pct]);
+  else if (hier || s.bezig) chat.push(hier && onderweg.deel ? ["assistent", onderweg.deel + " …"] : ["wacht", "Even denken…"]);
   if (offline) chat.push([geenVerbinding() === GEEN_VERBINDING ? "fout" : "wacht", geenVerbinding()]);
   if (mislukt) chat.push(["fout", mislukt]);
   if (!chat.length) chat.push(["assistent", `${naamVanWie("aurora")} helpt je met je agenda, taken, lijst en geheugen, en blijft op je telefoon. Met ${naamVanWie("barbara")} kun je over van alles praten. Kies hieronder, of zeg gewoon "Hallo ${naamVanWie("aurora")}" of "Hallo ${naamVanWie("barbara")}".`]);
@@ -18606,7 +18957,17 @@ function toonChat(s) {
     vorigeChat = chatSleutel;
     const vanOnder = $("berichten").scrollHeight - $("berichten").scrollTop;
     ouderKnop.hidden = !s.ouder;
-    $("berichten").replaceChildren(ouderKnop, ...chat.map(([r, t, bron, melding, terug, bronnen, door], i) => {
+    $("berichten").replaceChildren(ouderKnop, ...chat.map(([r, t, bron, melding, terug, bronnen, door, pct], i) => {
+      if (r === "voortgang") {
+        const e = maak("div", "b wacht voortgang");
+        const tekstEl = maak("span", "", t + (typeof pct === "number" && pct >= 0 ? ` (${Math.round(pct)}%)` : ""));
+        const balk = maak("progress");
+        balk.max = 100;
+        balk.setAttribute("aria-label", t);
+        if (typeof pct === "number" && pct >= 0) balk.value = Math.max(0, Math.min(100, Math.round(pct)));
+        e.append(tekstEl, balk);
+        return e;
+      }
       const e = maak("div", "b " + r, t);
       if (door && r !== "ik") e.prepend(maak("small", "door " + door, naamVanWie(door)));
       if (bronnen?.length) e.append(bronLinks(bronnen));
@@ -18673,10 +19034,95 @@ async function haal(pad, gegevens) {
   } catch { offline = true; return false; }
 }
 async function doe(pad, gegevens) { vorigeLijst = ""; await haal(pad, gegevens); toon(laatste); }
+$("bijlage-knop").onclick = () => { if (!onderweg) $("bijlage").click(); };
+$("bijlage-weg").onclick = () => wisBijlage();
+$("bijlage").onchange = () => {
+  const f = $("bijlage").files?.[0] || null;
+  if (!f) return;
+  if (f.size > 50_000_000) { mislukt = "Dit bestand is groter dan 50 MB."; wisBijlage(); toon(laatste); return; }
+  mislukt = ""; gekozenBijlage = f; toonBijlage(); toonStop();
+};
+function naarBase64Utf8(tekst) {
+  const bytes = new TextEncoder().encode(tekst);
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin);
+}
+async function verstuurBijlage(bestand, tekst, gesprek) {
+  const label = (/^image\//i.test(bestand.type) || /\.(jpe?g|png|webp)$/i.test(bestand.name) ? "📷 " : "📎 ") + bestand.name + (tekst ? "\n" + tekst : "");
+  const nummerVraag = Math.random().toString(36).slice(2) + Date.now();
+  onderweg = {tekst: label, gesprek, nummer: nummerVraag};
+  $("invoer").value = ""; mislukt = ""; volgt = true;
+  docStatus = {tekst: `Ik verstuur ${bestand.name}…`, pct: 0};
+  $("bijlage-knop").disabled = true; $("stuur").disabled = true;
+  toon(laatste);
+  let pollKlok = 0;
+  try {
+    const meta = naarBase64Utf8(JSON.stringify({naam: bestand.name, mime: bestand.type || "", gesprek, vraag: tekst, wie, kan: appKan(), bekijk: gesprek}));
+    const s = await new Promise((klaar, fout) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", "/api/chat-upload");
+      xhr.setRequestHeader("Content-Type", "application/octet-stream");
+      xhr.setRequestHeader("X-Doc-Meta", meta);
+      xhr.timeout = 420000;
+      xhr.upload.onprogress = e => {
+        if (!e.lengthComputable) return;
+        const pct = Math.min(100, Math.round(e.loaded * 100 / e.total));
+        docStatus = {tekst: pct < 100 ? `Ik verstuur ${bestand.name}…` : `Ik verwerk ${bestand.name} lokaal…`, pct: pct < 100 ? pct : -1};
+        toonChat(laatste);
+        if (pct === 100 && !pollKlok) {
+          pollKlok = setInterval(async () => {
+            try {
+              const r = await fetch(`/api/stand?bekijk=${gesprek}&aantal=60`);
+              if (!r.ok) return;
+              const st = await r.json();
+              if (st.doc_status?.tekst) { docStatus = st.doc_status; toonChat(laatste); }
+            } catch {}
+          }, 1000);
+        }
+      };
+      xhr.onload = () => {
+        try {
+          const data = JSON.parse(xhr.responseText || "{}");
+          if (xhr.status >= 400) return fout(new Error(data.fout || `Fout (${xhr.status}).`));
+          klaar(data);
+        } catch { fout(new Error("Ongeldig antwoord van de assistent.")); }
+      };
+      xhr.onerror = () => fout(new Error("Geen verbinding met de assistent."));
+      xhr.ontimeout = () => fout(new Error("Het verwerken duurde te lang."));
+      xhr.send(bestand);
+    });
+    if (s.fout || !s.antwoord) {
+      mislukt = s.fout || "Dat bestand kon niet verwerkt worden.";
+      if (doel() === gesprek && !$("invoer").value && tekst) $("invoer").value = tekst;
+      return false;
+    }
+    laatste = s; wisBijlage(); docStatus = null; onderweg = null;
+    if (s.gesprek && doel() === 0) kiesGesprek(s.gesprek);
+    toon(laatste);
+    await doeOpdrachten(s.antwoord, false);
+    toon(laatste);
+    return true;
+  } catch (err) {
+    mislukt = err?.message || "Dat is niet aangekomen. Je bijlage staat nog klaar om opnieuw te sturen.";
+    if (doel() === gesprek && !$("invoer").value && tekst) $("invoer").value = tekst;
+    return false;
+  } finally {
+    if (pollKlok) clearInterval(pollKlok);
+    onderweg = null; docStatus = null;
+    $("bijlage-knop").disabled = false; $("stuur").disabled = false;
+    toon(laatste);
+  }
+}
 // Sturen terwijl hij nog nadenkt, onderbreekt hem: je nieuwe bericht gaat voor.
 $("formulier").onsubmit = async e => {
   e.preventDefault();
   const tekst = $("invoer").value.trim(), gesprek = doel();
+  if (gekozenBijlage) {
+    if (onderweg) return;
+    stopSpraak();
+    return lopendeVraag = verstuurBijlage(gekozenBijlage, tekst, gesprek);
+  }
   if (!tekst) return;
   if (NIEUW_VERSLAG.test(tekst)) { $("invoer").value = ""; return nieuwVerslag(); }
   if (onderweg) { $("invoer").value = ""; await stopAlles(); }
@@ -18695,7 +19141,7 @@ async function stopAlles() {
 $("stop").onclick = () => praat ? app.gesprekKnop() : stopAlles();
 $("invoer").addEventListener("input", () => toonStop());
 function toonStop() {
-  const bezig = !!onderweg || laatste.bezig_in === doel() || ["herkent", "denkt", "leest"].includes(spraak.fase), stop = bezig && !$("invoer").value.trim();
+  const bezig = !!onderweg || laatste.bezig_in === doel() || ["herkent", "denkt", "leest"].includes(spraak.fase), stop = bezig && !$("invoer").value.trim() && !gekozenBijlage;
   $("stop").hidden = !stop; $("stuur").hidden = stop;
 }
 function verstuur(tekst, gesprek = doel(), opDeel = null) {
@@ -18754,6 +19200,7 @@ window.vanApp = ({soort, tekst = "", waarde = 0}) => {
   else if (soort === "stil") { if (!appGelezen) gezicht.klaar(); }  // de app sprak zelf, bij hallo
   else if (soort === "leest") { figuur.spreekt = true; gezicht.appLeest(); opStart?.(); opStart = null; }
   else if (soort === "gelezen") gelezen("");
+  else if (soort === "doc_status") { docStatus = tekst ? {tekst, pct: typeof waarde === "number" ? waarde : -1} : null; toonChat(laatste); }
   else if (soort === "opdracht") appOpdracht?.(tekst);
   else if (soort === "gestopt") { rond(null); gelezen(""); }
   else if (soort === "fout") { if (appKlaar) rond({fout: tekst}); else if (appGelezen) gelezen(tekst); else zetFase("", tekst); }
@@ -19274,9 +19721,9 @@ async function ververs() {
   await haal("/api/stand"); toon(laatste);  // ook op de achtergrond, voor herinneringen
   if (laatste.aanmelden) return location.reload();
   if (!offline) weekBackup();
-  // Nieuwe versie van de assistent? Herlaad, maar niet terwijl je iets typt.
-  if (laatste.versie && laatste.versie !== "@VERSIE@" && !onderweg && !spraak.fase && !$("invoer").value && !$("k-link").value && !$("g-tekst").value && !$("w-oud").value && !$("w-nieuw").value && !$("zoek").value && !$("v-tekst").value && !document.activeElement?.closest("#v-lijst, #n-form, #i-form") && !hernoemt && !$("a-nieuw")?.value) return location.reload();
-  setTimeout(ververs, 3000);
+  // Nieuwe versie van de assistent? Herlaad, maar niet terwijl je iets typt of een bestand verwerkt.
+  if (laatste.versie && laatste.versie !== "@VERSIE@" && !onderweg && !spraak.fase && !gekozenBijlage && !docStatus?.tekst && !laatste.doc_status?.tekst && !$("invoer").value && !$("k-link").value && !$("g-tekst").value && !$("w-oud").value && !$("w-nieuw").value && !$("zoek").value && !$("v-tekst").value && !document.activeElement?.closest("#v-lijst, #n-form, #i-form") && !hernoemt && !$("a-nieuw")?.value) return location.reload();
+  setTimeout(ververs, (docStatus?.tekst || laatste.doc_status?.tekst || laatste.bezig) ? 1000 : 3000);
 }
 // --- De assistent op Home ---
 // Een patroon van staafjes met drie gezichten. In rust staat het stil en kost het niets, want
@@ -21608,12 +22055,14 @@ const appKan = () => { try { return app?.kan ? app.kan().split(" ") : []; } catc
 async function doeOpdrachten(antwoord, gelezen) {
   if (!antwoord.opdrachten?.length || !app?.opdracht) return;
   for (const o of antwoord.opdrachten) {
+    const wachtMs = o.soort === "document" ? 420000 : 45000;
     const tekst = await new Promise(klaar => {
       appOpdracht = klaar;
-      setTimeout(() => klaar(""), 45000);
+      setTimeout(() => klaar(""), wachtMs);
       app.opdracht(JSON.stringify(o));
     });
     appOpdracht = null;
+    if (o.soort === "document") { docStatus = null; toonChat(laatste); }
     if (tekst) antwoord.tekst = tekst;
     if (tekst && o.soort === "berichten" && !gelezen) leesVoor(tekst, () => true);
   }
