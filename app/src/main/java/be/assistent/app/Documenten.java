@@ -228,7 +228,7 @@ final class Documenten {
             return new OpslagResultaat(true, "Bewaard in map " + mapNaam(c, doelTreeStr) + " als " + definitieveNaam + ".");
         } catch (IOException | RuntimeException e) {
             if (nieuwDoc != null) {
-                try { DocumentsContract.deleteDocument(r, nieuwDoc); } catch (RuntimeException f) { /* al weg */ }
+                try { DocumentsContract.deleteDocument(r, nieuwDoc); } catch (IOException | RuntimeException f) { /* al weg */ }
             }
             if (e instanceof SecurityException) {
                 return new OpslagResultaat(false, "Kies je map eenmalig opnieuw in Instellingen → Documenten zodat ik er bestanden in mag opslaan.");
