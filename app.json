@@ -1,0 +1,8 @@
+{
+ "code": 19,
+ "naam": "2.8",
+ "apk": "assistent.apk",
+ "sha256": "6829a020fc50ee0c7473412fe2fb3b28c4ecc1322a9361b4d72c7eae2c668a90",
+ "grootte": 51441231,
+ "nieuws": "feat(server): bump version to 61 and add Jarvis Phase 2 features"
+}

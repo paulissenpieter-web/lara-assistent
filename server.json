@@ -1,0 +1,16 @@
+{
+ "uitgave": 61,
+ "nieuws": "feat(server): bump version to 61 and add Jarvis Phase 2 features",
+ "bestanden": [
+  {
+   "naam": "assistent.py",
+   "link": "assistent.py",
+   "sha256": "0ba1f5016b3a492d05fb41fccb1ed6177950d9e4f1e3d50fc61eaf02f68bb014"
+  },
+  {
+   "naam": "starter.py",
+   "link": "starter.py",
+   "sha256": "c828acfe0a7fde237e25b9ffde1d5c2fc643ca43a5295e9b54719d416d2ad79a"
+  }
+ ]
+}
