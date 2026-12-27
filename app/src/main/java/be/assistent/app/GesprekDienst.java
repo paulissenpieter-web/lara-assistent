@@ -145,7 +145,7 @@ public class GesprekDienst extends Service {
         keuzes = new Keuzes(this);
         server = new Server(this);
         spreker = new Spreker(this);
-        // Staat de pagina open, dan beweegt het gezicht op Home ook mee met "Hallo Aurora".
+        // Staat de pagina open, dan beweegt het gezicht op Home ook mee met "Hallo Lara".
         spreker.volger = new Spreker.Volger() {
             @Override public void zin(String t) { Spreker.Volger v = meekijker; if (v != null) v.zin(t); Hologram.VOLGER.zin(t); }
             @Override public void woord(int plaats) { Spreker.Volger v = meekijker; if (v != null) v.woord(plaats); Hologram.VOLGER.woord(plaats); }
@@ -212,11 +212,11 @@ public class GesprekDienst extends Service {
     // --- Wachten op het triggerwoord ---
 
     private void luisterLus() throws IOException, InterruptedException {
-        String aurora = keuzes.trigger(Keuzes.AURORA), barbara = keuzes.trigger(Keuzes.BARBARA), wacht = "Ik wacht op " + keuzes.triggers();
+        String prive = keuzes.trigger(Keuzes.AURORA), barbara = keuzes.trigger(Keuzes.BARBARA), wacht = "Ik wacht op " + keuzes.triggers();
         doof = herstart = false;
         zet("De triggerwoorden worden geladen…");
         Microfoon mic = null;
-        try (Trigger trigger = new Trigger(this, aurora, barbara)) {
+        try (Trigger trigger = new Trigger(this, prive, barbara)) {
             mic = new Microfoon(this, false);
             Stem poort = new Stem(.0015, 1.8), stem = new Stem();
             ArrayDeque<short[]> vooraf = new ArrayDeque<>();
@@ -316,7 +316,7 @@ public class GesprekDienst extends Service {
                 opname = Opname.neem(mic, stem, begin, 6000, Opname.STILTE, () -> !gestopt(), () -> false, this::niveau, vroeg());
                 if (opname == null) return;
             }
-            boolean groet = opname == null && !knop, stilaan = false;  // alleen "hallo Aurora": laat horen dat ze er is
+            boolean groet = opname == null && !knop, stilaan = false;  // alleen "hallo Lara": laat horen dat ze er is
             while (!gestopt()) {
                 if (groet) {
                     groet = false;
@@ -452,9 +452,9 @@ public class GesprekDienst extends Service {
 
     /** Haalt het triggerwoord weg en onthoudt met wie je praat. */
     private String wiePraat(String tekst, boolean metTrigger) {
-        String aurora = keuzes.trigger(Keuzes.AURORA), barbara = keuzes.trigger(Keuzes.BARBARA);
+        String prive = keuzes.trigger(Keuzes.AURORA), barbara = keuzes.trigger(Keuzes.BARBARA);
         if (metTrigger) {
-            if (wie.equals(Keuzes.BARBARA) && Tekst.tochAurora(tekst, aurora, barbara)) wie = Keuzes.AURORA;
+            if (wie.equals(Keuzes.BARBARA) && Tekst.tochPrive(tekst, prive, barbara)) wie = Keuzes.AURORA;
             return Tekst.naTrigger(tekst, keuzes.trigger(wie));
         }
         for (String w : new String[]{Keuzes.AURORA, Keuzes.BARBARA}) {

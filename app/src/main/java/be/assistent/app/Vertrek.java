@@ -104,7 +104,7 @@ final class Vertrek {
     }
 
     private static JSONObject vraag(Context c, Keuzes k) throws JSONException {
-        return new JSONObject().put("recht", recht(c)).put("toestel", k.toestel()).put("thuis", k.thuis());
+        return new JSONObject().put("recht", recht(c)).put("toestel", k.toestel()).put("thuis", k.thuis()).put("auto", k.inAuto());
     }
 
     private static double nauwkeurig(Location l) { return l.hasAccuracy() ? l.getAccuracy() : 1000; }

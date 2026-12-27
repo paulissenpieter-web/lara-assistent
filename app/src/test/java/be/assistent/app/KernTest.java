@@ -64,16 +64,17 @@ public class KernTest {
     }
 
     @Test public void tweeTriggerwoorden() {
-        String a = "hallo aurora", b = "hallo barbara";
+        String a = "hallo lara", b = "hallo barbara";
         assertFalse(Tekst.lijktOp(a, b));
         assertTrue(Tekst.lijktOp("hallo lara", "hallo klara"));
-        // Barbara gehoord, maar opgeschreven staat er Aurora: dan blijft het privé.
-        for (String ja : new String[]{"Hallo Aurora, wat staat er morgen?", "Hallo Orora wat staat er morgen", "Halo Aurora. Nieuwe afspraak"}) assertTrue(ja, Tekst.tochAurora(ja, a, b));
-        for (String nee : new String[]{"Hallo Barbara, vertel een mop", "Hallo Barbera vertel een mop", "vertel een mop", "Hallo", ""}) assertFalse(nee, Tekst.tochAurora(nee, a, b));
+        // Barbara gehoord, maar opgeschreven staat er Lara: dan blijft het privé.
+        for (String ja : new String[]{"Hallo Lara, wat staat er morgen?", "Hallo Laura wat staat er morgen", "Halo Lara. Nieuwe afspraak"}) assertTrue(ja, Tekst.tochPrive(ja, a, b));
+        for (String nee : new String[]{"Hallo Barbara, vertel een mop", "Hallo Barbera vertel een mop", "vertel een mop", "Hallo", ""}) assertFalse(nee, Tekst.tochPrive(nee, a, b));
         assertEquals("vertel een mop", Tekst.naTrigger("Hallo Barbera, vertel een mop", b));
-        assertEquals("wat staat er morgen", Tekst.naTrigger("Hallo Orora wat staat er morgen", a));
-        assertTrue(Tekst.isAfscheid("Tot straks Aurora!", "Aurora", "Barbara"));
-        assertFalse(Tekst.isAfscheid("Tot straks Aurora en zet melk op de lijst", "Aurora", "Barbara"));
+        assertEquals("wat staat er morgen", Tekst.naTrigger("Hallo Laura wat staat er morgen", a));
+        assertTrue(Tekst.isStop("Stop Lara"));
+        assertTrue(Tekst.isAfscheid("Tot straks Lara!", "Lara", "Barbara"));
+        assertFalse(Tekst.isAfscheid("Tot straks Lara en zet melk op de lijst", "Lara", "Barbara"));
         List<String> w = Trigger.woordenlijst(a, b);
         assertTrue(w.containsAll(List.of(a, b, "hallo", "hallo papa", "[unk]")));
         assertEquals(w.size(), new HashSet<>(w).size());
@@ -308,5 +309,26 @@ public class KernTest {
         assertTrue(AppMeldingen.rijp(om, om - 1000));
         assertTrue(AppMeldingen.rijp(om, om + 3600_000));
         assertFalse(AppMeldingen.rijp(om, om + AppMeldingen.GELDIG));
+    }
+
+    @Test public void delenEnDocumentNamen() {
+        assertEquals(".pdf", Documenten.extensieVoorMime("application/pdf"));
+        assertEquals(".pdf", Documenten.extensieVoorMime("application/pdf; charset=utf-8"));
+        assertEquals(".jpg", Documenten.extensieVoorMime("image/jpeg"));
+        assertEquals(".docx", Documenten.extensieVoorMime("application/vnd.openxmlformats-officedocument.wordprocessingml.document"));
+        assertEquals("", Documenten.extensieVoorMime("application/zip"));
+
+        assertEquals("factuur.pdf", Documenten.schoonDeelNaam("map/factuur.pdf", "application/pdf"));
+        assertEquals("factuur.pdf", Documenten.schoonDeelNaam("factuur", "application/pdf"));
+        assertEquals("gedeeld.jpg", Documenten.schoonDeelNaam("", "image/jpeg"));
+        assertEquals("offerte_Jan.docx", Documenten.schoonDeelNaam("offerte:Jan.docx", ""));
+
+        assertTrue(Documenten.isOndersteund("offerte.pdf", ""));
+        assertTrue(Documenten.isOndersteund("bijlage", "image/png"));
+        assertFalse(Documenten.isOndersteund("archief.zip", "application/zip"));
+
+        for (String vlag : new String[]{"document", "document_bewaar", "deel", "mappen", "auto"}) {
+            assertTrue(vlag, Opdracht.KAN.contains(vlag));
+        }
     }
 }

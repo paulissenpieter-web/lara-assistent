@@ -10,9 +10,9 @@ Compact logboek van duurzame keuzes en waarom. Alleen aanvullen bij een echte ar
 - **Keuze**: Flat package `be.assistent.app`, geen Kotlin/Compose/AndroidX-UI, alleen `vosk-android` + `jna`.
 - **Waarom**: Kleine APK, vlotte en stabiele werking op Android 13+, terwijl de UI snel mee-evolueert via de serverpagina.
 
-## D3. Lokaal-eerst & strikte privacy-scheiding (Aurora vs. Barbara)
-- **Keuze**: Eigen gegevens (agenda, budget, berichten, geheugen) gaan uitsluitend via **Aurora** (lokaal Ollama-model op de telefoon); algemene vragen mogen via **Barbara** (online). Staat "Opzoeken op internet" aan (`internet_aan()`), dan zoekt Aurora gewone vragen meteen zelf op en vat ze het antwoord **lokaal op de telefoon** samen (in plaats van eerst te vragen of ze Barbara mag vragen). Privéwoorden blijven lokaal geweigerd door `zoek_antwoord()`.
-- **Waarom**: Privégegevens verlaten het toestel of eigen netwerk niet, en Aurora hoeft niet onnodig door te verwijzen naar Barbara voor opzoekwerk.
+## D3. Lokaal-eerst & strikte privacy-scheiding (Lara vs. Barbara)
+- **Keuze**: Eigen gegevens (agenda, budget, berichten, geheugen) gaan uitsluitend via **Lara** (lokaal Ollama-model op de telefoon; interne modussleutel blijft `"aurora"` voor compatibiliteit met bestaande databases en oudere apps); algemene vragen mogen via **Barbara** (online). Staat "Opzoeken op internet" aan (`internet_aan()`), dan zoekt Lara gewone vragen meteen zelf op en vat ze het antwoord **lokaal op de telefoon** samen (in plaats van eerst te vragen of ze Barbara mag vragen). Privéwoorden blijven lokaal geweigerd door `zoek_antwoord()`.
+- **Waarom**: Privégegevens verlaten het toestel of eigen netwerk niet, en Lara hoeft niet onnodig door te verwijzen naar Barbara voor opzoekwerk.
 
 ## D4. Alleen privé-adressen & whitelisted app-opdrachten
 - **Keuze**: `Adres.isEigen()` + server `host_klopt()`, `HttpOnly; SameSite=Lax` cookie, `application/json` CSRF-check, vaste lijst `Opdracht.KAN`, bellen altijd via `ACTION_DIAL`.

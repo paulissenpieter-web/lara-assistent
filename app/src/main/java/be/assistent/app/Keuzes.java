@@ -8,7 +8,15 @@ import java.util.List;
 /** Instellingen van dit toestel. */
 final class Keuzes {
     private final SharedPreferences p;
-    Keuzes(Context c) { p = c.getSharedPreferences("keuzes", Context.MODE_PRIVATE); }
+    Keuzes(Context c) {
+        p = c.getSharedPreferences("keuzes", Context.MODE_PRIVATE);
+        if (!p.getBoolean("migratie_lara", false)) {
+            SharedPreferences.Editor e = p.edit().putBoolean("migratie_lara", true);
+            if ("aurora".equalsIgnoreCase(p.getString("naam_" + AURORA, "").trim())) e.putString("naam_" + AURORA, "Lara");
+            if ("hallo aurora".equalsIgnoreCase(Tekst.trigger(p.getString("trigger_" + AURORA, "")))) e.putString("trigger_" + AURORA, "hallo lara");
+            e.apply();
+        }
+    }
 
     /** Eerste adres eerst; het tweede is de uitwijk. */
     List<String> adressen() {
@@ -25,16 +33,16 @@ final class Keuzes {
     String naam() { return p.getString("naam", "Lara"); }
     void zetNaam(String n) { if (!n.isEmpty() && n.length() <= 40) p.edit().putString("naam", n).apply(); }
 
-    // Aurora is de privémodus: alles wordt op de telefoon verwerkt. Barbara is het gewone gesprek, online.
+    // Lara is de privémodus (interne sleutel "aurora" blijft voor compatibiliteit). Barbara is het gewone gesprek, online.
     static final String AURORA = "aurora", BARBARA = "barbara";
     static boolean kent(String wie) { return AURORA.equals(wie) || BARBARA.equals(wie); }
 
-    String naam(String wie) { return p.getString("naam_" + wie, wie.equals(BARBARA) ? "Barbara" : "Aurora"); }
+    String naam(String wie) { return p.getString("naam_" + wie, wie.equals(BARBARA) ? "Barbara" : "Lara"); }
     void zetNaam(String wie, String n) { if (!n.isEmpty() && n.length() <= 40) p.edit().putString("naam_" + wie, n).apply(); }
 
-    String trigger(String wie) { String t = Tekst.trigger(p.getString("trigger_" + wie, "")); return t.isEmpty() ? "hallo " + wie : t; }
+    String trigger(String wie) { String t = Tekst.trigger(p.getString("trigger_" + wie, "")); return t.isEmpty() ? "hallo " + (wie.equals(BARBARA) ? "barbara" : "lara") : t; }
     void zetTrigger(String wie, String t) { p.edit().putString("trigger_" + wie, t).apply(); }
-    /** Voor een melding: "hallo aurora" of "hallo barbara". */
+    /** Voor een melding: "hallo lara" of "hallo barbara". */
     String triggers() { return "\"" + trigger(AURORA) + "\" of \"" + trigger(BARBARA) + "\""; }
 
     boolean thuis() { return p.getBoolean("thuis", false); }
@@ -43,6 +51,8 @@ final class Keuzes {
     String auto() { return p.getString("auto", ""); }
     String autoNaam() { return p.getString("auto_naam", ""); }
     void zetAuto(String adres, String naam) { p.edit().putString("auto", adres).putString("auto_naam", naam).apply(); }
+    boolean inAuto() { return p.getBoolean("in_auto", false); }
+    void zetInAuto(boolean aan) { p.edit().putBoolean("in_auto", aan).apply(); }
 
     /** Koos je nog geen aparte stem, dan blijft het de stem die je al had. */
     String stem(String wie) { return p.getString("stem_" + wie, p.getString("stem", "")); }

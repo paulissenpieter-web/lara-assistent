@@ -31,7 +31,7 @@ public class InstellingenActivity extends Activity {
     private Spreker spreker;
     private EditText adres1, adres2, trigger, trigger2;
     private TextView updateStand, vertrekStand, agendaStand, docStand;
-    private Button auto, altijd, docWis;
+    private Button auto, altijd, docVerwijder, docWis;
     private Switch thuis, vertrek, agenda, contacten, berichten, beeld, donker;
     private int naarBeeld;  // welke schakelaar op de toestemming wacht: 1 of 2
 
@@ -60,16 +60,16 @@ public class InstellingenActivity extends Activity {
         Scherm.knop(l, eerste ? "Verbinden" : "Adres bewaren", this::bewaarAdres);
         if (eerste) return;
 
-        String aurora = k.naam(Keuzes.AURORA), barbara = k.naam(Keuzes.BARBARA);
+        String prive = k.naam(Keuzes.AURORA), barbara = k.naam(Keuzes.BARBARA);
         Scherm.kop(l, "Stem");
         Scherm.tekst(l, "Kies twee verschillende stemmen, dan hoor je meteen wie er antwoordt.", 14);
-        Scherm.knop(l, "Stem van " + aurora + " (privé)", () -> kiesStem(Keuzes.AURORA));
+        Scherm.knop(l, "Stem van " + prive + " (privé)", () -> kiesStem(Keuzes.AURORA));
         Scherm.knop(l, "Stem van " + barbara + " (online)", () -> kiesStem(Keuzes.BARBARA));
 
         Scherm.kop(l, "Triggerwoorden");
-        Scherm.tekst(l, "Neem telkens twee of meer gewone Nederlandse woorden, zoals \"hallo aurora\". Een te kort woord geeft valse starts.", 14);
-        Scherm.tekst(l, aurora + ", privé op je telefoon", 14);
-        trigger = invoer(l, "hallo aurora", k.trigger(Keuzes.AURORA), false);
+        Scherm.tekst(l, "Neem telkens twee of meer gewone Nederlandse woorden, zoals \"hallo lara\". Een te kort woord geeft valse starts.", 14);
+        Scherm.tekst(l, prive + ", privé op je telefoon", 14);
+        trigger = invoer(l, "hallo lara", k.trigger(Keuzes.AURORA), false);
         Scherm.tekst(l, barbara + ", gewoon gesprek online", 14);
         trigger2 = invoer(l, "hallo barbara", k.trigger(Keuzes.BARBARA), false);
         Scherm.knop(l, "Triggerwoorden bewaren", () -> {
@@ -87,7 +87,7 @@ public class InstellingenActivity extends Activity {
                 startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()))));
         Scherm.tekst(l, "Zet daar \"Weergeven over andere apps\" aan. Anders krijg je een melding waar je op moet tikken.", 14);
 
-        Scherm.kop(l, aurora + " in beeld");
+        Scherm.kop(l, prive + " in beeld");
         beeld = schakel(l, "Toon haar boven andere apps", k.hologram() && Hologram.mag(this), aan -> { k.zetHologram(aan); if (aan) vraagBeeld(1); });
         donker = schakel(l, "Laat het scherm oplichten als het uit is", k.hologramDonker() && Hologram.mag(this), aan -> { k.zetHologramDonker(aan); if (aan) vraagBeeld(2); });
         Scherm.tekst(l, "Je ziet haar als je een triggerwoord zegt en deze app niet openstaat. Tik op haar om haar te verbergen; het gesprek gaat dan gewoon verder. Haar antwoord hoor je, maar het staat nooit op het scherm. In de auto blijft ze uit beeld. Android vraagt hiervoor \"Weergeven over andere apps\". Daardoor kan ze ook de navigatie openen zonder dat je op een melding tikt.", 14);
@@ -96,7 +96,7 @@ public class InstellingenActivity extends Activity {
         Scherm.kop(l, "Auto");
         auto = Scherm.knop(l, "", this::kiesAuto);
         toonAuto();
-        Scherm.tekst(l, "Zodra je telefoon met je auto verbindt, krijg je een melding. Eén tik en ik luister tot je uitstapt.", 14);
+        Scherm.tekst(l, "Zodra je telefoon met je auto verbindt, schakelt je assistent automatisch naar Situatie Auto en krijg je een melding. Eén tik en ik luister tot je uitstapt.", 14);
         Scherm.knop(l, "Nu luisteren naar de triggerwoorden", () -> { if (magMic()) GesprekDienst.start(this, GesprekDienst.LUISTER); else vraagMic(ALGEMEEN); });
 
         Scherm.kop(l, "Meldingen");
@@ -139,9 +139,9 @@ public class InstellingenActivity extends Activity {
         Scherm.knop(l, "Lukt het aanzetten niet?", () -> beperkt("Berichten voorlezen"));
 
         Scherm.kop(l, "Documenten");
-        Scherm.tekst(l, "Kies één of meer mappen op dit toestel (bv. Documenten, Downloads of Werk). Ze kan dan PDF, Word, Excel, PowerPoint, ODT, tekstbestanden en foto's zoeken, openen en lokaal op je server volledig uitlezen en onthouden. Bestanden die je via het +-je in de chat toevoegt, kan ze hier ook bewaren.", 14);
+        Scherm.tekst(l, "Kies één of meer mappen op dit toestel (bv. Documenten, Downloads, Werk of een Syncthing-map). Ze kan dan PDF, Word, Excel, PowerPoint, ODT, tekstbestanden en foto's zoeken, openen, volledig uitlezen en deadlines herkennen. Je kunt ook vanuit WhatsApp, mail of andere apps bestanden en tekst rechtstreeks sturen via \"Delen naar Lara\".", 14);
         docStand = Scherm.tekst(l, "", 14);
-        Scherm.knop(l, "Map kiezen", () -> {
+        Scherm.knop(l, "Map toevoegen", () -> {
             Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
                     .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
                             | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
@@ -149,7 +149,8 @@ public class InstellingenActivity extends Activity {
             startActivityForResult(i, DOC_MAP);
         });
         Scherm.knop(l, "Documentlijst bijwerken", () -> meldDocumenten(true));
-        docWis = Scherm.knop(l, "Gekozen mappen wissen", () -> {
+        docVerwijder = Scherm.knop(l, "Map verwijderen", this::kiesMapVerwijderen);
+        docWis = Scherm.knop(l, "Alle gekozen mappen wissen", () -> {
             Documenten.wisMappen(this);
             toonDocumenten();
             meldDocumenten(true);
@@ -342,16 +343,31 @@ public class InstellingenActivity extends Activity {
         org.json.JSONArray lijst = Documenten.mappen(this);
         if (lijst.length() == 0) {
             docStand.setText("Nog geen mappen gekozen.");
+            if (docVerwijder != null) docVerwijder.setVisibility(android.view.View.GONE);
             if (docWis != null) docWis.setVisibility(android.view.View.GONE);
             return;
         }
-        StringBuilder sb = new StringBuilder("Gekozen mappen: ");
+        StringBuilder sb = new StringBuilder("Gekozen mappen (").append(lijst.length()).append("): ");
         for (int i = 0; i < lijst.length(); i++) {
             if (i > 0) sb.append(", ");
             sb.append(Documenten.mapNaam(this, lijst.optString(i)));
         }
         docStand.setText(sb.toString());
+        if (docVerwijder != null) docVerwijder.setVisibility(android.view.View.VISIBLE);
         if (docWis != null) docWis.setVisibility(android.view.View.VISIBLE);
+    }
+
+    private void kiesMapVerwijderen() {
+        org.json.JSONArray lijst = Documenten.mappen(this);
+        if (lijst.length() == 0) return;
+        String[] namen = new String[lijst.length()];
+        for (int i = 0; i < lijst.length(); i++) namen[i] = Documenten.mapNaam(this, lijst.optString(i));
+        new AlertDialog.Builder(this).setTitle("Welke map verwijderen?").setItems(namen, (d, i) -> {
+            if (Documenten.verwijderMap(this, lijst.optString(i))) {
+                toonDocumenten();
+                meldDocumenten(true);
+            }
+        }).setNegativeButton("Annuleren", null).show();
     }
 
     private void meldDocumenten(boolean altijd) {

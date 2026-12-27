@@ -21,7 +21,7 @@ final class Trigger implements AutoCloseable {
     private static final String MODEL_VERSIE = "nl-0.22";
     private final Model model;
     static final String[] ONDERBREEK = {"stop", "nee"};
-    private static final double ZEKER_KORT = .9;  // een kort woord moet duidelijker zijn dan "hallo Aurora"
+    private static final double ZEKER_KORT = .9;  // een kort woord moet duidelijker zijn dan "hallo Lara"
     private final Recognizer oor;
     private Recognizer oorSpreek;  // enkel terwijl de assistent praat: kent ook "stop" en "nee"
     // Woorden die op "stop" lijken. Zonder deze houdt de herkenner "de stoppen zijn gesprongen" voor "stop".

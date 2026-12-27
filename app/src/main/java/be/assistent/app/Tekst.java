@@ -56,7 +56,7 @@ final class Tekst {
 
     /** "Stop" terwijl ze praat: ze zwijgt en luistert. Het gesprek blijft open. */
     static boolean isStop(String t) {
-        return kaal(t).matches("(ok[eé]? |ja |nee )?(stop|zwijg|wacht)( (stop|maar|even|eens|nu|aurora|barbara))*");
+        return kaal(t).matches("(ok[eé]? |ja |nee )?(stop|zwijg|wacht)( (stop|maar|even|eens|nu|lara|aurora|barbara))*");
     }
 
     /** Zegt ze dit woord zelf in haar antwoord? Dan mag het haar niet onderbreken. */
@@ -111,10 +111,10 @@ final class Tekst {
         return beste < 0 ? zonder : String.join(" ", java.util.Arrays.copyOfRange(woorden, beste, woorden.length));
     }
 
-    /** De luisteraar hoorde Barbara, maar opgeschreven lijkt het meer op Aurora: dan houden we het privé. Omgekeerd niet. */
-    static boolean tochAurora(String tekst, String aurora, String barbara) {
+    /** De luisteraar hoorde Barbara, maar opgeschreven lijkt het meer op Lara (privé): dan houden we het privé. Omgekeerd niet. */
+    static boolean tochPrive(String tekst, String prive, String barbara) {
         String[] woorden = tekst.trim().split("\\s+");
-        double[] a = begint(woorden, aurora);
+        double[] a = begint(woorden, prive);
         return a[1] > 0 && a[0] < begint(woorden, barbara)[0];
     }
 
@@ -130,7 +130,7 @@ final class Tekst {
         return new double[]{laagst, beste};
     }
 
-    /** Te gelijkaardig om uit elkaar te houden. "hallo aurora" en "hallo barbara" verschillen net genoeg. */
+    /** Te gelijkaardig om uit elkaar te houden. "hallo lara" en "hallo barbara" verschillen net genoeg. */
     static boolean lijktOp(String a, String b) { return afstand(a, b) < 4; }
 
     private static int afstand(String a, String b) {

@@ -25,7 +25,7 @@ final class PaginaBrug {
         };
     }
 
-    /** Volgt ook wat de app zelf zegt, bij "Hallo Aurora". Alleen terwijl de pagina te zien is. */
+    /** Volgt ook wat de app zelf zegt, bij "Hallo Lara". Alleen terwijl de pagina te zien is. */
     private final GesprekDienst.Meekijker gesprek = new GesprekDienst.Meekijker() {
         @Override public void zin(String t) { stuur("zin", t, 0); }
         @Override public void woord(int plaats) { stuur("woord", "", plaats); }

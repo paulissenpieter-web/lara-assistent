@@ -22,5 +22,7 @@ Nieuw in 2.1 (code 12): afspraken die zich herhalen (Agenda: herhaal, sla_over e
 Nieuw in 2.4 (code 15): "hallo" en de microfoonknop op Home zijn één gesprek (GesprekDienst.praat, Meekijker; vraagt server 43). Ze luistert 30 s verder zonder hallo, wegklikken of "stop" beëindigt het gesprek, ze verschijnt ook boven de andere schermen van de app, en Strip en Kat hebben armen en poten.
 Nieuw in 2.6 (code 17): ze houdt haar eigen stem uit de luidspreker niet meer voor "stop" of "nee" (Trigger.echtGezegd vergelijkt met de woorden van haar antwoord).
 
-Samenwerking & actuele stand: `server/assistent.py` staat inmiddels op `UITGAVE = 54` (o.a. inclusief budget- en leermodule; wijzigingen 44–54 zijn hier nog niet apart uitgeschreven). Zie `HANDOFF.md`, `AGENTS.md`, `CLAUDE.md` en `DECISIONS.md` voor spelregels, architectuurkeuzes en overdracht.
+Nieuw in 2.9 (code 20), samen met server 62: "Delen naar Lara" vanuit andere apps (bestanden en tekst), losse documentmappen verwijderen, automatisch Situatie Auto-signaal via auto-bluetooth, en de privé-assistent heet nu overal Lara (standaard trigger "hallo lara", met eenmalige migratie). Server 62 voegt o.a. deadlines/actiepunten uit documenten, lokale PC/Syncthing sync-mappen (met alleen-lezen), een ingebouwde doorzoekbare handleiding en scherpere assistent-analyse toe.
+
+Samenwerking & actuele stand: `server/assistent.py` staat op `UITGAVE = 62` en de app op `2.9` (code `20`; eerdere wijzigingen 44–54 zijn hier niet apart uitgeschreven). Zie `HANDOFF.md`, `AGENTS.md`, `CLAUDE.md` en `DECISIONS.md` voor spelregels, architectuurkeuzes en overdracht.
 

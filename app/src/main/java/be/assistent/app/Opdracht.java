@@ -17,7 +17,7 @@ import org.json.JSONObject;
  * Bellen doet de app nooit zelf: ze zet het nummer klaar en jij tikt op bellen.
  */
 final class Opdracht {
-    static final String KAN = "timer navigeer bel locatie berichten document document_bewaar";
+    static final String KAN = "timer navigeer bel locatie berichten document document_bewaar deel mappen auto";
     private final Context c;
     private final Server server;
     private Intent klaar, anders;

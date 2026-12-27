@@ -23,7 +23,7 @@ Opbouw:
      De AI stelt acties voor; deze laag controleert, voert uit en registreert.
   4. Agenda's: Google, Outlook en Smartschool lezen via hun geheime agendalink
   5. Taken en herinneringen, met meldingen in de eigen app, en het geheugen
-  6. AI: Aurora voor je eigen gegevens (op de telefoon, met Ollama) en Barbara voor gewone vragen (online)
+  6. AI: Lara voor je eigen gegevens (op de telefoon, met Ollama) en Barbara voor gewone vragen (online)
   7. Spraak: opnames omzetten naar tekst, op de telefoon zelf (Parakeet of Whisper)
   8. Toegang: wachtwoord en aangemelde toestellen
   9. Back-up: dagelijkse kopie, ophalen en terugzetten
@@ -77,7 +77,7 @@ from zoneinfo import ZoneInfo
 
 # ---------------------------------------------------------------- 1. Instellingen
 
-UITGAVE = 61  # het updateprogramma leest deze regel
+UITGAVE = 62  # het updateprogramma leest deze regel
 MAP = Path(__file__).resolve().parent
 DATABASE = Path(os.environ.get("ASSISTENT_DB", MAP / "assistent.db"))
 CLOUD_BESTAND = Path(os.environ.get("ASSISTENT_CLOUD", MAP / "cloud.json"))
@@ -339,6 +339,10 @@ def open_database():
     # Oude herinneringen niet opnieuw tonen op de homepagina.
     verbinding.execute("INSERT OR IGNORE INTO instellingen (naam, waarde) "
                        "SELECT 'herinnering_gezien', COALESCE(MAX(id), 0) FROM berichten")
+    # Eenmalige migratie: de privé-assistent heet standaard Lara (interne sleutel 'aurora' blijft voor compatibiliteit).
+    if not verbinding.execute("SELECT 1 FROM instellingen WHERE naam = 'migratie_lara_naam'").fetchone():
+        verbinding.execute("UPDATE instellingen SET waarde = 'Lara' WHERE naam = 'naam_aurora' AND LOWER(waarde) = 'aurora'")
+        verbinding.execute("INSERT OR REPLACE INTO instellingen (naam, waarde) VALUES ('migratie_lara_naam', '1')")
     verbinding.commit()
     return verbinding
 
@@ -2183,15 +2187,20 @@ def geheugen_bij_agenda(tekst):
 # moeilijk gaat naar de cloud. Is er geen cloud ingesteld, is de maandlimiet bereikt,
 # bevat het bericht prive-woorden of valt het internet weg, dan antwoordt de lokale AI.
 
-SYSTEEM = """Je bent de persoonlijke assistent van de gebruiker. Je spreekt Nederlands (Vlaanderen), kort en vriendelijk.
-Je beheert de boodschappenlijst en beantwoordt vragen daarover. Je budget wordt apart bijgehouden: verzin nooit bedragen.
+SYSTEEM = """Je bent de persoonlijke assistent van de gebruiker. Je spreekt Nederlands (Vlaanderen), natuurlijk, behulpzaam en to-the-point.
+
+Werkwijze (heel belangrijk):
+1. Analyseer eerst rustig wat de gebruiker écht vraagt: een gewone vraag, hulp, advies, brainstormen, uitleg, een tekst/mail opstellen, een praatje, of een expliciete opdracht voor eigen gegevens.
+2. Handel als een volwaardige persoonlijke assistent. Grijp NIET naar de agenda, taken of boodschappenlijst tenzij de gebruiker daar duidelijk om vraagt.
+3. Begin in een gewoon antwoord ("vraag") NOOIT ongevraagd over open taken, agenda-afspraken of de boodschappenlijst.
+4. Je budget wordt apart bijgehouden: verzin nooit bedragen of eigen gegevens.
 
 Je antwoordt altijd met JSON:
-- "bedoeling": "wijzigen" als de gebruiker iets aan de lijst wil veranderen, anders "vraag".
-- "acties": de wijzigingen aan de lijst. Bij "vraag" altijd [].
-- "antwoord": een kort en volledig antwoord voor de gebruiker.
+- "bedoeling": "wijzigen" ALLEEN als de gebruiker expliciet iets op de boodschappenlijst wil zetten, verwijderen of afvinken; anders "vraag" (of een andere bedoeling hieronder als die expliciet gevraagd wordt).
+- "acties": de wijzigingen aan de boodschappenlijst. Bij "vraag" altijd [].
+- "antwoord": een helder, natuurlijk en volledig antwoord op wat de gebruiker echt vroeg.
 
-Elke actie heeft:
+Elke boodschappen-actie heeft:
 - "soort":
   "toevoegen" = op de lijst zetten, terug op de lijst zetten, of de hoeveelheid aanpassen. Ook als iets op of bijna op is.
   "verwijderen" = van de lijst halen, eraf doen, schrappen, niet meer nodig.
@@ -2199,18 +2208,19 @@ Elke actie heeft:
 - "product": alleen de productnaam, zonder hoeveelheid.
 - "hoeveelheid": zoals gezegd, bijvoorbeeld "2 liter", of "" als er geen gezegd is.
 
-Regels:
+Regels voor de boodschappenlijst:
 - Maak een aparte actie per product.
 - Voer alleen de nieuwste vraag uit, niet opnieuw wat eerder al gevraagd is.
 - Verwijder of wijzig nooit producten die de gebruiker niet noemt.
-- Noemt de gebruiker een gerecht, voeg dan elk ingrediënt toe dat nodig is en laat de rest van de lijst staan.
+- Noemt de gebruiker een gerecht voor op de lijst, voeg dan elk ingrediënt toe dat nodig is en laat de rest staan.
 - Verzin geen producten die de gebruiker niet bedoelt.
 
 Voorbeelden:
 "zet twee liter melk en zes eieren op mijn lijst" -> {"bedoeling":"wijzigen","acties":[{"soort":"toevoegen","product":"melk","hoeveelheid":"2 liter"},{"soort":"toevoegen","product":"eieren","hoeveelheid":"6"}],"antwoord":"Staat erop."}
 "doe de rijst er maar af" -> {"bedoeling":"wijzigen","acties":[{"soort":"verwijderen","product":"rijst","hoeveelheid":""}],"antwoord":"Verwijderd."}
 "de thee heb ik al" -> {"bedoeling":"wijzigen","acties":[{"soort":"afvinken","product":"thee","hoeveelheid":""}],"antwoord":"Afgevinkt."}
-"staat er rijst op?" -> {"bedoeling":"vraag","acties":[],"antwoord":"Nee, rijst staat niet op je lijst."}"""
+"staat er rijst op?" -> {"bedoeling":"vraag","acties":[],"antwoord":"Nee, rijst staat niet op je lijst."}
+"help me een korte beleefde mail schrijven voor een klant" -> {"bedoeling":"vraag","acties":[],"antwoord":"Zeker! Hier is een kort voorstel: ..."}"""
 
 ANTWOORDVORM = {
     "type": "object",
@@ -2233,29 +2243,35 @@ ANTWOORDVORM = {
     "required": ["bedoeling", "acties", "antwoord"],
 }
 
-# Alleen voor de lokale AI: die herkent agendavragen, deel 4 zoekt de afspraken op.
+# Alleen voor de lokale AI: die herkent expliciete agendavragen en taakopdrachten, deel 4 zoekt ze op.
 SYSTEEM_AGENDA = """
 
 Agenda: de gebruiker heeft ook agenda's met afspraken. Jij ziet die niet, het programma zoekt ze op. Verzin dus nooit afspraken.
-- "bedoeling" is "agenda" bij elke vraag over afspraken, planning, lessen, vrije tijd of wat er op een dag te doen is. Geef dan alleen "zoek": het ene woord uit de vraag waarnaar gezocht wordt, zoals een naam of soort afspraak, of "".
-- "bedoeling" is "agenda_wijzigen" als de gebruiker een afspraak of vergadering in de agenda wil toevoegen, verplaatsen of schrappen. Geef dan niets anders.
+- "bedoeling" is "agenda" ALLEEN wanneer de gebruiker expliciet vraagt naar zijn eigen agenda, afspraken, lesrooster of wanneer hij vrij is op een specifieke dag/periode. Geef dan alleen "zoek": het ene woord uit de vraag waarnaar gezocht wordt, zoals een naam of soort afspraak, of "".
+- "bedoeling" is "agenda_wijzigen" ALLEEN als de gebruiker een concrete afspraak of vergadering in zijn agenda wil toevoegen, verplaatsen of schrappen. Geef dan niets anders.
+- LET OP: algemene vragen over plannen, projecten, tips, advies, ideeën voor vrije tijd of hulp bij werk zijn GEEN "agenda", maar "vraag" (of "moeilijk")!
 "wat staat er morgen op de planning?" -> {"bedoeling":"agenda","zoek":""}
 "wanneer moet ik naar de tandarts?" -> {"bedoeling":"agenda","zoek":"tandarts"}
 "en vrijdag?" na een agendavraag -> {"bedoeling":"agenda","zoek":""}
 "plan vrijdag om 10 uur de garage in" -> {"bedoeling":"agenda_wijzigen"}
+"geef me tips om mijn week beter te plannen" -> "vraag" (geen agenda!)
+"wat kan ik in mijn vrije tijd doen?" -> "vraag" (geen agenda!)
 "wat staat er op mijn boodschappenlijst?" -> "vraag", want dat is geen agenda.
 
-Taken en herinneringen: dingen die de gebruiker moet doen of niet mag vergeten.
-- "bedoeling" is "taken" als de gebruiker een herinnering of taak wil maken, afwerken, verzetten of schrappen. Geef dan "acties", een per taak:
-  "soort": "nieuw" = herinner me, ik moet nog, taak toevoegen. "klaar" = een open taak is gedaan. "verzetten" = een open taak naar een ander moment, of later opnieuw herinneren. "verwijderen" = een open taak schrappen.
+Taken en herinneringen: dingen die de gebruiker expliciet als taak of herinnering wil vastleggen of beheren.
+- "bedoeling" is "taken" ALLEEN als de gebruiker duidelijk een taak/herinnering wil toevoegen, afvinken, verzetten of schrappen (bv. "herinner me", "zet een taak", "ik moet nog ...", "de garage is gebeld"). Geef dan "acties", een per taak:
+  "soort": "nieuw", "klaar", "verzetten", "verwijderen".
   "taak": wat er moet gebeuren, kort, zonder het tijdstip.
   "wanneer": de woorden over dag, uur en herhaling, letterlijk overgenomen, of "".
-- "bedoeling" is "taken_vraag" als de gebruiker zijn taken of herinneringen wil zien. Geef dan niets anders.
+- "bedoeling" is "taken_vraag" ALLEEN als de gebruiker zijn open taken of herinneringen wil bekijken. Geef dan niets anders.
+- LET OP: als de gebruiker om hulp, advies, een tekst, een idee of een uitleg vraagt (ook al staat er "ik moet morgen ..." in de zin!), is dat GEEN taak maar "vraag" (of "moeilijk")!
 "herinner me vrijdag om 9 uur aan de oudercontacten" -> {"bedoeling":"taken","acties":[{"soort":"nieuw","taak":"oudercontacten","wanneer":"vrijdag om 9 uur"}]}
 "ik moet nog de garage bellen en tegen maandag toetsen verbeteren" -> {"bedoeling":"taken","acties":[{"soort":"nieuw","taak":"garage bellen","wanneer":""},{"soort":"nieuw","taak":"toetsen verbeteren","wanneer":"tegen maandag"}]}
 "de garage is gebeld" -> {"bedoeling":"taken","acties":[{"soort":"klaar","taak":"garage bellen","wanneer":""}]}
 "herinner me er over 10 minuten opnieuw aan" -> {"bedoeling":"taken","acties":[{"soort":"verzetten","taak":"","wanneer":"over 10 minuten"}]}
 "welke taken staan nog open?" -> {"bedoeling":"taken_vraag"}
+"ik moet morgen een mail naar een klant sturen, help me met een korte tekst" -> "vraag" (geen taak!)
+"ik moet nieuwe schoenen kopen, wat raad je aan?" -> "vraag" (geen taak en geen boodschappenlijst!)
 Iets kopen of op de lijst zetten is geen taak maar "wijzigen", behalve als de gebruiker om een herinnering vraagt."""
 
 SYSTEEM_GEHEUGEN = """
@@ -2581,10 +2597,11 @@ def zelf_samenvatting_prompt():
         f"je draait lokaal op de telefoon van de gebruiker (model: {m['model']}, situatie: {m['situatie']}). "
         f"Je kunt: agenda & afspraken (ook afspraak-briefings op vraag), taken & herinneringen, avondafsluiting ('sluit mijn dag af' met verenigde tijdlijn en taken doorschuiven), situatie-modi (Auto/Werk/Thuis/Nacht met geleerd thuisritme), "
         f"boodschappenlijst, persoonlijk geheugen, budget, klantdossiers bundelen (alles over een klant/persoon), 'waar was ik mee bezig?'-hervatting, meervoudige opdrachten in één zin opsplitsen, "
-        f"documenten & foto's uitlezen/onthouden/koppelen aan klanten, over alle onthouden documenten heen zoeken of twee bestanden vergelijken (ook via het +-je tot 50 MB), "
+        f"documenten & foto's uitlezen/onthouden/koppelen aan klanten (ook via 'Delen naar Lara', het +-je tot 50 MB en lokale PC/Syncthing sync-mappen met alleen-lezen bescherming), automatisch deadlines, opzegtermijnen & actiepunten uit documenten halen, over alle onthouden documenten heen zoeken of twee bestanden vergelijken, "
         f"{hue_txt}, verslagen, lesinhoud, notities, logboek, dagboek, timers, rijtijd/navigatie starten, contactnummer klaarzetten om te bellen, WhatsApp/sms voorlezen, en op internet zoeken (staat nu {web}). "
         f"Wat je NIET kunt: zelf afbeeldingen genereren, e-mails of WhatsApp/sms versturen, zelf bellen zonder tik, andere apps bedienen (zoals Spotify of YouTube), andere domotica naast Hue schakelen of betalingen doen. "
-        f"Als de gebruiker vraagt of je iets kunt dat je niet kunt, zeg dat dan eerlijk en kort zonder het op internet op te zoeken."
+        f"Je hebt een ingebouwde handleiding die de gebruiker altijd kan opvragen ('handleiding' of 'hoe werkt ...'). "
+        f"Analyseer altijd eerst de echte vraag van de gebruiker; haal er nooit ongevraagd de agenda, taken of lijst bij. Als de gebruiker vraagt of je iets kunt dat je niet kunt, zeg dat dan eerlijk en kort zonder het op internet op te zoeken."
     )
 
 
@@ -2730,7 +2747,7 @@ def antwoord_zelf(tekst, modus="aurora"):
             f"- Agenda & afspraken ({m['agendas']} gekoppeld), afspraak-briefings, taken ({m['taken']} open), avondafsluiting ('sluit mijn dag af') en 'waar was ik mee bezig?'-hervatting.\n"
             f"- Situatie-modi (Auto, Werk, Thuis, Nacht) met geleerd thuisritme en spraakwissel ('situatie werk').\n"
             f"- Klantdossiers bundelen (alles over één klant), boodschappenlijst, geheugen ({m['geheugen']} feiten), budget, verslagen, lesinhoud, notities, logboek en dagboek.\n"
-            f"- Documenten & foto's uitlezen, onthouden, koppelen aan klanten, over alle documenten zoeken en twee bestanden vergelijken ({m['docs_totaal']} bekend, {m['docs_onthouden']} onthouden; ook via het +-je tot 50 MB).\n"
+            f"- Documenten & foto's uitlezen, onthouden, koppelen aan klanten, automatisch deadlines/opzegtermijnen/actiepunten herkennen, over alle documenten zoeken en bestanden vergelijken ({m['docs_totaal']} bekend, {m['docs_onthouden']} onthouden; via telefoonmappen, 'Delen naar Lara', het +-je tot 50 MB en PC/Syncthing sync-mappen).\n"
             f"- Smarthome: {hue_lijn}. Meervoudige opdrachten in één zin, timers, rijtijd/navigatie starten, nummer klaarzetten om te bellen en WhatsApp/sms voorlezen.\n"
             f"- Op internet zoeken: staat nu {'aan' if m['internet'] else 'uit'}.\n"
             f"Wat ik niet kan: zelf afbeeldingen genereren, e-mails/berichten versturen, zelf bellen zonder jouw tik of andere apps (zoals Spotify) bedienen."
@@ -2752,7 +2769,7 @@ def antwoord_zelf(tekst, modus="aurora"):
     if onderwerp == "documenten":
         status = f"Ik ken nu {m['docs_totaal']} bestanden (waarvan {m['docs_onthouden']} onthouden in mijn geheugen)." if m["docs_totaal"] else "Er is nog geen map gekoppeld, maar je kunt meteen bestanden sturen via het +-je in de chat."
         return (
-            f"Ja, ik kan PDF, Word, Excel, PowerPoint, ODT, CSV, tekstbestanden en foto's tot 50 MB lokaal uitlezen, samenvatten, doorvragen en onthouden (en via de app ook bewaren in je gekozen map). "
+            f"Ja, ik kan PDF, Word, Excel, PowerPoint, ODT, CSV, tekstbestanden en foto's tot 50 MB lokaal uitlezen, samenvatten, doorvragen, onthouden, koppelen aan klanten en automatisch deadlines, vervaldata, opzegtermijnen en actiepunten eruit halen (via je gekozen mappen, 'Delen naar Lara' vanuit WhatsApp/mail, het +-je in de chat of lokale PC/Syncthing sync-mappen met alleen-lezen bescherming voor facturen/contracten). "
             f"Bestanden zelf bewerken of nieuwe PDF's/Word-bestanden maken kan ik niet. {status}"
         )
     if onderwerp == "mail":
@@ -2854,6 +2871,439 @@ def antwoord_zelf(tekst, modus="aurora"):
     return (
         "Dat kan ik waarschijnlijk niet — ik houd het bij je agenda, taken, lijst, documenten/foto's, budget, geheugen, verslagen en opzoekwerk."
     )
+
+
+# --- Ingebouwde handleiding van Lara (lokaal doorzoekbaar, 0 ms) ---
+
+HANDLEIDING_HOOFDSTUKKEN = (
+    {
+        "id": "overzicht",
+        "categorie": "Basis",
+        "titel": "Wat Lara is en wat ze wel en niet kan",
+        "trefwoorden": ("overzicht", "basis", "mogelijkheden", "functies", "beperkingen", "grenzen", "start", "beginnen", "handleiding", "algemeen"),
+        "uitleg": (
+            "Ik draai volledig lokaal op je telefoon (OnePlus 10 Pro / Termux) met een lokaal AI-model. "
+            "Ik help je als persoonlijke assistent met gewone vragen, teksten, advies, ideeën én je eigen gegevens: agenda, taken, timers, boodschappenlijst, geheugen, klantdossiers, documenten & deadlines, verslagen, budget en lokale Philips Hue-verlichting. "
+            "Wat ik bewust niet doe: zelf mails of WhatsApp versturen, zelf bellen zonder jouw tik, andere apps besturen (zoals Spotify), betalingen doen of afbeeldingen genereren.\n"
+            "Vraag gerust: 'Wat kun je allemaal?' of 'Handleiding over [onderwerp]'."
+        ),
+        "live": lambda m: f"Actief model: {m['model']} · Situatie: {m['situatie']} · Uitgave: {m['uitgave']}.",
+    },
+    {
+        "id": "lara_barbara",
+        "categorie": "Basis",
+        "titel": "Lara (privé lokaal) en Barbara (online)",
+        "trefwoorden": ("lara", "aurora", "barbara", "verschil", "cloud", "lokaal", "offline", "online", "groq", "mistral", "prive", "privé", "modellen", "ollama"),
+        "uitleg": (
+            "Lara ben ik op je telefoon zelf: je agenda, taken, documenten, foto's, budget, geheugen en verslagen blijven altijd privé bij Lara. "
+            "Barbara is de optionele online zakelijke assistent (via Groq of Mistral) voor snelle algemene vragen, schrijven of vertalen — zij krijgt nooit je persoonlijke gegevens te zien.\n"
+            "Instellen: Instellingen → Online assistent / AI-model. In de Android-app kun je aparte stemmen en triggerwoorden kiezen per assistent (bv. 'hallo lara' en 'hallo barbara')."
+        ),
+        "live": lambda m: f"Lokaal model: {m['model']} · Online ({m['barbara']}): {m['cloud'] or 'niet gekoppeld'}.",
+    },
+    {
+        "id": "stem_trigger",
+        "categorie": "App & spraak",
+        "titel": "Triggerwoorden, spraak, hologram en thuisluisteraar",
+        "trefwoorden": ("trigger", "triggerwoord", "stem", "spraak", "voorlezen", "luisteren", "microfoon", "hologram", "gezicht", "beeld", "weergeven over andere apps", "overlay", "thuisluisteraar", "vosk"),
+        "uitleg": (
+            "De Android-app luistert lokaal (via Vosk, zonder cloud) naar je triggerwoorden (standaard 'hallo lara' en 'hallo barbara'). "
+            "Kies twee gewone woorden van minstens 6 letters zodat er geen valse starts zijn.\n"
+            "Instellen: Android-app → Instellingen → Stem / Triggerwoorden / In beeld (hologram). Voor het hologram en vanzelf openen boven andere apps is 'Weergeven over andere apps' nodig. In de auto blijft het hologram bewust uit beeld.\n"
+            "Voorbeeld: 'Stop' onderbreekt het voorlezen; 'Dag Lara' of 'Ophangen' beëindigt de luisterbeurt; 'Nieuw gesprek' start met een schone lei."
+        ),
+        "live": None,
+    },
+    {
+        "id": "situatie",
+        "categorie": "Dagritme & modi",
+        "titel": "Situatie-modi (Auto, Werk, Thuis, Nacht) en thuisritme",
+        "trefwoorden": ("situatie", "situaties", "modus", "modi", "auto", "bluetooth", "werk", "thuis", "nacht", "ritme", "thuisritme", "kort praten", "meldingen", "locatie", "plaatsen"),
+        "uitleg": (
+            "Ik pas mijn praatstijl, hologram en meldingen aan op 4 situaties:\n"
+            "- Auto: extra kort zonder lange lijstjes, hologram uit, alleen dringende meldingen. Schakelt automatisch zodra je gekozen auto-bluetooth verbindt (Android-app → Instellingen → Auto).\n"
+            "- Werk: zakelijk en direct, subtiel hologram, werk- en agendameldingen aan.\n"
+            "- Thuis: normale stijl, volledig hologram, avondafsluiting beschikbaar.\n"
+            "- Nacht: heel kort en rustig, hologram uit, alleen dringende meldingen.\n"
+            "Op basis van je bekende plaatsen leer ik wanneer je meestal thuiskomt: ben je nog op werk of onderweg, dan blijf ik in dag-modus tot je echt thuis bent.\n"
+            "Instellen: Instellingen → Situatie-modus. Spraak: 'Situatie werk', 'Situatie thuis', 'Situatie auto', 'Situatie nacht' of 'Situatie automatisch'."
+        ),
+        "live": lambda m: f"Nu actief: {m['situatie']} ({'automatisch' if m['situatie_auto'] else 'handmatig'}).",
+    },
+    {
+        "id": "avondafsluiting",
+        "categorie": "Dagritme & modi",
+        "titel": "Avondafsluiting en verenigde tijdlijn",
+        "trefwoorden": ("avondafsluiting", "sluit mijn dag af", "dag afsluiten", "tijdlijn", "overzicht", "doorschuiven", "morgen", "ochtendbriefing", "einde van de dag"),
+        "uitleg": (
+            "Met één zin bundel ik je hele dag op een verenigde tijdlijn: afgeronde en nog open taken, gewerkte uren, logboek/verslagen, eventuele openstaande Hue-lampen en je eerste afspraken van morgen.\n"
+            "Daarna vraag ik of ik je open taken van vandaag naar morgen moet doorschuiven (antwoord met 'ja' of 'nee'; je kunt het altijd ongedaan maken).\n"
+            "Spraak: 'Sluit mijn dag af', 'Avondafsluiting', 'Dagoverzicht' of 'Ochtendbriefing'."
+        ),
+        "live": lambda m: f"Open taken nu: {m['taken']}" + (f" ({m['telaat']} te laat)." if m["telaat"] else "."),
+    },
+    {
+        "id": "agenda",
+        "categorie": "Agenda & taken",
+        "titel": "Agenda, afspraken, afspraak-briefing en op tijd vertrekken",
+        "trefwoorden": ("agenda", "afspraak", "afspraken", "kalender", "planning", "briefing", "afspraak-briefing", "voorbereiden", "vertrek", "rijtijd", "verkeer", "navigatie", "navigeer", "tomtom", "vakantie"),
+        "uitleg": (
+            "Ik lees je gekoppelde agenda's, plan/verplaats/schrap afspraken (na jouw 'ja'), verberg vakanties en bereken op tijd vertrekken.\n"
+            "Afspraak-briefing: vraag voor een meeting om een briefing en ik bundel vertrektijd, eerdere notities/verslagen én gekoppelde documenten over die klant/persoon.\n"
+            "Instellen: Instellingen → Agenda en vertrekken, en in de Android-app → Instellingen → Afspraken / Op tijd vertrekken.\n"
+            "Spraak: 'Wat staat er morgen in mijn agenda?', 'Nieuwe afspraak', 'Bereid mijn volgende afspraak voor', 'Briefing voor mijn afspraak met Jan', 'Navigeer naar ...'."
+        ),
+        "live": lambda m: f"Gekoppelde agenda's: {m['agendas']} · Vertrekwaarschuwing: {'aan' if m['vertrek'] else 'uit'}.",
+    },
+    {
+        "id": "taken",
+        "categorie": "Agenda & taken",
+        "titel": "Taken, herinneringen en timers",
+        "trefwoorden": ("taak", "taken", "herinnering", "herinneringen", "timer", "timers", "wekker", "uitstel", "afvinken", "verzetten"),
+        "uitleg": (
+            "Ik onthoud losse taken, deadlines met datum/uur, herhalende herinneringen en timers op je telefoon.\n"
+            "Spraak: 'Herinner me vrijdag om 9 uur aan de offerte', 'Ik moet nog de garage bellen', 'De garage is gebeld', 'Verzet garage bellen naar maandag', 'Welke taken staan nog open?', 'Zet een timer van 10 minuten'."
+        ),
+        "live": lambda m: f"Open taken nu: {m['taken']}" + (f" ({m['telaat']} te laat)." if m["telaat"] else "."),
+    },
+    {
+        "id": "documenten",
+        "categorie": "Documenten & dossiers",
+        "titel": "Documenten en foto's lezen, onthouden, zoeken en vergelijken",
+        "trefwoorden": ("document", "documenten", "pdf", "word", "docx", "excel", "xlsx", "powerpoint", "pptx", "odt", "csv", "foto", "fotos", "foto's", "afbeelding", "ocr", "vergelijken", "vergelijk", "zoeken", "doorzoeken", "onthouden", "plusje", "upload"),
+        "uitleg": (
+            "Ik lees PDF, Word, Excel, PowerPoint, ODT, CSV, tekstbestanden en foto's (JPG/PNG/WebP) tot 50 MB volledig lokaal uit. "
+            "Bestanden kunnen binnenkomen via je gekozen mappen op de telefoon, via het +-je in de chat, via 'Delen naar Lara' of via PC/Syncthing sync-mappen.\n"
+            "Na het uitlezen onthoud ik een compacte samenvatting en kun je over ál je onthouden documenten heen zoeken zonder de bestandsnaam te kennen, of twee bestanden vergelijken.\n"
+            "Spraak: 'Lees offerte Jan', 'In welk bestand stond die garantietermijn?', 'Vergelijk offerte A en offerte B', 'Open mijn factuur van mei'."
+        ),
+        "live": lambda m: f"Bekende documenten: {m['docs_totaal']} (waarvan {m['docs_onthouden']} onthouden).",
+    },
+    {
+        "id": "deadlines",
+        "categorie": "Documenten & dossiers",
+        "titel": "Automatische deadlines, opzegtermijnen en actiepunten uit documenten",
+        "trefwoorden": ("deadline", "deadlines", "vervaldatum", "vervaldag", "opzegtermijn", "einddatum", "actiepunt", "actiepunten", "factuur", "contract", "betaaldatum"),
+        "uitleg": (
+            "Zodra ik een factuur, contract, brief, offerte of gedeeld bericht lees, haal ik er automatisch vervaldata, bedragen, opzegtermijnen en actiepunten uit en vraag ik: 'Zal ik dit in je taken zetten?'.\n"
+            "Antwoord gewoon met 'ja', 'alleen 1' (of '1 en 3') of 'nee' — of klik met één tik op Toevoegen/Negeren bij Instellingen → PC-sync & deadlines.\n"
+            "Spraak: 'Welke deadlines staan er in mijn documenten?' of 'Haal deadlines uit [bestandsnaam]'."
+        ),
+        "live": None,
+    },
+    {
+        "id": "delen",
+        "categorie": "Documenten & dossiers",
+        "titel": "Delen naar Lara (vanuit WhatsApp, mail, galerij en bestanden)",
+        "trefwoorden": ("delen", "delen naar lara", "share", "whatsapp", "mail", "gmail", "outlook", "galerij", "doorsturen", "bijlage"),
+        "uitleg": (
+            "In WhatsApp, Gmail, Outlook, Galerij of je bestandsbeheerder tik je op Delen en kies je 'Delen naar Lara'. "
+            "Dat werkt voor één of meerdere PDF's, Office-bestanden, foto's én losse geselecteerde tekst of mailtjes.\n"
+            "Lara leest het gedeelde bestand of bericht meteen lokaal in, vat het samen in je gesprek en herkent direct eventuele vervaldata of actiepunten.\n"
+            "In de Android-app kun je onder Instellingen → Documenten meerdere mappen toevoegen en ook één specifieke map weer verwijderen."
+        ),
+        "live": None,
+    },
+    {
+        "id": "sync_mappen",
+        "categorie": "Documenten & dossiers",
+        "titel": "PC/laptop-bestanden via Syncthing en alleen-lezen bescherming",
+        "trefwoorden": ("syncthing", "sync", "sync-map", "sync-mappen", "pc", "laptop", "rugzak", "spiegelen", "alleen-lezen", "alleen lezen", "read-only", "bescherm", "beschermen", "wijzigen"),
+        "uitleg": (
+            "Omdat je laptop vaak dicht in je rugzak zit, laat je Syncthing je gekozen laptopmappen lokaal spiegelen naar je OnePlus 10 Pro. Zodra je laptop weer internet heeft, loopt alles vanzelf gelijk.\n"
+            "Voor facturen en contracten zet je in Syncthing 'Receive Only' én in Lara het vinkje 'Alleen-lezen' aan: die bestanden worden automatisch beschermd en nooit aangepast.\n"
+            "Instellen: Instellingen → PC-sync (Syncthing) & deadlines → voeg het lokale Termux-pad toe (bv. ~/storage/shared/LaraSync/Facturen).\n"
+            "Spraak: 'Scan mijn sync-mappen', 'Markeer [bestand] als alleen-lezen'."
+        ),
+        "live": None,
+    },
+    {
+        "id": "klantdossier",
+        "categorie": "Documenten & dossiers",
+        "titel": "Klantdossiers en documenten koppelen aan een klant",
+        "trefwoorden": ("klant", "klanten", "dossier", "klantdossier", "persoon", "koppel", "koppelen", "alles over"),
+        "uitleg": (
+            "Met één vraag bundel ik alles over één klant of persoon: aankomende en eerdere afspraken, gewerkte uren, logboek/verslagen, geheugenfeiten en gekoppelde documenten.\n"
+            "Je kunt elk document aan een klant koppelen (in Instellingen of met spraak), en bij sync-mappen kun je zelfs een vaste klant per map instellen.\n"
+            "Spraak: 'Geef alles over Jan', 'Klantdossier Peeters', 'Koppel factuur 2026 aan Jan'."
+        ),
+        "live": None,
+    },
+    {
+        "id": "meervoudig",
+        "categorie": "Slim werken",
+        "titel": "Meervoudige opdrachten in één zin",
+        "trefwoorden": ("meervoudig", "meervoudige", "deelacties", "combineren", "meerdere opdrachten", "een zin", "één zin", "tegelijk"),
+        "uitleg": (
+            "Je kunt tot 4 concrete deelacties in één natuurlijke zin combineren — ik splits ze zelf op, herken verwijzingen zoals 'zijn offerte' en voer ze netjes na elkaar uit (met behoud van ongedaan maken).\n"
+            "Voorbeeld: 'Zet een taak voor de factuur van Jan, plan vrijdag om 10 uur een opvolging en open zijn offerte'."
+        ),
+        "live": None,
+    },
+    {
+        "id": "hue",
+        "categorie": "Smarthome",
+        "titel": "Philips Hue-verlichting (lokaal via LAN, zonder cloud)",
+        "trefwoorden": ("hue", "philips", "bridge", "lamp", "lampen", "verlichting", "licht", "lichten", "dimmen", "scene", "scène", "smarthome", "domotica", "shelly", "woonkamer", "keuken"),
+        "uitleg": (
+            "Ik praat rechtstreeks over je eigen thuisnetwerk met je Philips Hue Bridge (100% lokaal, geen cloud).\n"
+            "Instellen: Instellingen → Smarthome (Philips Hue) → klik op 'Zoek Hue Bridge' (of vul het lokale IP-adres in), druk op de fysieke knop op je Hue Bridge en klik op 'Koppel met Bridge'.\n"
+            "Spraak: 'Zet de woonkamer uit', 'Zet de keuken aan', 'Dim de living naar 40 procent', 'Zet scène ontspannen aan', 'Welke lampen staan er nog aan?'.\n"
+            "Let op: Shelly en andere domotica worden nog niet aangestuurd."
+        ),
+        "live": lambda m: f"Status Hue Bridge: {'gekoppeld' if m['hue_gekoppeld'] else 'nog niet gekoppeld'}.",
+    },
+    {
+        "id": "persoonlijkheid",
+        "categorie": "Instellingen",
+        "titel": "Persoonlijkheid per situatie (16 stijlen + eigen instructie)",
+        "trefwoorden": ("persoonlijkheid", "persoonlijkheden", "karakter", "stijl", "toon", "jarvis", "tars", "friday", "flirterig", "streng", "vlaams", "zakelijk", "aanspreken"),
+        "uitleg": (
+            "Je kiest apart een stijl voor 4 momenten: Babbelen, Taken & uitstel, Opzoekwerk en Documenten — keuze uit 16 stijlen (o.a. Vlot, Jarvis, TARS/Droog, Strenge planner, Vlaamse maat, Friday, Zen, Flirterig) plus een kort eigen stijlveld. "
+            "Barbara blijft bewust altijd zakelijk en kort.\n"
+            "Instellen: Instellingen → Persoonlijkheid. Vraag gerust: 'Welke persoonlijkheid heb je?'."
+        ),
+        "live": lambda m: f"Nu ingesteld: babbelen={m['persoonlijkheid']['babbelen']}, taken={m['persoonlijkheid']['taken']}, opzoeken={m['persoonlijkheid']['opzoeken']}, documenten={m['persoonlijkheid']['documenten']}.",
+    },
+    {
+        "id": "geheugen",
+        "categorie": "Slim werken",
+        "titel": "Persoonlijk geheugen, hervatten en ongedaan maken",
+        "trefwoorden": ("geheugen", "onthoud", "onthouden", "vergeet", "waar was ik", "hervat", "hervatten", "draad", "ongedaan", "terugdraaien", "fout"),
+        "uitleg": (
+            "Vertel blijvende feiten (klanten, voorkeuren, vaste uren, familie) met 'Onthoud dat ...'; ik gebruik ze lokaal wanneer ze relevant zijn. "
+            "Met 'Waar was ik mee bezig?' vat ik je lopende draad samen (recente taken, documenten, verslagen en uren). "
+            "Ging een actie fout? Zeg meteen 'Maak ongedaan' of 'Zet terug'.\n"
+            "Instellen/beheren: Instellingen → Wat ik over je weet."
+        ),
+        "live": lambda m: f"Onthouden feiten: {m['geheugen']}.",
+    },
+    {
+        "id": "boodschappen",
+        "categorie": "Dagelijks",
+        "titel": "Boodschappenlijst",
+        "trefwoorden": ("boodschappen", "boodschappenlijst", "lijst", "lijstje", "winkel", "afvinken", "product"),
+        "uitleg": (
+            "Zet producten op je lijst, vink af wat al in de kar ligt of verwijder ze weer.\n"
+            "Spraak: 'Zet 2 liter melk en brood op mijn lijst', 'Wat staat er op mijn lijst?', 'De thee heb ik al', 'Haal rijst van de lijst'."
+        ),
+        "live": None,
+    },
+    {
+        "id": "verslagen",
+        "categorie": "Werk & notities",
+        "titel": "Verslagen, notities, logboek, dagboek, uren en lesinhoud",
+        "trefwoorden": ("verslag", "verslagen", "notitie", "notities", "logboek", "dagboek", "uren", "gewerkte uren", "les", "lesinhoud", "schoolagenda"),
+        "uitleg": (
+            "Spreek na een afspraak of klus snel een verslag of notitie in, houd gewerkte uren per klant/project bij, schrijf in je privé-dagboek of maak een nette lesinhoud voor leerlingen/ouders.\n"
+            "Spraak: 'Nieuw verslag', 'Noteer 2 uur voor klant Jan', 'Hoeveel uren heb ik deze week gewerkt?', 'Open mijn dagboek', 'Nieuwe lesinhoud'."
+        ),
+        "live": None,
+    },
+    {
+        "id": "bellen_berichten",
+        "categorie": "App & spraak",
+        "titel": "Klanten bellen (klaarzetten) en WhatsApp/sms voorlezen",
+        "trefwoorden": ("bel", "bellen", "telefoonnummer", "contacten", "bericht", "berichten", "sms", "voorlezen", "whatsapp voorlezen"),
+        "uitleg": (
+            "Bellen: ik bel nooit zelf. Ik zoek het nummer in je contacten op de telefoon en zet het klaar op het belscherm; jij tikt zelf op bellen.\n"
+            "Berichten: de app kan binnengekomen WhatsApp-berichten en sms'en van de laatste dag lokaal voorlezen (ze verlaten je telefoon niet en ik stuur zelf niets terug).\n"
+            "Instellen: Android-app → Instellingen → Bellen naar klanten / Berichten."
+        ),
+        "live": None,
+    },
+    {
+        "id": "budget",
+        "categorie": "Financiën",
+        "titel": "Budget, uitgaven, inkomsten en kastickets",
+        "trefwoorden": ("budget", "uitgave", "uitgaven", "inkomsten", "spaarpot", "kasticket", "rekening", "geld", "euro"),
+        "uitleg": (
+            "Je budget, vaste kosten, uitgaven, inkomsten, spaarpotjes en kastickets worden volledig lokaal bijgehouden op je telefoon (ik heb geen bankkoppeling en doe geen betalingen).\n"
+            "Beheren: tab Budget in de web-UI of spraakcommando's zoals 'Hoeveel budget heb ik nog deze maand?'."
+        ),
+        "live": None,
+    },
+    {
+        "id": "privacy_backup",
+        "categorie": "Beheer",
+        "titel": "Privacy, Tailscale, backups en updates",
+        "trefwoorden": ("privacy", "beveiliging", "wachtwoord", "tailscale", "netwerk", "backup", "back-up", "terugzetten", "update", "updates", "bijwerken", "versie", "termux", "internet", "opzoeken"),
+        "uitleg": (
+            "Alles draait op je eigen netwerk of via Tailscale (nooit openbaar over http). Privéwoorden (zoals wachtwoorden/pincodes) worden nooit naar buiten gestuurd, ook niet als op internet zoeken aanstaat.\n"
+            "Backups: Instellingen → Backup maken / terugzetten (de web-UI herinnert ook aan wekelijkse backups).\n"
+            "Updates: server-updates lopen gesigneerd via starter.py (Instellingen → Bijwerken); app-updates via Android-app → Instellingen → Updates."
+        ),
+        "live": lambda m: f"Uitgave: {m['uitgave']} · Op internet zoeken: {'aan' if m['internet'] else 'uit'}.",
+    },
+)
+
+_HDL_STOPWOORDEN = {
+    "de", "het", "een", "en", "of", "van", "voor", "met", "in", "op", "aan", "bij", "over", "naar", "uit", "tot", "te",
+    "ik", "je", "jij", "jou", "jouw", "mij", "me", "mijn", "we", "wij", "ze", "zij", "het", "dit", "dat", "die", "deze",
+    "hoe", "waar", "wat", "welke", "waarom", "wanneer", "kan", "kun", "moet", "mag", "wil", "werkt", "werken", "stel",
+    "instellen", "zet", "zetten", "gebruik", "gebruiken", "vind", "vinden", "pas", "aanpassen", "leg", "uitleg", "help",
+    "lara", "aurora", "barbara", "assistent", "app", "even", "eens", "eigenlijk", "precies", "alsjeblieft", "graag",
+    "is", "zijn", "heb", "hebt", "heeft", "doe", "doet", "doen", "er", "hier", "daar", "zo", "nog", "ook", "niet", "wel",
+}
+_HDL_EXPLICIET = re.compile(
+    r"(?i)(?:\bhandleiding\b|\bgebruiksaanwijzing\b|\bhelp\s+(?:over|met|voor)\b|"
+    r"\b(?:toon|open|geef|lees|zoek\s+in)\s+(?:je|jouw|de)?\s*(?:handleiding|uitleg|instructies)\b)"
+)
+_HDL_OVERZICHT = re.compile(
+    r"(?i)^(?:(?:hallo|hey|hoi|lara|aurora|barbara)\b\W*)*"
+    r"(?:(?:toon|open|geef|lees)\s+(?:me\s+|mij\s+)?(?:je|jouw|de)\s+)?"
+    r"(?:handleiding|gebruiksaanwijzing|inhoudsopgave|overzicht\s+van\s+(?:je|de)\s+handleiding)\W*$"
+)
+_HDL_VRAAGVORM = re.compile(
+    r"(?i)^(?:(?:hallo|hey|hoi|zeg|lara|aurora|barbara)\b\W*)*"
+    r"(?:hoe\s+(?:werkt|werken|stel\s+ik|koppel\s+ik|gebruik\s+ik|voeg\s+ik|verwijder\s+ik|zet\s+ik|maak\s+ik|kan\s+ik|pas\s+ik|werkt\s+dat\s+met)|"
+    r"waar\s+(?:vind\s+ik|stel\s+ik|pas\s+ik|kan\s+ik|zet\s+ik|voeg\s+ik|koppel\s+ik|maak\s+ik|kies\s+ik|beheer\s+ik|staat|staan)|"
+    r"welke\s+(?:commando['’]?s|zinnen|opties|stijlen|modi|instellingen)\b|"
+    r"(?:leg\s+(?:me\s+|mij\s+|eens\s+|even\s+)?uit|uitleg\s+over|help\s+(?:me\s+|mij\s+)?(?:met|over)|vertel\s+(?:me\s+|mij\s+)?(?:meer\s+)?over)\b|"
+    r"waarom\s+(?:praat|zeg|toon|toont|schakel|schakelt|gebruik|gebruikt|doet|doe|werk|werkt)\s+(?:je|jij|lara|aurora|het|de)\b|"
+    r"wat\s+(?:is|betekent)\s+(?:het\s+verschil\s+tussen|alleen[- ]lezen|situatie[- ]modus|avondafsluiting|delen\s+naar\s+lara|klantdossier|sync[- ]?map\w*|aurora|barbara))"
+)
+_HDL_ACTIE_UITSLUIT = re.compile(
+    r"(?i)^(?:(?:hallo|hey|hoi|lara|aurora|barbara)\b\W*)*"
+    r"(?:zet|doe|dim|schakel|scan|plan|bel|navigeer|open|lees|stuur|verwijder|schrap|herinner|noteer|koppel)\s+(?!je\s+handleiding|de\s+handleiding|handleiding)"
+)
+_HDL_LARA_VERWIJZING = re.compile(
+    r"(?i)\b(?:lara|aurora|barbara|jou|jouw|je\s+(?:handleiding|instellingen|persoonlijkheid|geheugen|stem|hologram|situatie|sync|hue|agenda|taken|documenten)|"
+    r"de\s+app|instellingen|commando['’]?s|syncthing|sync[- ]?map\w*|delen\s+naar\s+lara|avondafsluiting|afspraak[- ]?briefing|klantdossier|"
+    r"situatie[- ]?mod\w*|thuisritme|hue\s+bridge|philips\s+hue|triggerwoord\w*|thuisluisteraar|alleen[- ]lezen|tailscale|termux|vosk|ollama)\b"
+)
+
+
+def _norm_hdl(tekst):
+    s = unicodedata.normalize("NFKD", str(tekst or "").casefold())
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    return re.sub(r"[^a-z0-9\s-]", " ", s)
+
+
+def zoek_handleiding(vraag, max_items=2):
+    """Zoekt deterministisch (0 ms) in de ingebouwde handleiding van Lara. Geeft lijst van (score, hoofdstuk)."""
+    norm = _norm_hdl(vraag)
+    woorden = [w for w in re.split(r"[\s-]+", norm) if len(w) >= 2 and w not in _HDL_STOPWOORDEN]
+    if not woorden:
+        return []
+    hits = []
+    for h in HANDLEIDING_HOOFDSTUKKEN:
+        score = 0
+        titel_n = _norm_hdl(h["titel"])
+        uitleg_n = _norm_hdl(h["uitleg"])
+        for kw in h["trefwoorden"]:
+            kw_n = _norm_hdl(kw).strip()
+            if not kw_n:
+                continue
+            if " " in kw_n:
+                if kw_n in norm:
+                    score += 8
+            else:
+                if re.search(rf"\b{re.escape(kw_n)}\b", norm):
+                    score += 5
+                elif any(len(w) >= 4 and (w.startswith(kw_n) or kw_n.startswith(w)) for w in woorden):
+                    score += 3
+        for w in woorden:
+            if len(w) >= 4 and re.search(rf"\b{re.escape(w)}", titel_n):
+                score += 2
+            elif len(w) >= 5 and w in uitleg_n:
+                score += 1
+        if score > 0:
+            hits.append((score, h))
+    hits.sort(key=lambda x: x[0], reverse=True)
+    if not hits:
+        return []
+    beste = hits[0][0]
+    uit = [hits[0]]
+    for sc, h in hits[1:max_items]:
+        if sc >= max(4, beste * 0.6):
+            uit.append((sc, h))
+    return uit
+
+
+def handleiding_overzicht():
+    """Compacte inhoudsopgave van Lara's ingebouwde handleiding."""
+    groepen = {}
+    for h in HANDLEIDING_HOOFDSTUKKEN:
+        groepen.setdefault(h["categorie"], []).append(h["titel"])
+    regels = ["Handleiding van Lara — vraag me gerust hoe iets werkt (bijv. 'Hoe werkt Philips Hue?' of 'Hoe stel ik sync-mappen in?'):"]
+    for cat, titels in groepen.items():
+        regels.append(f"- {cat}: " + " · ".join(titels))
+    return "\n".join(regels)
+
+
+def handleiding_past(tekst):
+    """True als de gebruiker een handleiding- of 'hoe werkt / waar stel ik in'-vraag over Lara stelt."""
+    t = tekst.strip()
+    if not t or len(t) > 200:
+        return False
+    if _HDL_OVERZICHT.fullmatch(t):
+        return True
+    if _HDL_ACTIE_UITSLUIT.match(t) and not _HDL_EXPLICIET.search(t):
+        return False
+    if _HDL_EXPLICIET.search(t):
+        return True
+    if not _HDL_VRAAGVORM.match(t):
+        return False
+    if vlugge_opdracht(t) or vraagt_opzoeken(t) is not None or weervraag_past(t):
+        return False
+    hits = zoek_handleiding(t, max_items=1)
+    if not hits:
+        return False
+    score = hits[0][0]
+    # Met expliciete Lara/app-verwijzing volstaat score >= 4; anders hoge drempel zodat algemene vragen vrij blijven.
+    if _HDL_LARA_VERWIJZING.search(t):
+        return score >= 4
+    return score >= 8
+
+
+def antwoord_handleiding(tekst, modus="aurora"):
+    """Beantwoordt vragen over Lara's werking rechtstreeks uit de ingebouwde handleiding + live status."""
+    t = tekst.strip()
+    if _HDL_OVERZICHT.fullmatch(t):
+        return handleiding_overzicht()
+    hits = zoek_handleiding(t, max_items=2)
+    if not hits:
+        return (
+            "Ik vind daar geen specifiek hoofdstuk over in mijn handleiding.\n\n"
+            + handleiding_overzicht()
+        )
+    m = mogelijkheden_nu()
+    blokken = []
+    for _, h in hits:
+        extra = ""
+        if callable(h.get("live")):
+            try:
+                extra = "\nStatus nu: " + h["live"](m)
+            except Exception:
+                extra = ""
+        blokken.append(f"{h['titel']}\n{h['uitleg']}{extra}")
+    return "\n\n".join(blokken) + (_zelf_toon_slot(modus) if len(blokken) == 1 else "")
+
+
+def toon_handleiding_api(zoek=""):
+    """Gegevens voor GET /api/handleiding (alle hoofdstukken of gefilterd op zoekterm)."""
+    m = mogelijkheden_nu()
+    if zoek and zoek.strip():
+        bron = [h for _, h in zoek_handleiding(zoek, max_items=8)]
+    else:
+        bron = list(HANDLEIDING_HOOFDSTUKKEN)
+    items = []
+    for h in bron:
+        status = ""
+        if callable(h.get("live")):
+            try:
+                status = h["live"](m)
+            except Exception:
+                status = ""
+        items.append({
+            "id": h["id"],
+            "categorie": h["categorie"],
+            "titel": h["titel"],
+            "uitleg": h["uitleg"],
+            "status": status,
+        })
+    return {"hoofdstukken": items, "totaal": len(HANDLEIDING_HOOFDSTUKKEN)}
 
 
 def systeem():
@@ -3214,6 +3664,29 @@ def vaste_instructies(mag_doorgeven, mag_opzoeken, feiten):
             + "\n\nHet geheugen nu, wat de gebruiker over zichzelf vertelde (\"ik\" is de gebruiker):\n" + feiten)
 
 
+_RAAKT_LIJST_OF_TAAK_RE = re.compile(
+    r"(?i)\b(?:lijst\w*|boodschappen\w*|winkel\w*|taak|taken|herinner\w*|afvink\w*|gekocht|in\s+huis|gedaan|"
+    r"afgewerkt|gebeld|betaald|klaar|verzet\w*|schrap\w*|verwijder\w*|eraf|erbij|erop|moet\s+nog|op\s+is|bijna\s+op)\b"
+)
+
+
+def _context_lijst_en_taken(tekst, geschiedenis):
+    """Voegt alleen boodschappenlijst/open taken toe als het gesprek daar echt aan raakt.
+    Voorkomt dat kleine lokale modellen (2B) bij gewone vragen door open taken of de lijst worden afgeleid."""
+    t_low = tekst.casefold()
+    vorige_t = " ".join(b["tekst"][:160] for b in geschiedenis[-2:]).casefold()
+    open_lijst = lees_taken()[:15]
+    raakt_taak_titel = any(
+        len(w) >= 4 and w in t_low
+        for taak in open_lijst
+        for w in re.findall(r"[a-zà-ÿ0-9]+", taak["titel"].casefold())
+    )
+    if _RAAKT_LIJST_OF_TAAK_RE.search(tekst) or _RAAKT_LIJST_OF_TAAK_RE.search(vorige_t) or raakt_taak_titel:
+        open_taken = "; ".join(t["titel"][:60] for t in open_lijst) or "geen"
+        return f"De lijst nu:\n{noem_lijst()}\nOpen taken: {open_taken}"
+    return "De gebruiker vroeg hier niet naar zijn boodschappenlijst, taken of agenda. Beantwoord puur zijn echte vraag als persoonlijke assistent en begin niet over lijst, taken of agenda."
+
+
 def lokale_vraag(mag_doorgeven, mag_opzoeken, tekst, geschiedenis):
     """De berichten voor het model op de telefoon.
 
@@ -3223,11 +3696,76 @@ def lokale_vraag(mag_doorgeven, mag_opzoeken, tekst, geschiedenis):
         # Hier kiest het model vooral wie antwoordt. Daarvoor volstaat het begin van de laatste berichten.
         geschiedenis = [{**b, "tekst": b["tekst"][:240]} for b in geschiedenis[-4:]]
     feiten = "\n".join(f"{f['id']}. {f['tekst']}" for f in kies_feiten(tekst)) or "nog leeg"
-    # Alleen de lokale AI krijgt de taken te zien, om te weten welke er afgewerkt is.
-    open_taken = "; ".join(t["titel"][:60] for t in lees_taken()[:15]) or "geen"
-    berichten = [{"role": "system", "content": f"{vaste_instructies(mag_doorgeven, mag_opzoeken, feiten)}\n\nDe lijst nu:\n{noem_lijst()}\nOpen taken: {open_taken}"}]
+    context_blok = _context_lijst_en_taken(tekst, geschiedenis)
+    berichten = [{"role": "system", "content": f"{vaste_instructies(mag_doorgeven, mag_opzoeken, feiten)}\n\n{context_blok}"}]
     berichten += [{"role": "user" if b["rol"] == "ik" else "assistant", "content": b["tekst"]} for b in geschiedenis]
     return berichten + [{"role": "user", "content": f"{noem_nu()}\n\nNieuwste vraag: {tekst}"}]
+
+
+_EXPLICIET_AGENDA = re.compile(
+    r"(?i)\b(?:agenda(?:'?s)?|afspra(?:ak|ken)|lesrooster|kalender|vergadering(?:en)?|inplannen|"
+    r"(?:wat|hoe)\s+(?:staat|ziet)\s+(?:er\s+)?(?:mijn\s+|de\s+)?(?:planning|dag|week|morgen|vandaag|overmorgen)|"
+    r"heb\s+ik\s+(?:vandaag|morgen|overmorgen|deze\s+week|volgende\s+week|maandag|dinsdag|woensdag|donderdag|vrijdag|zaterdag|zondag)\s+(?:iets|tijd|vrij|een|afspraken|les)|"
+    r"wanneer\s+(?:moet\s+ik|heb\s+ik|is\s+mijn))\b"
+)
+_EXPLICIET_TAAK = re.compile(
+    r"(?i)\b(?:herinner\s+(?:me|mij)|zet\s+(?:een\s+|deze\s+|dat\s+als\s+)?taak|maak\s+(?:een\s+)?taak|"
+    r"voeg\s+(?:een\s+)?taak\s+toe|nieuwe\s+taak|welke\s+taken|mijn\s+taken|open\s+taken|takenlijst|"
+    r"herinneringen|taak\s+(?:klaar|afvinken|verzetten|schrappen|verwijderen)|is\s+(?:gebeld|gedaan|betaald|afgewerkt|klaar)|"
+    r"ik\s+moet\s+nog\b)"
+)
+_ASSISTENT_HULPVRAAG = re.compile(
+    r"(?i)(?:^\W*(?:(?:hallo|hey|hoi|zeg|lara|aurora|barbara)\b\W*)*"
+    r"(?:(?:kun|kan|wil|zou)\s+(?:je|jij)\s+(?:me\s+|mij\s+|even\s+|eens\s+)?)?"
+    r"(?:help\s+(?:me|mij)|schrijf|stel\s+(?:een\s+)?(?:mail|e-?mail|bericht|tekst|brief|antwoord|reactie)|"
+    r"maak\s+(?:een\s+)?(?:tekst|mail|e-?mail|bericht|brief|voorstel|stappenplan|draaiboek|samenvatting|recept|menu|idee)|"
+    r"geef\s+(?:me\s+|mij\s+)?(?:tips|idee[eë]n|advies|suggesties|voorbeelden|een\s+uitleg)|"
+    r"leg\s+(?:me\s+|mij\s+|eens\s+|even\s+)?uit|vertaal|bedenk|verzin|brainstorm|"
+    r"wat\s+(?:vind\s+je|raad\s+je\s+aan|is\s+het\s+beste|zijn\s+goede|kan\s+ik\b.{0,40}?\b(?:doen|schrijven|antwoorden|zeggen|maken|koken|kiezen|proberen))|"
+    r"hoe\s+(?:pak\s+ik|schrijf\s+ik|formuleer\s+ik|beantwoord\s+ik|los\s+ik|plan\s+ik\s+(?:mijn\s+)?(?:project|verbouwing|werk|week)\s+(?:het\s+beste|slim|beter)))|"
+    r"\b(?:help\s+(?:me|mij)\s+(?:met|om|een|even)|wat\s+raad\s+je\s+aan|geef\s+(?:me\s+|mij\s+)?(?:tips|idee[eë]n|advies)|schrijf\s+(?:een\s+)?(?:mail|bericht|tekst|antwoord))\b)"
+)
+
+
+def _is_onterecht_agenda_of_taak(soort, tekst, vorige=()):
+    """Vangt valse agenda/taken-classificaties van kleine modellen op bij duidelijke assistent-hulpvragen."""
+    if soort not in ("agenda", "agenda_wijzigen", "taken", "taken_vraag"):
+        return False
+    # Korte vervolgzin ("en vrijdag?") na een echt agenda-antwoord blijft gewoon een agendavraag.
+    vorige_bron = next((b.get("bron", "") for b in reversed(vorige) if b.get("rol") == "assistent"), "")
+    if soort == "agenda" and vorige_bron == "agenda" and len(tekst.split()) <= 4:
+        return False
+    if soort in ("agenda", "agenda_wijzigen") and _EXPLICIET_AGENDA.search(tekst):
+        return False
+    if soort in ("taken", "taken_vraag") and _EXPLICIET_TAAK.search(tekst):
+        return False
+    return bool(_ASSISTENT_HULPVRAAG.search(tekst))
+
+
+def _antwoord_als_assistent(tekst, geschiedenis, modus="aurora"):
+    """Laat Lara als volwaardige persoonlijke assistent antwoorden in vloeiende tekst, zonder agenda/taken-ruis."""
+    if modus == "barbara" and (cloud := lees_cloud()) and not waarom_niet_cloud(cloud, tekst):
+        _, antw, bron, melding = vraag_barbara(cloud, tekst, geschiedenis)
+        return antw, bron, melding
+    feiten = "\n".join(f"- {f['tekst']}" for f in kies_feiten(tekst))
+    naam = lees_namen()["aurora"]
+    sys_prompt = (
+        f"Je bent {naam}, de persoonlijke assistent van de gebruiker. Je spreekt natuurlijk Nederlands (Vlaanderen). "
+        "Analyseer eerst zorgvuldig wat de gebruiker vraagt en geef een direct, concreet, behulpzaam antwoord (bv. advies, een kant-en-klare tekst/mail, uitleg of ideeën). "
+        "Haal er NIET ongevraagd de agenda, open taken of boodschappenlijst bij. Schrijf gewone leesbare tekst zonder JSON of LaTeX."
+        + stijl_prompt("babbelen")
+        + zelf_samenvatting_prompt()
+        + (f"\n\nRelevant geheugen over de gebruiker:\n{feiten}" if feiten else "")
+    )
+    berichten = [{"role": "system", "content": sys_prompt}]
+    berichten += [{"role": "user" if b["rol"] == "ik" else "assistant", "content": b["tekst"]} for b in geschiedenis[-6:]]
+    berichten.append({"role": "user", "content": tekst})
+    antw = lees_ollama({
+        "model": gekozen_model() if gekozen_model() not in DENKMODELLEN else MODEL,
+        "messages": berichten,
+        "options": {"temperature": 0.35, "num_ctx": 6144, "num_predict": 800},
+    }).strip()
+    return antw or "Zeg gerust iets specifieker waar ik je mee kan helpen.", "lokaal", ""
 
 
 def vraag_ollama(model, tekst, geschiedenis, mag_doorgeven, mag_opzoeken=False):
@@ -3415,14 +3953,14 @@ def waarom_niet_cloud(cloud, tekst):
     return ""
 
 
-# --- Aurora en Barbara ---
-# Aurora is de privémodus: alles over je agenda, taken, lijst, geheugen en verslagen, op de telefoon zelf.
+# --- Lara (privé) en Barbara (online) ---
+# Lara is de privémodus (interne sleutel 'aurora' voor compatibiliteit): alles over je agenda, taken, lijst, geheugen en verslagen, op de telefoon zelf.
 # Barbara is de gespreksmodus: gewone vragen, bij een online model. Barbara ziet alleen je vraag en wat jullie
-# zelf eerder bespraken. Gaat je vraag over je eigen gegevens, dan voert Aurora ze uit en antwoordt Aurora.
-# Staat "Opzoeken op internet" aan, dan zoekt Aurora gewone vragen zelf op internet en vat ze het antwoord lokaal op de
+# zelf eerder bespraken. Gaat je vraag over je eigen gegevens, dan voert Lara ze uit en antwoordt Lara.
+# Staat "Opzoeken op internet" aan, dan zoekt Lara gewone vragen zelf op internet en vat ze het antwoord lokaal op de
 # telefoon samen, zonder eerst aan Barbara te vragen. Staat opzoeken uit, dan gaat een gewone vraag pas naar Barbara na een ja.
 
-MODUSSEN = {"aurora": "Aurora", "barbara": "Barbara"}  # met de standaardnaam; aan te passen bij Instellingen
+MODUSSEN = {"aurora": "Lara", "barbara": "Barbara"}  # sleutel 'aurora' blijft voor compatibiliteit; aan te passen bij Instellingen
 BARBARA_WACHT = timedelta(minutes=15)  # zo lang geldt je ja op "zal ik dit aan Barbara vragen?"
 wacht_barbara = {}  # per gesprek: de vraag die op je ja wacht
 GROET = r"(?:hallo|hallo daar|hey|hé|hoi|hi|dag|ok[eé]?|goeie ?morgen|goede ?morgen|goeie ?middag|goede ?middag|goeien ?avond|goeden ?avond)"
@@ -3458,7 +3996,7 @@ def deze_modus():
 
 
 def klank(woord):
-    """Hoe een naam ongeveer klinkt, want de spraakherkenning schrijft ook "Orora" of "Barbera"."""
+    """Hoe een naam ongeveer klinkt, want de spraakherkenning schrijft ook "Laara" of "Barbera"."""
     w = unicodedata.normalize("NFKD", woord.casefold())
     w = re.sub(r"[^a-z]", "", w)
     return re.sub(r"(.)\1", r"\1", w.replace("au", "o").replace("ou", "o").replace("oo", "o"))
@@ -3481,13 +4019,13 @@ NIET_BARBARA = re.compile(rf"(?i)\W*{_NIET}\b(?:\W+(?:{_NIET}|hoor|maar|dank je|
 
 
 def open_gesprek():
-    """Wacht Aurora op een antwoord voor een verslag, afspraak, timer of uren? Dan horen losse woorden daarbij."""
+    """Wacht Lara op een antwoord voor een verslag, afspraak, timer of uren? Dan horen losse woorden daarbij."""
     gesprek = dit_gesprek()
     return "verslag" if verslag_verwacht() else "vraag" if gesprek in afspraak_bezig or gesprek in hulp_bezig else ""
 
 
 def aangesproken(tekst):
-    """Tegen wie je het hebt, en de rest van de zin. "Hallo Aurora, wat staat er morgen?" wordt ("aurora", "wat staat er morgen?")."""
+    """Tegen wie je het hebt, en de rest van de zin. "Hallo Lara, wat staat er morgen?" wordt ("aurora", "wat staat er morgen?")."""
     open_vraag = open_gesprek()
     if g := re.match(rf"(?i)\W*(?P<groet>{GROET}\b[\s,.!]*)?(?P<naam>[^\W\d_][\w'’-]*)(?P<na>[\s,.:;!?-]*)", tekst):
         rest = tekst[g.end():]
@@ -3578,7 +4116,7 @@ VRAAGT_BEGIN = re.compile(r"(?i)^\W*(?:(?:en|zeg)\s+)*(?:weet (?:je|jij)|vertel(
 
 
 def zoekt_zelf(tekst):
-    """Mag Aurora deze vraag meteen zelf op internet zoeken? Niet als er iets van jezelf in kan staan."""
+    """Mag Lara deze vraag meteen zelf op internet zoeken? Niet als er iets van jezelf in kan staan."""
     if not internet_aan() or is_prive(lees_cloud() or {}, tekst):
         return False
     return not raakt_eigen(tekst) or bool(WEERVRAAG.search(tekst)) and not re.search(r"(?i)\b(?:mijn|onze|klant\w*|afspra\w+|taak|taken)\b", tekst)
@@ -3590,11 +4128,11 @@ def is_weetvraag(tekst):
 
 
 class NaarBarbara(Exception):
-    """Aurora kreeg een gewone vraag. Die gaat pas naar Barbara na een ja."""
+    """Lara kreeg een gewone vraag. Die gaat pas naar Barbara na een ja."""
 
 
 def vraag_eerst(tekst, soort="gewoon", zoek="", aangevuld=False):
-    """Onthoudt de vraag en geeft de zin waarmee Aurora toestemming vraagt."""
+    """Onthoudt de vraag en geeft de zin waarmee Lara toestemming vraagt."""
     wacht_barbara[dit_gesprek()] = {"tijd": datetime.now(), "tekst": tekst, "soort": soort, "zoek": zoek}
     if not lees_cloud():
         return "Daarvoor moet ik op internet zoeken. Zal ik dat doen" + (f": “{tekst.rstrip(' ?.!')}”?" if aangevuld else "?")
@@ -3626,7 +4164,7 @@ def barbara_in_gesprek(tekst):
             bewaar_bericht(rol, antwoord, bron, melding, spoor, bronnen, "barbara")
         else:
             barbara_kreeg[dit_gesprek()] = w["tekst"]
-            uit = vraag_barbara(lees_cloud(), w["tekst"], [])  # alleen die ene vraag, niets uit het gesprek met Aurora
+            uit = vraag_barbara(lees_cloud(), w["tekst"], [])  # alleen die ene vraag, niets uit het gesprek met Lara
             controleer_stop(vast=True)
             toon_antwoord(*uit, w["tekst"], bewaar_bericht)
     except AIFout as fout:
@@ -3702,20 +4240,20 @@ def vraag_barbara(cloud, tekst, geschiedenis):
 
 
 # --- De wegwijzer ---
-# Barbara moet weten welke vragen voor Aurora zijn. Het model op de telefoon heeft daar lang voor nodig. Staat de
-# wegwijzer aan, dan kiest een klein model bij Groq. Een vraag aan Aurora komt hier nooit. Het krijgt alleen de vraag zelf en je vorige vraag te zien. Wat in je agenda,
+# Barbara moet weten welke vragen voor Lara zijn. Het model op de telefoon heeft daar lang voor nodig. Staat de
+# wegwijzer aan, dan kiest een klein model bij Groq. Een vraag aan Lara komt hier nooit. Het krijgt alleen de vraag zelf en je vorige vraag te zien. Wat in je agenda,
 # taken, lijst, geheugen en verslagen staat, gaat niet mee. Wat het voorstelt, controleert en doet de telefoon.
 
 SYSTEEM_WEGWIJZER = """Je sorteert zinnen voor een Nederlandstalige assistent (Vlaanderen). Je antwoordt nooit op de vraag zelf. Kies "bedoeling":
-- "lijst": iets op de boodschappenlijst zetten, eraf halen of afvinken. Een actie per product: "soort" is "toevoegen", "verwijderen" of "afvinken" (al gekocht of al in huis), "naam" is het product zonder hoeveelheid, "extra" is de hoeveelheid of "".
-- "taken": een taak of herinnering maken, afwerken, verzetten of schrappen. "soort" is "nieuw", "klaar", "verzetten" of "verwijderen", "naam" is wat er moet gebeuren zonder tijdstip, "extra" is de woorden over dag, uur en herhaling, letterlijk, of "". Ook "onthoud dat ik morgen de bakker moet bellen" is een taak.
-- "taken_vraag": de eigen taken of herinneringen willen zien.
-- "agenda": elke vraag over de eigen afspraken, planning, lessen of vrije tijd. "zoek" is het ene woord waarnaar gezocht wordt, zoals een naam, of "".
-- "agenda_wijzigen": een afspraak in de agenda zetten, verplaatsen of schrappen.
+- "lijst": ALLEEN als de gebruiker expliciet iets op de boodschappenlijst wil zetten, eraf halen of afvinken. Een actie per product: "soort" is "toevoegen", "verwijderen" of "afvinken" (al gekocht of al in huis), "naam" is het product zonder hoeveelheid, "extra" is de hoeveelheid of "".
+- "taken": ALLEEN als de gebruiker expliciet een taak of herinnering wil maken, afwerken, verzetten of schrappen. "soort" is "nieuw", "klaar", "verzetten" of "verwijderen", "naam" is wat er moet gebeuren zonder tijdstip, "extra" is de woorden over dag, uur en herhaling, letterlijk, of "". Ook "onthoud dat ik morgen de bakker moet bellen" is een taak.
+- "taken_vraag": ALLEEN als de gebruiker zijn eigen taken of herinneringen wil zien.
+- "agenda": ALLEEN een vraag over de eigen agenda, afspraken, lesrooster of wanneer hij vrij is. "zoek" is het ene woord waarnaar gezocht wordt, zoals een naam, of "".
+- "agenda_wijzigen": ALLEEN een concrete afspraak in de agenda zetten, verplaatsen of schrappen.
 - "onthouden": iets blijvends over zichzelf vertellen, laten onthouden, verbeteren of vergeten. "soort" is "nieuw", "aanpassen" of "vergeten", "naam" is het feit in een korte ik-zin met de woorden van de gebruiker, "extra" is "".
-- "eigen": een vraag over zichzelf, zijn familie, klanten of lijst, waarvan het antwoord in zijn eigen gegevens kan staan. Ook bij twijfel.
+- "eigen": een vraag over zichzelf, zijn familie, klanten of lijst, waarvan het antwoord in zijn eigen gegevens kan staan.
 - "opzoeken": het antwoord verandert vaak, zoals weer, nieuws, openingsuren, prijzen, uitslagen. "zoek" is een korte zoekvraag met de woorden van de gebruiker.
-- "algemeen": al de rest, zoals uitleg, kennis, rekenen, teksten schrijven, recepten, ingrediënten voor een gerecht op de lijst zetten, een groet.
+- "algemeen": al de rest, zoals uitleg, kennis, advies, tips, brainstormen, rekenen, teksten/mails schrijven, hulp bij werk of planningstips, recepten, ingrediënten voor een gerecht op de lijst zetten, een groet.
 Velden die niet passen zijn "" of [].
 "de thee heb ik al" -> lijst, afvinken, thee
 "de garage is gebeld" -> taken, klaar, garage bellen
@@ -3723,6 +4261,8 @@ Velden die niet passen zijn "" of [].
 "onthoud dat ik op dinsdag om 9 uur training heb" -> onthouden, nieuw, Ik heb op dinsdag om 9 uur training
 "hoe heet mijn zoon?" -> eigen
 "wanneer moet ik naar de tandarts?" -> agenda, zoek tandarts
+"ik moet morgen een mail sturen, help me met een korte tekst" -> algemeen
+"geef me tips om mijn week beter te plannen" -> algemeen
 "zet alles voor lasagne op mijn lijst" -> algemeen"""
 WEGWIJZER_SOORTEN = {"lijst": SOORTEN, "taken": TAAK_SOORTEN, "onthouden": FEIT_SOORTEN}
 WEGWIJZER_VORM = {
@@ -3755,7 +4295,7 @@ def vraag_wegwijzer(tekst, geschiedenis, opzoeken):
     cloud = wegwijzer()
     if not cloud or waarom_niet_cloud(cloud, tekst):
         return None
-    # Je vorige zin helpt bij "en vrijdag?". Wat je aan Aurora zei, wat over je eigen gegevens ging of wat je dicteerde, gaat niet mee.
+    # Je vorige zin helpt bij "en vrijdag?". Wat je aan Lara zei, wat over je eigen gegevens ging of wat je dicteerde, gaat niet mee.
     vorige = next((b["tekst"][:200] for b in reversed(geschiedenis) if b["rol"] == "ik" and b["wie"] != "aurora"), "")
     if (is_prive(cloud, vorige) or raakt_eigen(vorige) or next((b["bron"] for b in reversed(geschiedenis) if b["rol"] == "assistent"), "") == "verslag" or dit_gesprek() in afspraak_bezig
             or next((b["wie"] for b in reversed(geschiedenis) if b["rol"] == "ik"), "") == "aurora"):
@@ -3804,7 +4344,7 @@ EIGEN_AGENDA = r"\bmijn (agenda|planning|afspraken|lesrooster|taken|herinneringe
 
 
 def vraag_ai(tekst, geschiedenis, modus="barbara"):
-    """Laat Aurora of Barbara antwoorden. Geeft (acties, antwoord, bron, melding).
+    """Laat Lara of Barbara antwoorden. Geeft (acties, antwoord, bron, melding).
 
     "aurora": alleen het model op de telefoon. Is het een gewone vraag, dan komt er NaarBarbara.
     "barbara": gewone vragen online. Gaat het over je eigen gegevens, dan doet de telefoon het, en ook bij twijfel kijkt die eerst.
@@ -3872,7 +4412,7 @@ def toon_uitslagen(uitslagen):
 def verwerk_bericht(tekst, modus="barbara", gesprek=HOME, nummer="", spraak=None):
     """Beantwoordt een bericht in dit gesprek. Geeft het antwoord zoals het bewaard is.
 
-    Spreek je Aurora of Barbara met de naam aan, dan gaat dat voor op 'modus'."""
+    Spreek je Lara of Barbara met de naam aan, dan gaat dat voor op 'modus'."""
     global uitwijk, bezig_in
     lopend.gesprek, lopend.opdrachten = gesprek, []
     naar, rest = aangesproken(tekst)
@@ -3882,7 +4422,7 @@ def verwerk_bericht(tekst, modus="barbara", gesprek=HOME, nummer="", spraak=None
     if naar and not eenmalig:
         lopend.volgende = naar
     if eenmalig and naar == "barbara" and not rest and not lees_wacht_barbara() and lees_cloud():
-        # Aurora zocht het net zelf op, en je wilt het toch van Barbara horen.
+        # Lara zocht het net zelf op, en je wilt het toch van Barbara horen.
         vorige = lees_berichten(4)
         i = next((i for i in reversed(range(1, len(vorige))) if vorige[i]["rol"] in ("assistent", "fout")), 0)
         if i and vorige[i]["wie"] == "aurora" and (vorige[i]["bron"] == "internet" or vorige[i]["rol"] == "fout") and vorige[i - 1]["rol"] == "ik" and vers_antwoord(vorige[i]):
@@ -3954,10 +4494,10 @@ def herschrijf(vorige, tekst):
 
 
 # --- Vervolgberichten ---
-# Het model leest elke zin als een nieuwe opdracht. Daarom zoeken we eerst uit of je antwoordt op wat Aurora net vroeg.
+# Het model leest elke zin als een nieuwe opdracht. Daarom zoeken we eerst uit of je antwoordt op wat Lara net vroeg.
 # Wat we zelf vroegen, handelen we meteen af. De rest vult het model op de telefoon aan tot een volledige zin.
 
-VERVOLG_WACHT = timedelta(minutes=15)  # daarna is een vraag van Aurora vergeten
+VERVOLG_WACHT = timedelta(minutes=15)  # daarna is een vraag van Lara vergeten
 barbara_kreeg = {}  # per gesprek: de vraag die met jouw ja naar Barbara ging
 wacht_keuze = {}  # per gesprek: een opdracht waarvoor je nog een taak of product moet kiezen
 VERWIJSWOORD = re.compile(r"(?i)\b(?:hier(?:aan|van|over|mee)|hier(?=\b.*\baan\b)|die|deze|dat|dit|hem|daar(?:van|over|aan|mee)?|ervan|erover|eraan)\b")
@@ -4000,7 +4540,7 @@ def vers_antwoord(antwoord):
 
 
 # "Nee" betekent dat je haar verbetert. "Stop" betekent alleen: zwijg en luister.
-STOP_ZIN = re.compile(r"(?i)\W*(?:(?:ja|ok[eé]?|nee|neen)\W+)?(?:stop|stoppen|zwijg|stil|wacht)(?:\W+(?:stop|maar|eens|even|nu|aurora|barbara))*\W*")
+STOP_ZIN = re.compile(r"(?i)\W*(?:(?:ja|ok[eé]?|nee|neen)\W+)?(?:stop|stoppen|zwijg|stil|wacht)(?:\W+(?:stop|maar|eens|even|nu|lara|aurora|barbara))*\W*")
 STOP_VOORAF = re.compile(r"(?i)^\W*(?:(?:stop|wacht)\b\W*)+(?=(?:nee|neen|niet|ik bedoel\w*|fout|verkeerd)\b)")
 NEE_VOORAF = re.compile(r"(?i)^\W*(?:(?:nee|neen|fout|verkeerd|mis)\b\W*)+(?=\w)")
 NIET_MAAR = re.compile(r"(?i)^\W*(?:(?:niet|geen)\b.+\bmaar\b.+|maak (?:er|daar)\b.+\bvan\W*|doe (?:er )?(?:toch )?(?:liever|beter)\b.+)")
@@ -4355,6 +4895,9 @@ def _verwerk_bericht(tekst, modus):
     if NAAM_VRAAG.fullmatch(tekst):
         bewaar_bericht("assistent", stel_je_voor(modus), "lokaal", wie=modus)
         return
+    if handleiding_past(tekst):
+        bewaar_bericht("assistent", antwoord_handleiding(tekst, modus), "lokaal", wie=modus)
+        return
     if zelf_past(tekst):
         bewaar_bericht("assistent", antwoord_zelf(tekst, modus), "lokaal", wie=modus)
         return
@@ -4411,7 +4954,7 @@ def _verwerk_bericht(tekst, modus):
             controleer_stop()
             if callable(vervolg):  # het antwoord ligt al vast
                 return vervolg()
-            # De zin kan nu iets uit je eigen gegevens bevatten: Aurora leest ze, en vraagt het voor er iets naar buiten gaat.
+            # De zin kan nu iets uit je eigen gegevens bevatten: Lara leest ze, en vraagt het voor er iets naar buiten gaat.
             vraag, begrepen, modus = vervolg, f'begrepen als "{vervolg}"', "aurora"
         _beantwoord(vraag, modus, vorige, terug, begrepen)
     except Gestopt:
@@ -4440,7 +4983,7 @@ def toon_antwoord(acties, antwoord, bron, melding, tekst, bewaar):
     """Voert uit wat het model voorstelt, of toont zijn antwoord."""
     if not acties:
         return bewaar("assistent", antwoord or "Daar heb ik geen antwoord op.", bron, melding)
-    # Toon wat er echt gebeurd is, niet wat de AI beweert. De lijst zelf blijft bij Aurora.
+    # Toon wat er echt gebeurd is, niet wat de AI beweert. De lijst zelf blijft bij Lara.
     uitslagen, spoor = met_spoor(lambda: [voer_ai_actie_uit(actie, tekst) for actie in acties])
     onthoud_keuze("product", acties, uitslagen, tekst)
     if bron == "cloud":
@@ -4456,7 +4999,7 @@ def _beantwoord(tekst, modus, vorige, terug, begrepen):
         bewaar_bericht(rol, "\n".join(filter(None, [terug, antwoord])), bron, ", ".join(filter(None, [begrepen, melding])), spoor, bronnen, wie)
 
     def zoek_op(vraag, zoek, gevraagd=False):
-        # Aurora heeft zelf internettoegang: zoek meteen zelf en vat lokaal samen.
+        # Lara heeft zelf internettoegang: zoek meteen zelf en vat lokaal samen.
         # zoek_antwoord() weigert zelf nog privéwoorden en meldt het als internet uit staat.
         bewaar(*_met_stop(zoek_antwoord, vraag, zoek, modus, gevraagd), wie=modus)
 
@@ -4507,6 +5050,14 @@ def _beantwoord(tekst, modus, vorige, terug, begrepen):
             if actief_doc and not weervraag_past(tekst):
                 return bewaar_doc_keuze(actief_doc)
             zoek_op(tekst, maak_zoekvraag(vraag.zoek, tekst, geschiedenis))
+            return
+        if _is_onterecht_agenda_of_taak(vraag.soort, tekst, vorige):
+            try:
+                antw_h, bron_h, meld_h = _antwoord_als_assistent(tekst, geschiedenis, modus)
+                controleer_stop(vast=True)
+                bewaar("assistent", antw_h, bron_h, meld_h, wie=modus)
+            except AIFout as fout:
+                bewaar("fout", str(fout))
             return
         controleer_stop(vast=True)
         if vraag.soort == "agenda_wijzigen":
@@ -5335,7 +5886,7 @@ def ontleed_web(inhoud, aantal):
 
 def vat_samen(vraag, stukjes, modus="barbara", plaats="", eigen_mening=False):
     """Laat Groq de stukjes samenvatten, of anders het model op de telefoon. Geeft (antwoord, nummers van de bronnen, wie).
-    Zocht Aurora, dan blijft het altijd op de telefoon."""
+    Zocht Lara, dan blijft het altijd op de telefoon."""
     if modus == "aurora":
         stukjes = stukjes[:WEB_AURORA]
     nu, per = datetime.now(), (MAX_WEBTEKST_AURORA if modus == "aurora" else MAX_WEBTEKST) // len(stukjes)
@@ -5975,15 +6526,15 @@ def app_kijkt(gegevens):
     welke waarschuwing eraan komt en over hoeveel seconden ze opnieuw moet kijken."""
     global app_gezien, app_recht
     uit = {"aan": False, "locatie_nodig": False, "volgende": 6 * 3600, "melding": None, "gepland": None}
+    nu = datetime.now()
+    if "auto" in gegevens and not _thuistoestel(gegevens, nu):
+        zet_instelling("situatie_auto_signaal", nu.isoformat(timespec="seconds") if gegevens.get("auto") else "")
     if not vertrek_aan() and not plaatsen_aan():
         return uit
-    nu = datetime.now()
     if _thuistoestel(gegevens, nu):
         return {**uit, "aan": True, "volgende": 3600}
     app_gezien = nu
     app_recht = str(gegevens.get("recht") or app_recht)[:10]
-    if "auto" in gegevens:
-        zet_instelling("situatie_auto_signaal", nu.isoformat(timespec="seconds") if gegevens.get("auto") else "")
     if gegevens.get("lat") is not None:
         tijd = datetime.fromisoformat(str(gegevens["tijd"]).replace("Z", "+00:00"))
         tijd = tijd.astimezone().replace(tzinfo=None) if tijd.tzinfo else tijd
@@ -6598,12 +7149,12 @@ def commando_in_gesprek(tekst, modus):
     # Tijdens het inspreken van een verslag of een afspraak is een zin gewoon een antwoord.
     g = dit_gesprek()
     bezig = g in afspraak_bezig or g in wacht_verslag
-    if not bezig and avond_vervolg_in_gesprek(tekst):
+    if not bezig and (avond_vervolg_in_gesprek(tekst) or doc_acties_vervolg_in_gesprek(tekst)):
         return True
     if not bezig and (commando := zoek_commando(tekst)):
         voer_commando_uit(tekst, commando, modus)
         return True
-    if not bezig and not any(g in kaart for kaart in (hulp_bezig, wacht_keuze, overleg_bezig, DOC_KIES_BRON, DOC_RECENT, wacht_barbara, avond_wacht)):
+    if not bezig and not any(g in kaart for kaart in (hulp_bezig, wacht_keuze, overleg_bezig, DOC_KIES_BRON, DOC_RECENT, wacht_barbara, avond_wacht, doc_acties_wacht)):
         if delen := splits_meervoudig(tekst):
             voer_meervoudig_uit(tekst, delen, modus)
             return True
@@ -6627,6 +7178,7 @@ def open_nieuw_gesprek():
         hulp_bezig.pop(g, None)
         overleg_bezig.pop(g, None)
         avond_wacht.pop(g, None)
+        doc_acties_wacht.pop(g, None)
         _zet_staat(g)
         zet_vooruit(g)
         wacht_verslag.pop(g, None)
@@ -6662,7 +7214,7 @@ def voer_commando_uit(tekst, commando, modus):
         bewaar_bericht("fout", "Dat commando gaf geen antwoord.")
         return
     bronnen = [b for u in uit for b in u[5]]
-    # Zit er iets van Aurora bij, dan blijft het hele antwoord weg bij Barbara.
+    # Zit er iets van Lara bij, dan blijft het hele antwoord weg bij Barbara.
     bron = next((b for b in ("agenda", "verslag", "geheugen", "document", "lokaal", "internet", "cloud") if any(u[2] == b for u in uit)), uit[-1][2])
     spoor = [s for u in uit if u[4] for s in json.loads(u[4])]
     bewaar_bericht("fout" if all(u[0] == "fout" for u in uit) else "assistent",
@@ -6808,6 +7360,8 @@ def noem_commandos():
             "- Waar was ik mee bezig? (hervatting van je lopende werk)\n"
             "- In welk bestand stond die garantietermijn? / Vergelijk offerte A en offerte B (zoeken over alle documenten)\n"
             "- Koppel offerte.pdf aan Janssens / Markeer factuur.pdf als alleen-lezen\n"
+            "- Haal deadlines uit factuur.pdf / Welke deadlines staan er in mijn documenten?\n"
+            "- Scan mijn sync-mappen (Syncthing/pc-bestanden lokaal bijwerken)\n"
             "- Situatie werk / thuis / auto / nacht / automatisch (situatie-modi & geleerd thuisritme)\n"
             "- Sluit mijn dag af / Schuif mijn open taken door naar morgen (verenigde avondafsluiting)\n"
             "- Zet de woonkamer uit / Dim de keuken naar 40 procent / Welke lampen staan er nog aan? (Philips Hue via LAN)\n"
@@ -9871,7 +10425,7 @@ NAVIGEER = re.compile(r"(?i)(?:(?:navigeer|rij|breng me|breng mij|gids me|leid m
 NAVIGEER_VOLGENDE = re.compile(rf"(?i)(?:navigeer|breng me|breng mij|start (?:de )?navigatie)(?: (?:me|mij))? naar {_VOLGENDE}")
 
 
-# "Naar huis" zonder werkwoord. Dat is navigeren, behalve als het gesprek over rijtijd ging of Aurora iets anders vroeg.
+# "Naar huis" zonder werkwoord. Dat is navigeren, behalve als het gesprek over rijtijd ging of Lara iets anders vroeg.
 NAAR_KORT = re.compile(r"(?i)(?:(?:en|dan|nu|ok[eé]?|toch|graag|we|ik|wil|willen|moet|moeten)\s+)*(?:terug\s+)?naar\s+(?P<doel>.+?)(?:\s+(?:gaan|rijden|toe|nu|graag))*")
 HUIS_DOEL = re.compile(r"(?i)(?:huis|thuis|mijn (?:huis|thuis|adres))")
 OVER_ROUTE = re.compile(r"Ik start de navigatie naar |Dit is de route naar |Ik ken je thuisadres nog niet|Ik zie de komende twee weken geen afspraak met een adres|Ik vind de komende twee weken geen afspraak ")
@@ -10585,6 +11139,20 @@ def open_documenten(verbinding):
             klant TEXT NOT NULL DEFAULT '',
             alleen_lezen INTEGER NOT NULL DEFAULT 0
         );
+        CREATE TABLE IF NOT EXISTS documenten_acties (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            sleutel TEXT NOT NULL,
+            doc_naam TEXT NOT NULL,
+            klant TEXT NOT NULL DEFAULT '',
+            soort TEXT NOT NULL,
+            titel TEXT NOT NULL,
+            dag TEXT NOT NULL DEFAULT '',
+            uur TEXT NOT NULL DEFAULT '',
+            bron_zin TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'open',
+            gemaakt TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS doc_acties_sleutel ON documenten_acties (sleutel, status);
         """
     )
     for tabel in ("documenten_catalogus", "documenten_geheugen"):
@@ -11070,7 +11638,9 @@ def bewaar_document_geheugen(meta, data):
                 "alleen_lezen = CASE WHEN ? = 1 THEN 1 ELSE alleen_lezen END WHERE sleutel = ?",
                 (klant, alleen_lezen, sleutel),
             )
-    return {"sleutel": sleutel, "naam": naam, "tekens": len(tekst), "delen": len(stukken), "bestand": doel.name, "klant": klant, "alleen_lezen": bool(alleen_lezen)}
+    acties = extraheer_document_acties(tekst, naam, klant) if "extraheer_document_acties" in globals() else []
+    bewaarde_acties = bewaar_document_acties(sleutel, naam, klant, acties) if acties and "bewaar_document_acties" in globals() else []
+    return {"sleutel": sleutel, "naam": naam, "tekens": len(tekst), "delen": len(stukken), "bestand": doel.name, "klant": klant, "alleen_lezen": bool(alleen_lezen), "acties": bewaarde_acties}
 
 
 def _lees_geheugen_tekst(rij):
@@ -11112,7 +11682,7 @@ def sla_documentlijst_op(gegevens):
             max(0, int(it.get("gewijzigd") or 0)), nu, klant, alleen_lezen,
         ))
     with db_slot, db:
-        db.execute("DELETE FROM documenten_catalogus")
+        db.execute("DELETE FROM documenten_catalogus WHERE sleutel NOT LIKE 'sync_%'")
         db.executemany(
             "INSERT OR REPLACE INTO documenten_catalogus "
             "(sleutel, naam, map, ext, mime, grootte, gewijzigd, bijgewerkt, klant, alleen_lezen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -11753,6 +12323,7 @@ def verwerk_chat_bijlage(meta, data):
     try:
         zet_doc_status(f"Ik sla {naam} veilig op…", gesprek, 5)
         bewaar_document_origineel(sleutel, naam, data)
+        gevonden_acties = []
         if is_foto:
             zet_doc_status(f"Ik bekijk foto {naam} lokaal…", gesprek, 25)
             try:
@@ -11761,6 +12332,10 @@ def verwerk_chat_bijlage(meta, data):
                 _bewaar_foto_geheugen(sleutel, naam, data, beschrijving)
                 zet_actief_document(sleutel, naam, gesprek)
                 antwoord_tekst = f"Foto {naam}:\n{beschrijving}"
+                klant_foto = _herken_doc_klant(naam, "", beschrijving)
+                acties_foto = extraheer_document_acties(beschrijving, naam, klant_foto)
+                if acties_foto:
+                    gevonden_acties = bewaar_document_acties(sleutel, naam, klant_foto, acties_foto)
             except Gestopt:
                 antwoord_tekst = "Gestopt tijdens het bekijken van de foto."
             except AIFout as fout:
@@ -11768,12 +12343,17 @@ def verwerk_chat_bijlage(meta, data):
             ik_tekst = f"📷 {naam}" + (f"\n{vraag}" if vraag else "")
         else:
             zet_doc_status(f"Ik haal de tekst uit {naam}…", gesprek, 10)
-            bewaar_document_geheugen(
-                {"sleutel": sleutel, "naam": naam, "map": "Geüpload", "gewijzigd": int(time.time() * 1000)},
+            map_label = "Gedeeld" if str(meta.get("bron", "")) == "delen" else "Geüpload"
+            doc_info = bewaar_document_geheugen(
+                {"sleutel": sleutel, "naam": naam, "map": map_label, "gewijzigd": int(time.time() * 1000)},
                 data,
             )
+            gevonden_acties = doc_info.get("acties") or []
             antwoord_tekst = beantwoord_document(sleutel, "samenvat", vraag)
             ik_tekst = f"📎 {naam}" + (f"\n{vraag}" if vraag else "")
+        if gevonden_acties:
+            voorstel_blok = _formatteer_doc_acties_vraag(naam, gevonden_acties, gesprek)
+            antwoord_tekst = f"{antwoord_tekst}\n\n{voorstel_blok}"
         _schrijf_bericht_met_id("ik", ik_tekst, "", "aurora", gesprek)
         msg_id = _schrijf_bericht_met_id("assistent", antwoord_tekst, "document", "aurora", gesprek)
         opdrachten = []
@@ -13302,10 +13882,552 @@ def doe_hue(w):
         bewaar_bericht("assistent", str(fout), "lokaal")
 
 
+# --- Deadlines & taken uit documenten (#2) + Syncthing / PC sync-mappen ---
+
+doc_acties_wacht = {}  # gesprek -> {"tijd": datetime, "ids": [int], "doc_naam": str}
+DOC_ACTIES_WACHT = timedelta(minutes=10)
+_MAAND_NAAM_NR = {
+    "januari": 1, "jan": 1, "februari": 2, "feb": 2, "maart": 3, "mrt": 3,
+    "april": 4, "apr": 4, "mei": 5, "juni": 6, "jun": 6, "juli": 7, "jul": 7,
+    "augustus": 8, "aug": 8, "september": 9, "sep": 9, "sept": 9,
+    "oktober": 10, "okt": 10, "november": 11, "nov": 11, "december": 12, "dec": 12,
+}
+_DOC_BEDRAG = re.compile(r"(?:€|EUR)\s*\d{1,3}(?:[.\s]\d{3})*(?:,\d{2})?|\d{1,3}(?:\.\d{3})*,\d{2}\s*(?:€|EUR|euro)")
+_DOC_DATUM_ISO = re.compile(r"\b(?P<y>20\d{2})[-/](?P<m>0?[1-9]|1[0-2])[-/](?P<d>0?[1-9]|[12]\d|3[01])\b")
+_DOC_DATUM_DMY = re.compile(r"\b(?P<d>0?[1-9]|[12]\d|3[01])[-/.](?P<m>0?[1-9]|1[0-2])[-/.](?P<y>(?:20)?\d{2})\b")
+_DOC_DATUM_WOORD = re.compile(
+    r"(?i)\b(?P<d>0?[1-9]|[12]\d|3[01])\s+"
+    r"(?P<m>januari|jan\.?|februari|feb\.?|maart|mrt\.?|april|apr\.?|mei|juni|jun\.?|juli|jul\.?|"
+    r"augustus|aug\.?|september|sept?\.?|oktober|okt\.?|november|nov\.?|december|dec\.?)"
+    r"(?:\s+(?P<y>20\d{2}))?\b"
+)
+_DOC_UUR = re.compile(r"(?i)\b(?:om\s+)?(?P<h>[01]?\d|2[0-3])(?:[:u.]\s*(?P<min>[0-5]\d)|\s*u(?:ur)?)\b")
+_DOC_BINNEN_DAGEN = re.compile(r"(?i)\bbinnen\s+(?P<n>\d{1,3})\s+(?:kalender|werk)?dagen\b")
+_DOC_BETAAL_HINT = re.compile(r"(?i)\b(?:vervaldatum|vervaldag|uiterste\s+betaaldatum|betaaldatum|te\s+betalen\s+(?:voor|v[oó]or|uiterlijk|binnen)|betalen\s+(?:voor|v[oó]or|uiterlijk|binnen)|betaaltermijn|overschrijven\s+(?:voor|v[oó]or|uiterlijk|binnen)|binnen\s+\d{1,3}\s+(?:kalender|werk)?dagen\s+(?:te\s+)?(?:betalen|voldoen|over\s+te\s+schrijven|overschrijven))\b")
+_DOC_OPZEG_HINT = re.compile(r"(?i)\b(?:opzegtermijn|opzegdatum|opzeggen\s+(?:voor|v[oó]or|uiterlijk)|einddatum|eindigt\s+op|loopt\s+af\s+op|stilzwijgende?\s+verlenging|herziening|verlenging\s+op|geldig\s+tot)\b")
+_DOC_ACTIE_HINT = re.compile(r"(?i)\b(?:deadline|uiterlijk|uiterste\s+datum|actiepunt|actie:|gelieve\s+.*?(?:voor|v[oó]or|uiterlijk)|terugsturen|bezorgen|ondertekenen|tekenen|bevestigen|indienen|aanleveren|afspraak\s+op|vergadering\s+op|oplevering)\b")
+
+
+def _parse_datum_in_zin(zin, ref_dag):
+    """Zoekt de eerste geldige datum (YYYY-MM-DD) in een regel tekst."""
+    if g := _DOC_DATUM_ISO.search(zin):
+        try:
+            return date(int(g["y"]), int(g["m"]), int(g["d"])).isoformat()
+        except ValueError:
+            pass
+    if g := _DOC_DATUM_DMY.search(zin):
+        jaar = int(g["y"])
+        if jaar < 100:
+            jaar += 2000
+        try:
+            return date(jaar, int(g["m"]), int(g["d"])).isoformat()
+        except ValueError:
+            pass
+    if g := _DOC_DATUM_WOORD.search(zin):
+        maand = _MAAND_NAAM_NR.get(g["m"].rstrip(".").casefold())
+        if maand:
+            jaar = int(g["y"]) if g["y"] else ref_dag.year
+            try:
+                d = date(jaar, maand, int(g["d"]))
+                if not g["y"] and d < ref_dag - timedelta(days=30):
+                    d = date(jaar + 1, maand, int(g["d"]))
+                return d.isoformat()
+            except ValueError:
+                pass
+    if g := _DOC_BINNEN_DAGEN.search(zin):
+        dagen = max(1, min(365, int(g["n"])))
+        return (ref_dag + timedelta(days=dagen)).isoformat()
+    return ""
+
+
+def extraheer_document_acties(tekst, doc_naam, klant="", referentie_dag=None):
+    """Haalt vervaldata, opzegtermijnen, deadlines en actiepunten uit documenttekst (deterministisch, 0 ms)."""
+    if not tekst or not str(tekst).strip():
+        return []
+    ref = referentie_dag or date.today()
+    basis_naam = Path(str(doc_naam or "document")).stem.replace("_", " ").replace("-", " ").strip()[:50]
+    klant_label = f" ({klant})" if klant else ""
+    bedrag_match = _DOC_BEDRAG.search(tekst[:4000])
+    bedrag_txt = f" ({bedrag_match.group(0).strip()})" if bedrag_match else ""
+
+    # Splits op regels en zinnen
+    regels = []
+    for raw in str(tekst).splitlines():
+        schoon = re.sub(r"\s+", " ", raw).strip()
+        if len(schoon) >= 8:
+            regels.append(schoon)
+
+    gevonden = []
+    gezien = set()
+    for regel in regels[:400]:
+        soort = ""
+        if _DOC_BETAAL_HINT.search(regel):
+            soort = "betaaldeadline"
+        elif _DOC_OPZEG_HINT.search(regel):
+            soort = "opzegtermijn"
+        elif _DOC_ACTIE_HINT.search(regel):
+            soort = "actiepunt"
+        else:
+            continue
+
+        dag = _parse_datum_in_zin(regel, ref)
+        if not dag and soort != "opzegtermijn" and not re.search(r"(?i)\bactiepunt\b", regel):
+            continue
+        uur = ""
+        if u := _DOC_UUR.search(regel):
+            if re.search(r"(?i)\b(?:om|uur|afspraak|vergadering)\b", regel) or ":" in u.group(0):
+                uur = f"{int(u['h']):02d}:{int(u['min'] or 0):02d}"
+
+        if soort == "betaaldeadline":
+            b_regel = _DOC_BEDRAG.search(regel)
+            b_tag = f" ({b_regel.group(0).strip()})" if b_regel else bedrag_txt
+            titel = f"Factuur betalen: {basis_naam}{klant_label}{b_tag}"
+        elif soort == "opzegtermijn":
+            titel = f"Opzegtermijn / einddatum checken: {basis_naam}{klant_label}"
+        else:
+            kort = re.sub(r"(?i)^(?:actiepunt|actie|deadline)\s*[:\-]\s*", "", regel).strip(" .;-")
+            titel = _kort_stuk(kort, 95) if len(kort) >= 12 else f"Opvolgen: {basis_naam}{klant_label}"
+            if klant and klant.casefold() not in titel.casefold():
+                titel = f"{titel}{klant_label}"
+
+        sleutel_dub = (soort, dag, titel[:40].casefold())
+        if sleutel_dub in gezien:
+            continue
+        gezien.add(sleutel_dub)
+        gevonden.append({
+            "soort": soort,
+            "titel": maak_schoon(titel, 120),
+            "dag": dag,
+            "uur": uur,
+            "bron_zin": maak_schoon(regel, 180),
+        })
+        if len(gevonden) >= 6:
+            break
+    return gevonden
+
+
+def bewaar_document_acties(sleutel, doc_naam, klant, acties):
+    """Bewaart gevonden deadlines/actiepunten in documenten_acties (behoudt al verwerkte voorstellen)."""
+    if db is None or not acties:
+        return []
+    nu = datetime.now().isoformat(" ", "minutes")
+    uit = []
+    with db_slot, db:
+        al_verwerkt = {
+            (r["titel"].casefold(), r["dag"])
+            for r in db.execute(
+                "SELECT titel, dag FROM documenten_acties WHERE sleutel = ? AND status != 'open'",
+                (sleutel,),
+            )
+        }
+        db.execute("DELETE FROM documenten_acties WHERE sleutel = ? AND status = 'open'", (sleutel,))
+        for a in acties:
+            if (a["titel"].casefold(), a["dag"]) in al_verwerkt:
+                continue
+            cur = db.execute(
+                "INSERT INTO documenten_acties (sleutel, doc_naam, klant, soort, titel, dag, uur, bron_zin, status, gemaakt) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)",
+                (sleutel, doc_naam, klant or "", a["soort"], a["titel"], a["dag"], a["uur"], a["bron_zin"], nu),
+            )
+            uit.append({**a, "id": cur.lastrowid, "sleutel": sleutel, "doc_naam": doc_naam, "klant": klant or "", "status": "open"})
+    return uit
+
+
+def lees_open_document_acties(sleutel="", limiet=30):
+    if db is None:
+        return []
+    with db_slot:
+        if sleutel:
+            rijen = db.execute(
+                "SELECT * FROM documenten_acties WHERE sleutel = ? AND status = 'open' ORDER BY dag = '', dag, id LIMIT ?",
+                (sleutel, limiet),
+            ).fetchall()
+        else:
+            rijen = db.execute(
+                "SELECT * FROM documenten_acties WHERE status = 'open' ORDER BY dag = '', dag, id DESC LIMIT ?",
+                (limiet,),
+            ).fetchall()
+    return [dict(r) for r in rijen]
+
+
+def _formatteer_doc_acties_vraag(doc_naam, acties, gesprek=None):
+    """Maakt een compacte vraag en zet de voorstellen klaar voor een kort 'ja'/'alleen 1'/'nee'-antwoord."""
+    g = gesprek if gesprek is not None else dit_gesprek()
+    regels = [f"📌 Gevonden deadlines & actiepunten in {doc_naam}:"]
+    for idx, a in enumerate(acties, 1):
+        dag_txt = ""
+        if a["dag"]:
+            try:
+                dag_txt = f" — tegen {noem_dag(date.fromisoformat(a['dag']))}"
+            except ValueError:
+                dag_txt = f" — tegen {a['dag']}"
+            if a.get("uur"):
+                dag_txt += f" om {a['uur']}"
+        regels.append(f"{idx}. {a['titel']}{dag_txt}")
+    doc_acties_wacht[g] = {"tijd": datetime.now(), "ids": [a["id"] for a in acties], "doc_naam": doc_naam}
+    if len(acties) == 1:
+        regels.append("Zal ik dit in je taken zetten? (Zeg 'ja' of 'nee'.)")
+    else:
+        regels.append("Zal ik dit in je taken zetten? (Zeg 'ja', 'alleen 1' of 'nee'.)")
+    return "\n".join(regels)
+
+
+def verwerk_document_actie_beslissing(actie_ids, status="toegevoegd"):
+    """Zet gekozen document-voorstellen via met_spoor in de takenlijst of markeert ze als genegeerd."""
+    if not actie_ids:
+        return [], ""
+    if status == "genegeerd":
+        with db_slot, db:
+            db.executemany("UPDATE documenten_acties SET status = 'genegeerd' WHERE id = ?", [(int(i),) for i in actie_ids])
+        return [], ""
+
+    def voer_uit():
+        toegevoegd = []
+        with db_slot, db:
+            for aid in actie_ids:
+                rij = db.execute("SELECT * FROM documenten_acties WHERE id = ? AND status = 'open'", (int(aid),)).fetchone()
+                if not rij:
+                    continue
+                dag_str = rij["dag"] or ""
+                dag_nr = 0
+                if dag_str:
+                    try:
+                        dag_nr = date.fromisoformat(dag_str).day
+                    except ValueError:
+                        dag_str = ""
+                herinner = f"{dag_str} {rij['uur']}" if dag_str and rij["uur"] else ""
+                soort = "Zelfstandig" if rij["klant"] else ""
+                db.execute(
+                    "INSERT INTO taken (titel, dag, uur, herinner, dagnummer, soort) VALUES (?, ?, ?, ?, ?, ?)",
+                    (rij["titel"], dag_str, rij["uur"] or "", herinner, dag_nr, soort),
+                )
+                db.execute("UPDATE documenten_acties SET status = 'toegevoegd' WHERE id = ?", (rij["id"],))
+                toegevoegd.append(rij["titel"])
+        return toegevoegd
+
+    return met_spoor(voer_uit)
+
+
+_DOC_ACTIE_JA = re.compile(r"(?i)^(?:ja|ja\s+graag|doe\s+maar|graag|zet\s+(?:ze|het|dit)?\s*(?:maar\s+)?(?:in\s+mijn\s+taken|erin|erbij)|toevoegen|ok[eé]?|prima)$")
+_DOC_ACTIE_NEE = re.compile(r"(?i)^(?:nee|neen|laat\s+maar|hoeft\s+niet|niet\s+nodig|negeer(?:\s+maar)?)$")
+_DOC_ACTIE_NUMMERS = re.compile(r"(?i)^(?:ja\s*,?\s*)?(?:alleen|enkel|nummer|nummers|zet|doe)?\s*(?P<nrs>(?:\d+(?:\s*(?:,|en|&)\s*\d+)*))(?:\s+(?:in\s+mijn\s+taken|erin|erbij|toevoegen))?$")
+
+
+def doc_acties_vervolg_in_gesprek(tekst):
+    """Vangt 'ja', 'alleen 1' of 'nee' op de deadline-vraag na het lezen of delen van een document."""
+    g = dit_gesprek()
+    w = doc_acties_wacht.get(g)
+    if not w:
+        return False
+    if datetime.now() - w["tijd"] > DOC_ACTIES_WACHT:
+        doc_acties_wacht.pop(g, None)
+        return False
+    schoon = AANSPREKING.sub("", tekst).strip(" .,!?")
+    if _DOC_ACTIE_NEE.fullmatch(schoon):
+        doc_acties_wacht.pop(g, None)
+        verwerk_document_actie_beslissing(w["ids"], "genegeerd")
+        bewaar_bericht("ik", tekst)
+        bewaar_bericht("assistent", "Prima, ik zet ze niet in je taken.", "document")
+        return True
+    gekozen = []
+    if _DOC_ACTIE_JA.fullmatch(schoon):
+        gekozen = list(w["ids"])
+    elif m := _DOC_ACTIE_NUMMERS.fullmatch(schoon):
+        for nr in re.findall(r"\d+", m["nrs"]):
+            idx = int(nr) - 1
+            if 0 <= idx < len(w["ids"]) and w["ids"][idx] not in gekozen:
+                gekozen.append(w["ids"][idx])
+    if gekozen:
+        doc_acties_wacht.pop(g, None)
+        bewaar_bericht("ik", tekst)
+        toegevoegd, spoor = verwerk_document_actie_beslissing(gekozen, "toegevoegd")
+        overig = [i for i in w["ids"] if i not in gekozen]
+        if overig:
+            verwerk_document_actie_beslissing(overig, "genegeerd")
+        if toegevoegd:
+            antw = f"Ik heb {len(toegevoegd)} item{'s' if len(toegevoegd) != 1 else ''} in je taken gezet: " + "; ".join(toegevoegd) + "."
+        else:
+            antw = "Die voorstellen stonden al in je taken of waren al verwerkt."
+        bewaar_bericht("assistent", antw, "agenda", spoor=spoor)
+        return True
+    doc_acties_wacht.pop(g, None)
+    return False
+
+
+_DOC_ACTIES_VRAAG = re.compile(
+    r"(?i)^(?:welke\s+(?:deadlines|vervaldata|opzegtermijnen|actiepunten)\s+(?:staan\s+er\s+)?(?:in\s+)?(?:mijn\s+)?documenten|"
+    r"(?:toon|geef)\s+(?:alle\s+|mijn\s+)?(?:open\s+)?(?:deadlines|actiepunten|voorstellen)\s+uit\s+(?:mijn\s+)?documenten|"
+    r"(?:haal|zoek|extraheer)\s+(?:alle\s+)?(?:deadlines|taken|actiepunten|vervaldata|opzegtermijnen)\s+uit\s+(?P<doc>.+))$"
+)
+
+
+def doc_acties_past(t):
+    schoon = AANSPREKING.sub("", t).strip(" .,!?")
+    if g := _DOC_ACTIES_VRAAG.fullmatch(schoon):
+        return {"doc": (g.groupdict().get("doc") or "").strip()}
+    return None
+
+
+def doe_doc_acties(w):
+    doc_zoek = w.get("doc", "")
+    if doc_zoek:
+        if re.fullmatch(r"(?i)(?:dit|dat|het|mijn\s+laatste)\s+(?:document|bestand|pdf)|hier", doc_zoek):
+            actief = haal_actief_document()
+            if not actief:
+                bewaar_bericht("assistent", "Er is nu geen actief document in dit gesprek. Noem de bestandsnaam of stuur het document eerst door.", "document")
+                return
+            sleutel, doc_naam = actief["sleutel"], actief["naam"]
+        else:
+            hits = zoek_document_in_catalogus(doc_zoek)
+            if not hits:
+                bewaar_bericht("assistent", f"Ik vond geen bekend document dat lijkt op '{doc_zoek}'.", "document")
+                return
+            sleutel, doc_naam = hits[0]["sleutel"], hits[0]["naam"]
+        with db_slot:
+            rij = db.execute("SELECT * FROM documenten_geheugen WHERE sleutel = ?", (sleutel,)).fetchone()
+        if not rij:
+            bewaar_bericht("assistent", f"Ik ken {doc_naam}, maar heb de tekst nog niet uitgelezen. Vraag me eerst om het samen te vatten of te lezen.", "document")
+            return
+        tekst = _lees_geheugen_tekst(dict(rij))
+        acties = extraheer_document_acties(tekst, doc_naam, rij["klant"])
+        if not acties:
+            bewaar_bericht("assistent", f"Ik vond geen duidelijke deadlines, vervaldata of opzegtermijnen in {doc_naam}.", "document")
+            return
+        bewaard = bewaar_document_acties(sleutel, doc_naam, rij["klant"], acties)
+        if not bewaard:
+            bewaar_bericht("assistent", f"Alle gevonden deadlines uit {doc_naam} zijn al eerder verwerkt.", "document")
+            return
+        bewaar_bericht("assistent", _formatteer_doc_acties_vraag(doc_naam, bewaard), "document")
+        return
+
+    open_lijst = lees_open_document_acties(limiet=10)
+    if not open_lijst:
+        bewaar_bericht("assistent", "Er staan nu geen open deadlines of actiepunten klaar uit je documenten.", "document")
+        return
+    bewaar_bericht("assistent", _formatteer_doc_acties_vraag("je documenten", open_lijst[:6]), "document")
+
+
+def verwerk_gedeelde_tekst(gegevens):
+    """Verwerkt tekst die via 'Delen naar Lara' (bv. uit een e-mail of WhatsApp) wordt doorgestuurd."""
+    tekst = str(gegevens.get("tekst", "")).strip()[:12000]
+    onderwerp_txt = maak_schoon(str(gegevens.get("onderwerp", "")), 120)
+    if not tekst:
+        return {"fout": "Geen tekst ontvangen om te verwerken."}
+    gesprek = int(gegevens.get("gesprek", HOME)) if str(gegevens.get("gesprek", "")).isdigit() else HOME
+    if not bestaat_gesprek(gesprek):
+        gesprek = HOME
+    label = onderwerp_txt or "Gedeeld bericht"
+    sleutel = "deel_" + hashlib.sha256(f"{label}|{tekst[:2000]}".encode("utf-8")).hexdigest()[:12]
+    klant = _herken_doc_klant(label, "", tekst)
+    acties = extraheer_document_acties(tekst, label, klant)
+    bewaard = bewaar_document_acties(sleutel, label, klant, acties) if acties else []
+    ik_txt = f"📨 Gedeeld naar Lara{f' ({onderwerp_txt})' if onderwerp_txt else ''}:\n{_kort_stuk(tekst, 350)}"
+    if bewaard:
+        antw_txt = _formatteer_doc_acties_vraag(label, bewaard, gesprek)
+    else:
+        antw_txt = f"Ik heb je gedeelde tekst ({label}) ontvangen, maar vond geen directe vervaldatum of deadline. Zeg maar wat ik ermee moet doen (bv. bewaren als notitie of taak)."
+    _schrijf_bericht_met_id("ik", ik_txt, "", "aurora", gesprek)
+    msg_id = _schrijf_bericht_met_id("assistent", antw_txt, "document", "aurora", gesprek)
+    return {**stand({**gegevens, "bekijk": gesprek}), "fout": "", "gesprek": gesprek, "antwoord": {"id": msg_id, "tekst": antw_txt, "bron": "document", "wie": "aurora"}}
+
+
+# --- Lokale PC / Syncthing sync-mappen op de server ---
+
+_VERBODEN_SYNC_PADEN = ("/etc", "/proc", "/sys", "/dev", "/root", "/system", "/boot", "/bin", "/sbin", "/usr")
+MAX_SYNC_MAPPEN = 12
+MAX_SYNC_BESTANDEN_PER_MAP = 500
+
+
+def _veilig_sync_pad(ruw_pad):
+    """Controleert of een lokaal mappad veilig is om te indexeren (geen systeem- of sleutelmappen)."""
+    s = str(ruw_pad or "").strip()
+    if not s:
+        return None, "Vul een mappad in (bijvoorbeeld ~/storage/shared/LaraSync)."
+    try:
+        p = Path(s).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None, "Ongeldig mappad."
+    p_str = str(p)
+    if p_str == "/" or any(p_str == v or p_str.startswith(v + "/") for v in _VERBODEN_SYNC_PADEN):
+        return None, "Systeemmappen mogen niet als sync-map worden gekoppeld."
+    sleutels_pad = (MAP.parent / "sleutels").resolve()
+    if p == sleutels_pad or str(p).startswith(str(sleutels_pad) + "/"):
+        return None, "De sleutelmap mag nooit geïndexeerd worden."
+    if not p.exists() or not p.is_dir():
+        return None, f"De map '{p_str}' bestaat nog niet op dit toestel."
+    return p, ""
+
+
+def lees_sync_mappen():
+    ruw = lees_instelling("sync_mappen", "[]")
+    try:
+        lijst = json.loads(ruw)
+        return [m for m in lijst if isinstance(m, dict) and m.get("pad")]
+    except json.JSONDecodeError:
+        return []
+
+
+def beheer_sync_map(gegevens):
+    """Voegt een lokale Syncthing/PC-sync-map toe of verwijdert ze."""
+    actie = str(gegevens.get("actie", "toevoegen")).strip().casefold()
+    mappen = lees_sync_mappen()
+    if actie == "verwijderen":
+        mid = str(gegevens.get("id", "")).strip()
+        nieuw = [m for m in mappen if m.get("id") != mid]
+        zet_instelling("sync_mappen", json.dumps(nieuw, ensure_ascii=False))
+        return ""
+    if len(mappen) >= MAX_SYNC_MAPPEN:
+        return f"Je kunt hoogstens {MAX_SYNC_MAPPEN} sync-mappen koppelen."
+    pad, fout = _veilig_sync_pad(gegevens.get("pad", ""))
+    if fout:
+        return fout
+    pad_str = str(pad)
+    if any(m.get("pad") == pad_str for m in mappen):
+        return "Deze map staat al bij je sync-mappen."
+    naam = maak_schoon(str(gegevens.get("naam", "") or pad.name), 50) or pad.name
+    klant = maak_schoon(str(gegevens.get("klant", "")), 60)
+    alleen_lezen = bool(gegevens.get("alleen_lezen")) or bool(_is_alleen_lezen_doc(naam, pad_str))
+    mid = hashlib.sha256(pad_str.encode("utf-8")).hexdigest()[:10]
+    mappen.append({"id": mid, "pad": pad_str, "naam": naam, "klant": klant, "alleen_lezen": alleen_lezen})
+    zet_instelling("sync_mappen", json.dumps(mappen, ensure_ascii=False))
+    return ""
+
+
+def scan_sync_mappen(forceer=False):
+    """Indexeert nieuwe of gewijzigde bestanden uit lokale Syncthing/PC-mappen (leest nooit de laptop rechtstreeks, volledig offline)."""
+    mappen = lees_sync_mappen()
+    totaal_gevonden = 0
+    nieuw_gelezen = 0
+    deadlines_gevonden = 0
+    actieve_sleutels = set()
+    nu_str = datetime.now().isoformat(" ", "minutes")
+
+    with db_slot:
+        bestaand_cat = {r["sleutel"]: (r["grootte"], r["gewijzigd"]) for r in db.execute("SELECT sleutel, grootte, gewijzigd FROM documenten_catalogus WHERE sleutel LIKE 'sync_%'")}
+        bestaand_geh = {r["sleutel"]: (r["grootte"], r["gewijzigd"]) for r in db.execute("SELECT sleutel, grootte, gewijzigd FROM documenten_geheugen WHERE sleutel LIKE 'sync_%'")}
+
+    for m in mappen:
+        pad, fout = _veilig_sync_pad(m.get("pad", ""))
+        if fout or pad is None:
+            continue
+        basis_label = f"Sync: {m.get('naam') or pad.name}"
+        map_klant = m.get("klant", "")
+        map_ro = bool(m.get("alleen_lezen"))
+        teller = 0
+        for wortel, dirs, bestanden in os.walk(pad):
+            # Sla verborgen mappen over (.stfolder, .stversions, .git, ...)
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            rel_map = Path(wortel).relative_to(pad)
+            if len(rel_map.parts) > 6:
+                dirs[:] = []
+                continue
+            map_naam = basis_label if str(rel_map) == "." else f"{basis_label}/{rel_map.as_posix()}"
+            for bnaam in sorted(bestanden):
+                if teller >= MAX_SYNC_BESTANDEN_PER_MAP:
+                    break
+                if bnaam.startswith("."):
+                    continue
+                ext = Path(bnaam).suffix.casefold()
+                if ext not in DOC_EXTS:
+                    continue
+                vol_pad = Path(wortel) / bnaam
+                try:
+                    st = vol_pad.stat()
+                except OSError:
+                    continue
+                if st.st_size <= 0 or st.st_size > MAX_DOC_BYTES:
+                    continue
+                teller += 1
+                totaal_gevonden += 1
+                gewijzigd_ms = int(st.st_mtime * 1000)
+                sleutel = "sync_" + hashlib.sha256(str(vol_pad).encode("utf-8")).hexdigest()[:14]
+                actieve_sleutels.add(sleutel)
+                alleen_lezen = 1 if (map_ro or _is_alleen_lezen_doc(bnaam, map_naam)) else 0
+                klant = map_klant or _herken_doc_klant(bnaam, map_naam)
+                mime = DOC_MIMES.get(ext, "application/octet-stream")
+
+                ongewijzigd = (not forceer) and bestaand_cat.get(sleutel) == (st.st_size, gewijzigd_ms)
+                with db_slot, db:
+                    db.execute(
+                        "INSERT OR REPLACE INTO documenten_catalogus "
+                        "(sleutel, naam, map, ext, mime, grootte, gewijzigd, bijgewerkt, klant, alleen_lezen) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (sleutel, bnaam[:160], map_naam[:160], ext, mime, st.st_size, gewijzigd_ms, nu_str, klant, alleen_lezen),
+                    )
+                if ongewijzigd and sleutel in bestaand_geh:
+                    continue
+                # Tekst- en Office/PDF-bestanden direct lokaal indexeren; foto's pas bij vraag (spaart RAM/tijd)
+                if ext not in FOTO_EXTS and (forceer or bestaand_geh.get(sleutel) != (st.st_size, gewijzigd_ms)):
+                    try:
+                        data = vol_pad.read_bytes()
+                        info = bewaar_document_geheugen(
+                            {"sleutel": sleutel, "naam": bnaam, "map": map_naam, "gewijzigd": gewijzigd_ms, "klant": klant, "alleen_lezen": alleen_lezen},
+                            data,
+                        )
+                        nieuw_gelezen += 1
+                        deadlines_gevonden += len(info.get("acties") or [])
+                    except (OSError, ValueError, zipfile.BadZipFile, ET.ParseError):
+                        continue
+
+    # Verwijder verdwenen sync-items uit de catalogus (onthouden tekst blijft veilig bewaard)
+    with db_slot, db:
+        for sleutel in list(bestaand_cat):
+            if sleutel not in actieve_sleutels:
+                db.execute("DELETE FROM documenten_catalogus WHERE sleutel = ?", (sleutel,))
+
+    uitslag = {
+        "mappen": len(mappen),
+        "bestanden": totaal_gevonden,
+        "nieuw_gelezen": nieuw_gelezen,
+        "deadlines": deadlines_gevonden,
+        "gescand_op": nu_str,
+    }
+    zet_instelling("sync_laatste_scan", json.dumps(uitslag, ensure_ascii=False))
+    return uitslag
+
+
+def toon_sync_status():
+    try:
+        laatst = json.loads(lees_instelling("sync_laatste_scan", "{}"))
+    except json.JSONDecodeError:
+        laatst = {}
+    return {
+        "mappen": lees_sync_mappen(),
+        "laatste_scan": laatst,
+        "open_acties": lees_open_document_acties(limiet=20),
+    }
+
+
+_SYNC_SCAN_VRAAG = re.compile(
+    r"(?i)^(?:(?:scan|vernieuw|update|werk\s+bij)\s+(?:mijn\s+|de\s+)?(?:sync[- ]?mappen|pc[- ]?(?:bestanden|documenten|mappen)|syncthing(?:\s+mappen)?)|"
+    r"werk\s+(?:mijn\s+)?(?:sync[- ]?mappen|pc[- ]?(?:bestanden|documenten))\s+bij)$"
+)
+
+
+def sync_mappen_past(t):
+    return {} if _SYNC_SCAN_VRAAG.fullmatch(AANSPREKING.sub("", t).strip(" .,!?")) else None
+
+
+def doe_sync_mappen(w):
+    mappen = lees_sync_mappen()
+    if not mappen:
+        bewaar_bericht("assistent", "Er zijn nog geen lokale sync-mappen (Syncthing/pc) ingesteld. Voeg er een toe bij Instellingen → PC-sync & deadlines.", "document")
+        return
+    u = scan_sync_mappen()
+    extra = f" Ik vond {u['deadlines']} nieuwe deadline(s) — zeg 'welke deadlines staan er in mijn documenten?' om ze te bekijken." if u["deadlines"] else ""
+    bewaar_bericht(
+        "assistent",
+        f"Sync-mappen bijgewerkt ({u['mappen']} map{'pen' if u['mappen'] != 1 else ''}): {u['bestanden']} bestanden gezien, {u['nieuw_gelezen']} nieuw of gewijzigd ingelezen.{extra}",
+        "document",
+    )
+
+
 HULP = (
     ("situatie", situatie_past, doe_situatie),
     ("avond", avond_past, doe_avond),
     ("hue", hue_past, doe_hue),
+    ("doc_acties", doc_acties_past, doe_doc_acties),
+    ("sync_mappen", sync_mappen_past, doe_sync_mappen),
     ("afspraak_briefing", afspraak_briefing_past, doe_afspraak_briefing),
     ("hervat", hervat_past, doe_hervat),
     ("doc_globaal", doc_globaal_past, doe_doc_globaal),
@@ -14509,7 +15631,7 @@ def is_overleg(tekst):
 
 
 def raakt_kaart(tekst):
-    """Gaat de zin over iemand die ik ken of over een gewoonte? Dan kijkt Aurora."""
+    """Gaat de zin over iemand die ik ken of over een gewoonte? Dan kijkt Lara."""
     woorden = set(re.findall(r"\w{3,}", tekst.casefold())) - KLEINE_WOORDEN
     return bool(re.search(r"(?i)\bgewoontes?\b", tekst) and re.search(r"(?i)\bmijn\b", tekst)
                 or woorden & {x for k in lees_kaarten() if k["band"] not in GEEN_MENS for x in re.findall(r"\w{3,}", f"{k['naam']} {k['bijnamen']}".casefold())}
@@ -15058,7 +16180,7 @@ def meld_dagboek():
 
 
 def raakt_dagboek(tekst):
-    """Dan antwoordt Aurora, en gaat er niets naar het online model."""
+    """Dan antwoordt Lara, en gaat er niets naar het online model."""
     t = kale_opdracht(tekst).strip(" .!?")
     return bool(re.search(r"(?i)\bdagboek", t) or DAG_VRAAG.fullmatch(t) or LAATST_VRAAG.fullmatch(t))
 
@@ -17888,7 +19010,7 @@ def antwoord_plaatsen(tekst):
 
 
 def raakt_plaats(tekst):
-    """Dan antwoordt Aurora, en gaat er niets naar het online model."""
+    """Dan antwoordt Lara, en gaat er niets naar het online model."""
     t = kale_opdracht(tekst).strip(" .!?")
     return any(p.fullmatch(t) for p in (PLEK_START, PLEK_WAAR_NU, PLEK_OPSLAAN, PLEK_LIJST, PLEK_WEG, PLEK_UIT)) or bool((g := PLEK_WANNEER.fullmatch(t)) and _vertel_plaatsuur(g))
 
@@ -19054,7 +20176,7 @@ ich und nicht das ist ein eine wir sie auch mit c'est je suis les des une est pa
 
 
 def andere_taal(tekst):
-    """Kwam er toch iets binnen dat geen Nederlands kan zijn? Dan heeft Aurora je verkeerd verstaan."""
+    """Kwam er toch iets binnen dat geen Nederlands kan zijn? Dan heeft Lara je verkeerd verstaan."""
     letters = [c for c in tekst if c.isalpha()]
     if sum(ord(c) > 0x24F for c in letters) * 2 > len(letters):
         return True
@@ -19732,6 +20854,11 @@ class Pagina(BaseHTTPRequestHandler):
                 self.stuur(200, {**toon_hue_kort(), "bereikbaar": False, "kamers": [], "lampen": [], "scenes": [], "fout": str(fout)})
         elif self.path == "/api/hue-zoek":
             self.stuur(200, {"bridges": zoek_hue_bridge()})
+        elif self.path == "/api/sync-mappen":
+            self.stuur(200, toon_sync_status())
+        elif self.path.split("?")[0] == "/api/handleiding":
+            vraag = urllib.parse.parse_qs(self.path.partition("?")[2])
+            self.stuur(200, toon_handleiding_api(vraag.get("zoek", [""])[0]))
         elif self.path == "/api/documenten":
             self.stuur(200, toon_documenten())
         elif self.path.split("?")[0] == "/api/documenten-bestand":
@@ -19940,6 +21067,21 @@ class Pagina(BaseHTTPRequestHandler):
                     return self.stuur(200, {"fout": "", "bericht": bericht})
                 except HueFout as fout:
                     return self.stuur(200, {"fout": str(fout)})
+            elif self.path == "/api/sync-mappen":
+                fout = beheer_sync_map(gegevens)
+                if not fout and gegevens.get("actie", "toevoegen") != "verwijderen":
+                    scan_sync_mappen()
+                return self.stuur(200, {"fout": fout, **toon_sync_status()})
+            elif self.path == "/api/sync-scan":
+                uitslag = scan_sync_mappen(bool(gegevens.get("forceer")))
+                return self.stuur(200, {"fout": "", "scan": uitslag, **toon_sync_status()})
+            elif self.path == "/api/documenten-actie":
+                actie_id = int(gegevens.get("id") or 0)
+                status = "genegeerd" if gegevens.get("actie") == "negeer" else "toegevoegd"
+                verwerk_document_actie_beslissing([actie_id], status)
+                return self.stuur(200, {"fout": "", **toon_sync_status(), **stand(gegevens)})
+            elif self.path == "/api/deel-tekst":
+                return self.stuur(200, verwerk_gedeelde_tekst(gegevens))
             elif self.path == "/api/stop":
                 stop_antwoord(str(gegevens.get("nummer", ""))[:40], int(gegevens["gesprek"]))
                 return self.stuur(200, {})
@@ -21142,7 +22284,7 @@ nav .let-op { color: var(--fout); }
       <textarea id="db-tekst" aria-label="Zelf iets schrijven" rows="3" maxlength="6000" placeholder="Wat wil je van deze dag onthouden?"></textarea>
       <button id="db-knop">Bewaar</button>
       <button type="button" class="knop" id="db-niet" hidden>Annuleer</button>
-      <button type="button" class="knop" id="db-vertel">Vertel het aan Aurora</button>
+      <button type="button" class="knop" id="db-vertel">Vertel het aan <span class="na">Lara</span></button>
       <p id="db-uitslag" role="status"></p>
     </form>
     <label class="vink"><input type="checkbox" id="db-aan"><span>Vraag me elke dag hoe mijn dag was, als ik nog niets vertelde</span></label>
@@ -21306,6 +22448,36 @@ nav .let-op { color: var(--fout); }
     <p id="hue-uitslag" role="status"></p>
   </form>
   <div id="hue-kamers"></div>
+    </div>
+  </details>
+  <details class="groep">
+    <summary><h2>PC-sync (Syncthing) & deadlines</h2><small>Lokale gespiegelde mappen en actiepunten uit documenten</small></summary>
+    <div>
+  <p class="zacht">Laat Syncthing je laptopmappen spiegelen naar een map op deze telefoon (Receive Only voor facturen/contracten; Send &amp; Receive voor werkmappen). Lara indexeert ze lokaal zodat ze ook werkt wanneer je laptop in je rugzak zit.</p>
+  <form id="sync-form" autocomplete="off">
+    <label for="sync-pad">Lokaal mappad op deze telefoon</label>
+    <input id="sync-pad" maxlength="200" placeholder="Bv. ~/storage/shared/LaraSync/Facturen">
+    <label for="sync-naam">Naam (optioneel)</label>
+    <input id="sync-naam" maxlength="50" placeholder="Bv. Facturen of Werk">
+    <label for="sync-klant">Vaste klant (optioneel)</label>
+    <input id="sync-klant" maxlength="60" placeholder="Bv. Janssens">
+    <label class="vink"><input type="checkbox" id="sync-ro"><span>Alleen-lezen (facturen, contracten — nooit wijzigen)</span></label>
+    <button>Map toevoegen</button>
+    <button type="button" class="knop" id="sync-scan">Scan sync-mappen nu</button>
+    <p id="sync-uitslag" role="status"></p>
+  </form>
+  <div id="sync-lijst"></div>
+  <h3>Gevonden deadlines & actiepunten uit documenten</h3>
+  <div id="doc-acties-lijst"></div>
+    </div>
+  </details>
+  <details class="groep" id="hdl-groep">
+    <summary><h2>Handleiding van Lara</h2><small>Naslagwerk over alle functies, instellingen en commando's</small></summary>
+    <div>
+  <p class="zacht">Lara kan deze handleiding zelf doorzoeken als je vraagt hoe iets werkt (bv. "Hoe stel ik Philips Hue in?" of "Hoe werkt Delen naar Lara?"). Je kunt hieronder ook zelf zoeken.</p>
+  <label for="hdl-zoek">Zoek in de handleiding</label>
+  <input id="hdl-zoek" maxlength="80" placeholder="Bv. hue, syncthing, situatie, deadlines, backup...">
+  <div id="hdl-lijst"></div>
     </div>
   </details>
   <details class="groep">
@@ -21560,9 +22732,9 @@ function piep() {
     toon.connect(sterkte).connect(geluid.destination); toon.start(t); toon.stop(t + .3);
   }
 }
-// Met wie je praat: Aurora (privé, op de telefoon) of Barbara (gewoon gesprek, online). Per toestel onthouden.
+// Met wie je praat: Lara (privé, op de telefoon; interne sleutel 'aurora') of Barbara (gewoon gesprek, online). Per toestel onthouden.
 let wie = localStorage.getItem("wie") || (localStorage.getItem("model") === "lokaal" ? "aurora" : "barbara");
-function naamVanWie(w) { return laatste.namen?.[w] || {aurora: "Aurora", barbara: "Barbara"}[w]; }
+function naamVanWie(w) { return laatste.namen?.[w] || {aurora: "Lara", barbara: "Barbara"}[w]; }
 function zetWie(w) { if (w === wie) return; wie = w; localStorage.setItem("wie", w); toonWie(); }
 function toonWie() {
   document.querySelectorAll("#wie button").forEach(k => {
@@ -21955,6 +23127,7 @@ window.vanApp = ({soort, tekst = "", waarde = 0}) => {
   else if (soort === "leest") { figuur.spreekt = true; gezicht.appLeest(); opStart?.(); opStart = null; }
   else if (soort === "gelezen") gelezen("");
   else if (soort === "doc_status") { docStatus = tekst ? {tekst, pct: typeof waarde === "number" ? waarde : -1} : null; toonChat(laatste); }
+  else if (soort === "ververs") { haal("/api/stand").then(() => toon(laatste)); if (tekst) { location.hash = ""; location.hash = tekst; } }
   else if (soort === "opdracht") appOpdracht?.(tekst);
   else if (soort === "gestopt") { rond(null); gelezen(""); }
   else if (soort === "fout") { if (appKlaar) rond({fout: tekst}); else if (appGelezen) gelezen(tekst); else zetFase("", tekst); }
@@ -22276,7 +23449,7 @@ function leesZin(zin, stem, begin) {
     speechSynthesis.speak(u);
   });
 }
-// Wie vroeger op dit toestel Lokaal koos, begint bij Aurora en houdt ook zijn stem hier.
+// Wie vroeger op dit toestel Lokaal koos, begint bij Lara en houdt ook zijn stem hier.
 $("sn-hier").checked = localStorage.getItem("stem_hier") === "1" || localStorage.getItem("stem_hier") === null && localStorage.getItem("model") === "lokaal";
 $("sn-hier").onchange = () => { localStorage.setItem("stem_hier", $("sn-hier").checked ? "1" : "0"); zetKlaar(); };
 document.querySelectorAll("#wie button").forEach(k => k.onclick = () => { zetWie(k.dataset.wie); $("invoer").focus({preventScroll: true}); });
@@ -25030,6 +26203,122 @@ $("hue-koppel").onclick = async () => {
   if (s && !s.fout) { hueGeladen = false; toon(laatste); }
 };
 $("hue-ververs").onclick = () => laadHue();
+let syncGeladen = false;
+async function laadSync() {
+  try {
+    const r = await fetch("/api/sync-mappen");
+    if (!r.ok) return;
+    toonSync(await r.json());
+  } catch { /* stil */ }
+}
+function toonSync(d) {
+  const lijst = $("sync-lijst");
+  const actiesLijst = $("doc-acties-lijst");
+  if (!lijst || !actiesLijst) return;
+  const mappen = d.mappen || [];
+  if (!mappen.length) {
+    const p = document.createElement("p"); p.className = "zacht"; p.textContent = "Nog geen lokale sync-mappen gekoppeld.";
+    lijst.replaceChildren(p);
+  } else {
+    const rijen = mappen.map(m => {
+      const div = document.createElement("div"); div.className = "rij";
+      const sp = document.createElement("span");
+      const tags = [m.alleen_lezen ? "alleen-lezen" : "lees/schrijf", m.klant ? `klant: ${m.klant}` : ""].filter(Boolean).join(", ");
+      sp.textContent = `${m.naam} (${m.pad}) — ${tags}`;
+      const weg = document.createElement("button"); weg.type = "button"; weg.className = "knop"; weg.textContent = "Verwijder";
+      weg.onclick = async () => {
+        const res = await fetch("/api/sync-mappen", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({actie: "verwijderen", id: m.id})});
+        const uit = await res.json();
+        toonSync(uit);
+        meld("sync-uitslag", uit.fout || "Sync-map verwijderd.", !!uit.fout);
+      };
+      div.append(sp, weg);
+      return div;
+    });
+    lijst.replaceChildren(...rijen);
+  }
+  const open = d.open_acties || [];
+  if (!open.length) {
+    const p = document.createElement("p"); p.className = "zacht"; p.textContent = "Geen open deadlines of actiepunten uit documenten.";
+    actiesLijst.replaceChildren(p);
+  } else {
+    const rijen = open.map(a => {
+      const div = document.createElement("div"); div.className = "rij";
+      const sp = document.createElement("span");
+      sp.textContent = `${a.titel}${a.dag ? " — " + a.dag : ""} (${a.doc_naam})`;
+      const ok = document.createElement("button"); ok.type = "button"; ok.className = "knop"; ok.textContent = "Zet in taken";
+      ok.onclick = async () => {
+        const s = await haal("/api/documenten-actie", {id: a.id, actie: "toevoegen"});
+        if (s) { toonSync(s); toon(laatste); }
+      };
+      const nee = document.createElement("button"); nee.type = "button"; nee.className = "knop"; nee.textContent = "Negeer";
+      nee.onclick = async () => {
+        const s = await haal("/api/documenten-actie", {id: a.id, actie: "negeer"});
+        if (s) { toonSync(s); toon(laatste); }
+      };
+      div.append(sp, ok, nee);
+      return div;
+    });
+    actiesLijst.replaceChildren(...rijen);
+  }
+}
+$("sync-form").onsubmit = async e => {
+  e.preventDefault();
+  meld("sync-uitslag", "Sync-map koppelen en scannen...");
+  try {
+    const r = await fetch("/api/sync-mappen", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({actie: "toevoegen", pad: $("sync-pad").value, naam: $("sync-naam").value, klant: $("sync-klant").value, alleen_lezen: $("sync-ro").checked})});
+    const d = await r.json();
+    if (!d.fout) { $("sync-pad").value = ""; $("sync-naam").value = ""; $("sync-klant").value = ""; $("sync-ro").checked = false; }
+    toonSync(d);
+    meld("sync-uitslag", d.fout || "Sync-map gekoppeld en gescand.", !!d.fout);
+  } catch { meld("sync-uitslag", "Geen verbinding met de assistent.", true); }
+};
+$("sync-scan").onclick = async () => {
+  meld("sync-uitslag", "Sync-mappen worden gescand...");
+  try {
+    const r = await fetch("/api/sync-scan", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({})});
+    const d = await r.json();
+    toonSync(d);
+    const sc = d.scan || {};
+    meld("sync-uitslag", d.fout || `Klaar: ${sc.bestanden || 0} bestanden gezien, ${sc.nieuw_gelezen || 0} nieuw ingelezen.`, !!d.fout);
+  } catch { meld("sync-uitslag", "Scannen lukte niet.", true); }
+};
+if (!syncGeladen) { syncGeladen = true; laadSync(); }
+let hdlGeladen = false;
+async function laadHandleiding(zoek = "") {
+  const lijst = $("hdl-lijst");
+  if (!lijst) return;
+  try {
+    const url = zoek ? `/api/handleiding?zoek=${encodeURIComponent(zoek)}` : "/api/handleiding";
+    const r = await fetch(url);
+    const d = await r.json();
+    const items = d.hoofdstukken || [];
+    if (!items.length) {
+      lijst.replaceChildren(maak("p", {className: "zacht", textContent: "Geen hoofdstuk gevonden voor die zoekterm."}));
+      return;
+    }
+    lijst.replaceChildren(...items.map(h => {
+      const vak = maak("div", {className: "kaart", style: "margin:0.5rem 0;padding:0.75rem"});
+      vak.append(
+        maak("div", {className: "zacht", textContent: h.categorie}),
+        maak("strong", {textContent: h.titel}),
+        maak("p", {style: "white-space:pre-line;margin:0.35rem 0 0", textContent: h.uitleg})
+      );
+      if (h.status) vak.append(maak("p", {className: "zacht", style: "margin:0.35rem 0 0", textContent: h.status}));
+      return vak;
+    }));
+  } catch {
+    lijst.replaceChildren(maak("p", {className: "zacht", textContent: "Handleiding laden lukte niet."}));
+  }
+}
+$("hdl-groep")?.addEventListener("toggle", () => {
+  if ($("hdl-groep").open && !hdlGeladen) { hdlGeladen = true; laadHandleiding($("hdl-zoek").value.trim()); }
+});
+let hdlTimer = 0;
+$("hdl-zoek")?.addEventListener("input", () => {
+  clearTimeout(hdlTimer);
+  hdlTimer = setTimeout(() => laadHandleiding($("hdl-zoek").value.trim()), 180);
+});
 $("stem").onchange = () => localStorage.setItem("stem", $("stem").value);
 $("stem-proef").onclick = () => { speechSynthesis.cancel(); leesVoor(`Hallo, ik ben ${naam}.`, () => true); };
 

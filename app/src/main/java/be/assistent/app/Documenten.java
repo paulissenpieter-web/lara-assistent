@@ -8,6 +8,7 @@ import android.database.Cursor;
 import android.net.Uri;
 import android.provider.DocumentsContract;
 import android.provider.DocumentsContract.Document;
+import android.provider.OpenableColumns;
 import android.util.Base64;
 import java.io.IOException;
 import java.io.InputStream;
@@ -105,6 +106,27 @@ final class Documenten {
         k.zetDocumentenGemeld("");
     }
 
+    static boolean verwijderMap(Context c, String treeUriTekst) {
+        if (treeUriTekst == null || treeUriTekst.isEmpty()) return false;
+        ContentResolver r = c.getContentResolver();
+        int vlaggen = Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
+        try { r.releasePersistableUriPermission(Uri.parse(treeUriTekst), vlaggen); }
+        catch (RuntimeException e) { /* al ingetrokken */ }
+        JSONArray lijst = mappen(c), nieuw = new JSONArray();
+        boolean weg = false;
+        for (int i = 0; i < lijst.length(); i++) {
+            String raw = lijst.optString(i);
+            if (treeUriTekst.equals(raw)) weg = true;
+            else if (!raw.isEmpty()) nieuw.put(raw);
+        }
+        if (weg) {
+            Keuzes k = new Keuzes(c);
+            k.zetDocumentMappen(nieuw.toString());
+            k.zetDocumentenGemeld("");
+        }
+        return weg;
+    }
+
     static String mapNaam(Context c, String treeUriTekst) {
         try {
             Uri tree = Uri.parse(treeUriTekst);
@@ -178,6 +200,57 @@ final class Documenten {
             }
         } catch (IOException | JSONException | SecurityException e) {
             return e.getMessage() == null || e.getMessage().isEmpty() ? "Het doorsturen lukte niet." : e.getMessage();
+        }
+    }
+
+    /** Stuurt een bestand vanuit Androids deelmenu (WhatsApp, mail, galerij, bestanden) door naar de chat. */
+    static OpslagResultaat stuurGedeeld(Context c, Server server, Uri uri, String vraag, Server.Voortgang voortgang) {
+        if (uri == null) return new OpslagResultaat(false, "Geen bestand ontvangen.");
+        ContentResolver r = c.getContentResolver();
+        String ruwNaam = "", mime = "";
+        long grootte = -1L;
+        try {
+            String m = r.getType(uri);
+            if (m != null) mime = m.trim();
+        } catch (RuntimeException e) { /* onbekend type */ }
+        try (Cursor cur = r.query(uri, new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE}, null, null, null)) {
+            if (cur != null && cur.moveToFirst()) {
+                if (!cur.isNull(0)) ruwNaam = cur.getString(0);
+                if (!cur.isNull(1)) grootte = cur.getLong(1);
+            }
+        } catch (RuntimeException e) { /* provider levert geen kolommen */ }
+        if (ruwNaam == null || ruwNaam.trim().isEmpty()) {
+            String seg = uri.getLastPathSegment();
+            ruwNaam = seg == null ? "" : seg;
+        }
+        String naam = schoonDeelNaam(ruwNaam, mime);
+        String echtMime = (mime.isEmpty() || "*/*".equals(mime) || "application/octet-stream".equals(mime)) ? mimeVoor(naam) : mime;
+        if (!isOndersteund(naam, echtMime)) {
+            return new OpslagResultaat(false, "Dit bestandstype (" + naam + ") kan ik niet uitlezen.");
+        }
+        if (grootte > MAX_BYTES) {
+            return new OpslagResultaat(false, naam + " is groter dan 50 MB.");
+        }
+        try {
+            if (voortgang != null) voortgang.op(0, "Ik stuur " + naam + " door naar Lara…");
+            JSONObject meta = new JSONObject()
+                    .put("naam", naam)
+                    .put("mime", echtMime)
+                    .put("gesprek", 1)
+                    .put("bron", "delen")
+                    .put("vraag", vraag == null ? "" : vraag.trim());
+            String metaB64 = Base64.encodeToString(meta.toString().getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
+            try (InputStream in = r.openInputStream(uri)) {
+                if (in == null) return new OpslagResultaat(false, "Ik kon " + naam + " niet openen op je telefoon.");
+                Server.Voortgang meld = voortgang == null ? null : (pct, tekst) -> voortgang.op(pct, "Ik stuur " + naam + " door…");
+                JSONObject antw = server.uploadBestand("/api/chat-upload", in, grootte, metaB64, 300_000, meld);
+                String fout = antw.optString("fout");
+                if (!fout.isEmpty()) return new OpslagResultaat(false, fout);
+                return new OpslagResultaat(true, naam + " doorgestuurd naar Lara.");
+            }
+        } catch (IOException | JSONException | SecurityException e) {
+            String msg = e.getMessage();
+            return new OpslagResultaat(false, msg == null || msg.isEmpty() ? "Het doorsturen van " + naam + " lukte niet." : msg);
         }
     }
 
@@ -308,6 +381,47 @@ final class Documenten {
                 }
             }
         } catch (RuntimeException e) { /* map tijdelijk niet leesbaar */ }
+    }
+
+    static String extensieVoorMime(String mime) {
+        if (mime == null) return "";
+        String m = mime.toLowerCase(Locale.ROOT).trim();
+        int semi = m.indexOf(';');
+        if (semi >= 0) m = m.substring(0, semi).trim();
+        switch (m) {
+            case "application/pdf": return ".pdf";
+            case "application/vnd.openxmlformats-officedocument.wordprocessingml.document": return ".docx";
+            case "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": return ".xlsx";
+            case "application/vnd.openxmlformats-officedocument.presentationml.presentation": return ".pptx";
+            case "application/vnd.oasis.opendocument.text": return ".odt";
+            case "text/csv": return ".csv";
+            case "text/markdown": return ".md";
+            case "text/plain": return ".txt";
+            case "image/jpeg":
+            case "image/jpg": return ".jpg";
+            case "image/png": return ".png";
+            case "image/webp": return ".webp";
+            default: return "";
+        }
+    }
+
+    static String schoonDeelNaam(String naam, String mime) {
+        String s = naam == null ? "" : naam.trim();
+        int slash = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
+        if (slash >= 0) s = s.substring(slash + 1);
+        s = s.replaceAll("[\\r\\n\\t:*?\"<>|]+", "_").trim();
+        if (s.isEmpty() || ".".equals(s) || "..".equals(s)) s = "gedeeld";
+        String ext = extensie(s);
+        if (ext.isEmpty()) {
+            String uitMime = extensieVoorMime(mime);
+            if (!uitMime.isEmpty()) s += uitMime;
+        }
+        return s.length() > 140 ? s.substring(0, 140) : s;
+    }
+
+    static boolean isOndersteund(String naam, String mime) {
+        if (naam != null && EXTENSIES.contains(extensie(naam))) return true;
+        return !extensieVoorMime(mime).isEmpty();
     }
 
     private static String extensie(String naam) {

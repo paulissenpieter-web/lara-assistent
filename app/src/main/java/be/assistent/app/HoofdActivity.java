@@ -5,6 +5,7 @@ import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.DownloadManager;
 import android.content.ActivityNotFoundException;
+import android.content.ClipData;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.net.Uri;
@@ -26,6 +27,11 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 import android.window.OnBackInvokedDispatcher;
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
+import org.json.JSONException;
+import org.json.JSONObject;
 
 /** Toont de pagina van de assistent. */
 public class HoofdActivity extends Activity {
@@ -133,8 +139,104 @@ public class HoofdActivity extends Activity {
             if (vertrouwd && !mislukt) web.evaluateJavascript("location.hash = ''; location.hash = '" + naar + "'", null);
             else anker = "#" + naar;
         }
+        if (Intent.ACTION_SEND.equals(wat) || Intent.ACTION_SEND_MULTIPLE.equals(wat)) {
+            verwerkGedeeld(i, wat);
+        }
         // LUISTER hoeft hier niets: onResume zet de thuisluisteraar aan.
         setIntent(new Intent(this, HoofdActivity.class));
+    }
+
+    private void verwerkGedeeld(Intent i, String wat) {
+        Keuzes k = new Keuzes(this);
+        if (k.adressen().isEmpty()) {
+            Toast.makeText(this, "Stel eerst het adres van je assistent in.", Toast.LENGTH_LONG).show();
+            return;
+        }
+        List<Uri> uris = new ArrayList<>();
+        if (Intent.ACTION_SEND.equals(wat)) {
+            Uri u = i.getParcelableExtra(Intent.EXTRA_STREAM, Uri.class);
+            if (u != null) uris.add(u);
+        } else {
+            ArrayList<Uri> lijst = i.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri.class);
+            if (lijst != null) {
+                for (Uri u : lijst) if (u != null && !uris.contains(u)) uris.add(u);
+            }
+        }
+        if (uris.isEmpty() && i.getClipData() != null) {
+            ClipData cd = i.getClipData();
+            for (int n = 0; n < cd.getItemCount(); n++) {
+                Uri u = cd.getItemAt(n).getUri();
+                if (u != null && !uris.contains(u)) uris.add(u);
+            }
+        }
+        CharSequence ruwTekst = i.getCharSequenceExtra(Intent.EXTRA_TEXT);
+        CharSequence ruwOnd = i.getCharSequenceExtra(Intent.EXTRA_SUBJECT);
+        String tekst = ruwTekst == null ? "" : ruwTekst.toString().trim();
+        String onderwerp = ruwOnd == null ? "" : ruwOnd.toString().trim();
+        if (uris.isEmpty() && tekst.isEmpty()) {
+            Toast.makeText(this, "Niets ontvangen om door te sturen.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (!vertrouwd || mislukt) anker = "#gesprek";
+        if (!uris.isEmpty()) {
+            int max = Math.min(uris.size(), 5);
+            List<Uri> teDoen = new ArrayList<>(uris.subList(0, max));
+            String vraag = !tekst.isEmpty() ? tekst : onderwerp;
+            Toast.makeText(this, max == 1 ? "Bestand doorsturen naar Lara…" : max + " bestanden doorsturen naar Lara…", Toast.LENGTH_SHORT).show();
+            new Thread(() -> {
+                Server server = new Server(getApplicationContext());
+                int ok = 0;
+                String laatsteFout = "";
+                for (int idx = 0; idx < teDoen.size(); idx++) {
+                    Uri u = teDoen.get(idx);
+                    int nr = idx + 1;
+                    Documenten.OpslagResultaat r = Documenten.stuurGedeeld(getApplicationContext(), server, u, idx == 0 ? vraag : "", (pct, st) -> {
+                        String label = teDoen.size() > 1 ? "(" + nr + "/" + teDoen.size() + ") " + st : st;
+                        stuurAppEvent("doc_status", label, pct);
+                    });
+                    if (r.gelukt) ok++;
+                    else laatsteFout = r.tekst;
+                }
+                stuurAppEvent("doc_status", "", -1);
+                String meldingUit = ok > 0
+                        ? (ok == 1 ? "Doorgestuurd naar Lara." : ok + " bestanden doorgestuurd naar Lara.") + (laatsteFout.isEmpty() ? "" : " Let op: " + laatsteFout)
+                        : (laatsteFout.isEmpty() ? "Doorsturen naar Lara lukte niet." : laatsteFout);
+                int geslaagd = ok;
+                runOnUiThread(() -> {
+                    if (isDestroyed()) return;
+                    Toast.makeText(this, meldingUit, geslaagd > 0 ? Toast.LENGTH_SHORT : Toast.LENGTH_LONG).show();
+                    if (geslaagd > 0) stuurAppEvent("ververs", "gesprek", 0);
+                });
+            }, "delen-bestand").start();
+            return;
+        }
+        Toast.makeText(this, "Tekst doorsturen naar Lara…", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            String fout = "";
+            try {
+                JSONObject antw = new Server(getApplicationContext()).json("/api/deel-tekst",
+                        new JSONObject().put("tekst", tekst).put("onderwerp", onderwerp).put("gesprek", 1), 60_000);
+                fout = antw.optString("fout");
+            } catch (IOException | JSONException e) {
+                fout = e.getMessage() == null || e.getMessage().isEmpty() ? "Doorsturen lukte niet." : e.getMessage();
+            }
+            String eindFout = fout;
+            runOnUiThread(() -> {
+                if (isDestroyed()) return;
+                if (eindFout.isEmpty()) {
+                    Toast.makeText(this, "Gedeeld met Lara.", Toast.LENGTH_SHORT).show();
+                    stuurAppEvent("ververs", "gesprek", 0);
+                } else {
+                    Toast.makeText(this, eindFout, Toast.LENGTH_LONG).show();
+                }
+            });
+        }, "delen-tekst").start();
+    }
+
+    private void stuurAppEvent(String soort, String tekst, int waarde) {
+        try {
+            naarPagina(new JSONObject().put("soort", soort).put("tekst", tekst).put("waarde", waarde).toString());
+        } catch (JSONException e) { /* onmogelijk met vaste velden */ }
     }
 
     @Override protected void onResume() {
