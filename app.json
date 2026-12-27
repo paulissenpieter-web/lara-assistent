@@ -1,0 +1,8 @@
+{
+ "code": 21,
+ "naam": "2.10",
+ "apk": "assistent.apk",
+ "sha256": "71c5ea96a3aacb97760ab767bf2c370de7a715b0c6ca80ef3761281c433796d6",
+ "grootte": 53793268,
+ "nieuws": "feat(server): update server to version 65 and expand built-in holograms"
+}

@@ -1,0 +1,16 @@
+{
+ "uitgave": 65,
+ "nieuws": "feat(server): update server to version 65 and expand built-in holograms",
+ "bestanden": [
+  {
+   "naam": "assistent.py",
+   "link": "assistent.py",
+   "sha256": "43630dba99eac3dc2f433867a28060e96e81da1af57308ac7464d4572efc3dcd"
+  },
+  {
+   "naam": "starter.py",
+   "link": "starter.py",
+   "sha256": "c828acfe0a7fde237e25b9ffde1d5c2fc643ca43a5295e9b54719d416d2ad79a"
+  }
+ ]
+}
