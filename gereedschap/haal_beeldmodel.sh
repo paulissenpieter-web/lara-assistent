@@ -33,13 +33,21 @@ if [ ! -x "$BINAIR" ]; then
   echo ""
   echo "Stap 2/3: stable-diffusion.cpp ophalen en compileren (5 tot 15 minuten)..."
   BRON="$DOELMAP/src-sd-cpp"
-  rm -rf "$BRON"
-  git clone --depth 1 --recursive https://github.com/leejet/stable-diffusion.cpp.git "$BRON"
+  if [ ! -f "$BRON/CMakeLists.txt" ] || [ ! -f "$BRON/ggml/CMakeLists.txt" ]; then
+    rm -rf "$BRON"
+    git clone --depth 1 --recursive https://github.com/leejet/stable-diffusion.cpp.git "$BRON"
+  fi
+  rm -rf "$BRON/build"
+  # In Termux faalt de meegeleverde libwebp op ontbrekende Android NDK cpufeatures; we bewaren toch alleen PNG.
   cmake -S "$BRON" -B "$BRON/build" \
     -DCMAKE_BUILD_TYPE=Release \
     -DBUILD_SHARED_LIBS=OFF \
-    -DSD_BUILD_EXAMPLES=ON
-  cmake --build "$BRON/build" --config Release -j 4
+    -DSD_BUILD_EXAMPLES=ON \
+    -DSD_WEBP=OFF \
+    -DSD_WEBM=OFF \
+    -DSD_OPUS=OFF \
+    -DSD_OPENSSL=OFF
+  cmake --build "$BRON/build" --config Release --target sd-cli -j 4
   if [ -x "$BRON/build/bin/sd-cli" ]; then
     cp "$BRON/build/bin/sd-cli" "$BINAIR"
   elif [ -x "$BRON/build/bin/sd" ]; then
@@ -58,10 +66,10 @@ echo ""
 echo "Stap 3/3: Gekwantiseerd beeldmodel ophalen..."
 if [ "$SOORT" = "turbo" ]; then
   BESTAND="$DOELMAP/sdxl-turbo-q4_0.gguf"
-  URL="https://huggingface.co/gpustack/sdxl-turbo-GGUF/resolve/main/sdxl-turbo-q4_0.gguf"
+  URL="https://huggingface.co/FraserB-dev/sdxl-turbo-gguf/resolve/main/sdxl_turbo-q4_0.gguf"
 else
-  BESTAND="$DOELMAP/sd-v1-5-q4_k.gguf"
-  URL="https://huggingface.co/second-state/stable-diffusion-v1-5-GGUF/resolve/main/stable-diffusion-v1-5-pruned-emaonly-Q4_K.gguf"
+  BESTAND="$DOELMAP/sd-v1-5-q4_0.gguf"
+  URL="https://huggingface.co/second-state/stable-diffusion-v1-5-GGUF/resolve/main/stable-diffusion-v1-5-pruned-emaonly-Q4_0.gguf"
 fi
 
 if [ ! -f "$BESTAND" ]; then

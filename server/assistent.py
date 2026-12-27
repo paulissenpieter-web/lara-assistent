@@ -77,7 +77,7 @@ from zoneinfo import ZoneInfo
 
 # ---------------------------------------------------------------- 1. Instellingen
 
-UITGAVE = 63  # het updateprogramma leest deze regel
+UITGAVE = 64  # het updateprogramma leest deze regel
 MAP = Path(__file__).resolve().parent
 DATABASE = Path(os.environ.get("ASSISTENT_DB", MAP / "assistent.db"))
 CLOUD_BESTAND = Path(os.environ.get("ASSISTENT_CLOUD", MAP / "cloud.json"))
@@ -27572,7 +27572,7 @@ def installeer_beeld():
     """Opdracht 'assistent beeld [sd15|turbo]': installeert stable-diffusion.cpp en een compact lokaal beeldmodel in Termux."""
     keuze = (sys.argv[2] if len(sys.argv) > 2 else "sd15").strip().lower()
     if keuze not in ("sd15", "turbo"):
-        sys.exit("Kies uit: sd15 (compact ~1,1 GB) of turbo (SDXL-Turbo ~2,1 GB, 4 stappen).")
+        sys.exit("Kies uit: sd15 (compact ~1,5 GB) of turbo (SDXL-Turbo ~2,7 GB, 4 stappen).")
     script = MAP.parent / "gereedschap" / "haal_beeldmodel.sh"
     if script.is_file():
         res = subprocess.run(["bash", str(script), keuze, str(BEELD_MAP)], check=False)
@@ -27588,10 +27588,22 @@ def installeer_beeld():
     binair = BEELD_MAP / "sd-cli"
     if not binair.is_file():
         bron = BEELD_MAP / "src-sd-cpp"
-        shutil.rmtree(bron, ignore_errors=True)
-        voer_uit(["git", "clone", "--depth", "1", "--recursive", "https://github.com/leejet/stable-diffusion.cpp.git", str(bron)])
-        voer_uit(["cmake", "-S", str(bron), "-B", str(bron / "build"), "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_SHARED_LIBS=OFF", "-DSD_BUILD_EXAMPLES=ON"])
-        voer_uit(["cmake", "--build", str(bron / "build"), "--config", "Release", "-j", "4"])
+        if not ((bron / "CMakeLists.txt").is_file() and (bron / "ggml" / "CMakeLists.txt").is_file()):
+            shutil.rmtree(bron, ignore_errors=True)
+            voer_uit(["git", "clone", "--depth", "1", "--recursive", "https://github.com/leejet/stable-diffusion.cpp.git", str(bron)])
+        shutil.rmtree(bron / "build", ignore_errors=True)
+        # In Termux faalt de meegeleverde libwebp op ontbrekende Android NDK cpufeatures; we bewaren toch alleen PNG.
+        voer_uit([
+            "cmake", "-S", str(bron), "-B", str(bron / "build"),
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DBUILD_SHARED_LIBS=OFF",
+            "-DSD_BUILD_EXAMPLES=ON",
+            "-DSD_WEBP=OFF",
+            "-DSD_WEBM=OFF",
+            "-DSD_OPUS=OFF",
+            "-DSD_OPENSSL=OFF",
+        ])
+        voer_uit(["cmake", "--build", str(bron / "build"), "--config", "Release", "--target", "sd-cli", "-j", "4"])
         gevonden = next((bron / "build" / "bin" / n for n in ("sd-cli", "sd") if (bron / "build" / "bin" / n).is_file()), None)
         if not gevonden:
             sys.exit("Kon gecompileerde sd-cli niet vinden.")
@@ -27599,9 +27611,9 @@ def installeer_beeld():
         os.chmod(binair, 0o755)
         shutil.rmtree(bron, ignore_errors=True)
     if keuze == "turbo":
-        doel, url = BEELD_MAP / "sdxl-turbo-q4_0.gguf", "https://huggingface.co/gpustack/sdxl-turbo-GGUF/resolve/main/sdxl-turbo-q4_0.gguf"
+        doel, url = BEELD_MAP / "sdxl-turbo-q4_0.gguf", "https://huggingface.co/FraserB-dev/sdxl-turbo-gguf/resolve/main/sdxl_turbo-q4_0.gguf"
     else:
-        doel, url = BEELD_MAP / "sd-v1-5-q4_k.gguf", "https://huggingface.co/second-state/stable-diffusion-v1-5-GGUF/resolve/main/stable-diffusion-v1-5-pruned-emaonly-Q4_K.gguf"
+        doel, url = BEELD_MAP / "sd-v1-5-q4_0.gguf", "https://huggingface.co/second-state/stable-diffusion-v1-5-GGUF/resolve/main/stable-diffusion-v1-5-pruned-emaonly-Q4_0.gguf"
     if not doel.is_file():
         download(url, doel, naam=f"beeldmodel ({keuze})")
     print(f"\nKlaar! Lara herkent je lokale foto-generator nu automatisch ({binair.name} + {doel.name}).")
