@@ -11,6 +11,29 @@ const HOST = '0.0.0.0';
 
 const DOCS = ['HANDOFF.md', 'AGENTS.md', 'DECISIONS.md', 'CLAUDE.md', 'LEESMIJ.md'];
 
+const HOLO_UITBREIDING_DIR = path.join(root, 'hologram-nieuw', 'holo-uitbreiding');
+const HOLO_NIEUW_DIR = path.join(root, 'hologram-nieuw', 'lara-hologram-4modellen (2)', 'holo-assets');
+const HOLO_APP_DIR = path.join(root, 'app', 'src', 'main', 'assets', 'hologram');
+const HOLO_JS_TOEGESTAAN = new Set(['spraak.js', 'leven.js', 'mond.js']);
+const HOLO_BESTAAND_TOEGESTAAN = new Set(['kat.webp', 'tekenfilm.webp']);
+const HOLO_WEBP_PATROON = /^[a-z]+\.webp$/;
+
+function stuurBestand(res, volledigPad, mime, cache = 'public, max-age=3600') {
+  try {
+    const data = fs.readFileSync(volledigPad);
+    res.writeHead(200, {
+      'Content-Type': mime,
+      'Content-Length': String(data.length),
+      'Cache-Control': cache,
+      'X-Content-Type-Options': 'nosniff',
+    });
+    res.end(data);
+  } catch {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Bestand niet gevonden.');
+  }
+}
+
 const DOWNLOADS = [
   { pad: 'versie.properties', groep: 'code', status: 'Gewijzigd', uitleg: 'App-versie verhoogd naar 2.8 (code 19)' },
   { pad: 'app/src/main/java/be/assistent/app/Documenten.java', groep: 'code', status: 'Gewijzigd', uitleg: 'Foto-scan (max 1000), schrijftoestemming, slaOp() en max 50 MB' },
@@ -298,6 +321,7 @@ function pagina(actiefDoc, tab) {
   const v = leesVersies();
   const inhoud = isDownloads ? '' : leesTekst(doc);
   const nav = [
+    `<a href="/" class="dl-tab">Hologram Lookbook</a>`,
     `<a href="/?tab=downloads" class="${isDownloads ? 'actief' : 'dl-tab'}">Downloads</a>`,
     ...DOCS.map(
       (d) =>
@@ -463,6 +487,55 @@ const server = http.createServer((req, res) => {
       res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end('ZIP maken mislukte.');
     }
+    return;
+  }
+  if (url.pathname.startsWith('/hologram-assets/')) {
+    const naam = url.pathname.slice('/hologram-assets/'.length);
+    if (!HOLO_WEBP_PATROON.test(naam)) {
+      res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Ongeldige bestandsnaam.');
+      return;
+    }
+    const uitbreidingPad = path.resolve(HOLO_UITBREIDING_DIR, naam);
+    if (uitbreidingPad.startsWith(HOLO_UITBREIDING_DIR + path.sep) && fs.existsSync(uitbreidingPad)) {
+      stuurBestand(res, uitbreidingPad, 'image/webp', 'no-store');
+      return;
+    }
+    const volledig = path.resolve(HOLO_NIEUW_DIR, naam);
+    if (!volledig.startsWith(HOLO_NIEUW_DIR + path.sep)) {
+      res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Verboden pad.');
+      return;
+    }
+    stuurBestand(res, volledig, 'image/webp', 'no-store');
+    return;
+  }
+  if (url.pathname.startsWith('/bestaand-hologram/')) {
+    const naam = url.pathname.slice('/bestaand-hologram/'.length);
+    if (!HOLO_BESTAAND_TOEGESTAAN.has(naam)) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Bestand niet gevonden.');
+      return;
+    }
+    stuurBestand(res, path.join(HOLO_APP_DIR, naam), 'image/webp');
+    return;
+  }
+  if (url.pathname.startsWith('/hologram-js/')) {
+    const naam = url.pathname.slice('/hologram-js/'.length);
+    if (!HOLO_JS_TOEGESTAAN.has(naam)) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Script niet gevonden.');
+      return;
+    }
+    stuurBestand(res, path.join(HOLO_APP_DIR, naam), 'application/javascript; charset=utf-8');
+    return;
+  }
+  if (url.pathname === '/holo-plaat.mjs') {
+    stuurBestand(res, path.join(hier, 'holo-plaat.mjs'), 'application/javascript; charset=utf-8', 'no-store');
+    return;
+  }
+  if (url.pathname === '/hologram' || (url.pathname === '/' && !url.searchParams.has('tab') && !url.searchParams.has('doc'))) {
+    stuurBestand(res, path.join(hier, 'hologram.html'), 'text/html; charset=utf-8', 'no-store');
     return;
   }
   if (url.pathname === '/api/overzicht') {

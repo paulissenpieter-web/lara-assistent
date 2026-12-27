@@ -47,6 +47,8 @@ final class Server {
                 if (!naam.isEmpty()) keuzes.zetNaam(naam);
                 JSONObject namen = s.optJSONObject("namen");
                 for (String wie : new String[]{Keuzes.AURORA, Keuzes.BARBARA}) if (namen != null) keuzes.zetNaam(wie, namen.optString(wie, ""));
+                JSONObject sit = s.optJSONObject("situatie");
+                if (sit != null) keuzes.zetSituatie(sit.optString("actief", ""));
                 return basis = a;
             } catch (IOException e) { /* volgende proberen */ }
         }

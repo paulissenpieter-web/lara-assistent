@@ -331,4 +331,58 @@ public class KernTest {
             assertTrue(vlag, Opdracht.KAN.contains(vlag));
         }
     }
+
+    @Test public void hologramCatalogusEnRotatie() {
+        // Verwijderde stijlen en onbekende waarden vallen veilig terug op Tekenfilm
+        assertEquals("tekenfilm", HoloCatalogus.schoonModel("aquarel"));
+        assertEquals("tekenfilm", HoloCatalogus.schoonModel("strip"));
+        assertEquals("tekenfilm", HoloCatalogus.schoonModel(""));
+        assertEquals("tekenfilm", HoloCatalogus.schoonModel(null));
+        assertFalse(HoloCatalogus.isFotoModel("tekenfilm"));
+        assertFalse(HoloCatalogus.isFotoModel("kat"));
+        assertEquals("", HoloCatalogus.kiesBeeld("tekenfilm", HoloCatalogus.WERK, List.of(), "", "", 0));
+        assertEquals("", HoloCatalogus.kiesBeeld("kat", HoloCatalogus.THUIS, List.of(), "", "", 0));
+
+        // Alle vijf nieuwe modellen zijn bekend als fotomodel
+        for (String id : new String[]{"lara", "elena", "nina", "zara", "zora"}) {
+            assertTrue(id, HoloCatalogus.isBekend(id));
+            assertTrue(id, HoloCatalogus.isFotoModel(id));
+        }
+
+        // Zara: outfit + kapsel combinaties én terugval op outfit zonder kapselvariant
+        assertEquals("zarahoogstaart", HoloCatalogus.kiesBeeld("zara", HoloCatalogus.WERK, List.of("jumpsuit"), "hoogstaart", "zwart", 0));
+        assertEquals("zaracoltruihoogstaart", HoloCatalogus.kiesBeeld("zara", HoloCatalogus.THUIS, List.of("coltrui"), "hoogstaart", "zwart", 0));
+        assertEquals("zaraonesiezijstaart", HoloCatalogus.kiesBeeld("zara", HoloCatalogus.NACHT, List.of("onesie"), "zijstaart", "zwart", 0));
+        assertEquals("zarablazer", HoloCatalogus.kiesBeeld("zara", HoloCatalogus.WERK, List.of("blazer"), "hoogstaart", "zwart", 0));
+
+        // Zora: jumpsuit + kapsel combinatie
+        assertEquals("zorahalfop", HoloCatalogus.kiesBeeld("zora", HoloCatalogus.WERK, List.of("jumpsuit"), "halfop", "zwart", 0));
+
+        // Lara/Elena/Nina: afwijkende haarkleur of kapsel op basisoutfit
+        assertEquals("klkoper", HoloCatalogus.kiesBeeld("lara", HoloCatalogus.WERK, List.of("blazer"), "lang", "koper", 0));
+        assertEquals("plarabun", HoloCatalogus.kiesBeeld("lara", HoloCatalogus.WERK, List.of("blazer"), "bun", "kastanje", 0));
+        assertEquals("pelenakoper", HoloCatalogus.kiesBeeld("elena", HoloCatalogus.WERK, List.of("blazer"), "lang", "koper", 0));
+        assertEquals("pninazwart", HoloCatalogus.kiesBeeld("nina", HoloCatalogus.WERK, List.of("blazer"), "lang", "zwart", 0));
+
+        // Dagelijkse rotatie over meerdere gekoppelde outfits
+        List<String> werk = List.of("blazer", "jumpsuit", "coltrui");
+        assertEquals("zarablazer", HoloCatalogus.kiesBeeld("zara", HoloCatalogus.WERK, werk, "los", "zwart", 0));
+        assertEquals("zaravierbasis", HoloCatalogus.kiesBeeld("zara", HoloCatalogus.WERK, werk, "los", "zwart", 1));
+        assertEquals("zaracoltrui", HoloCatalogus.kiesBeeld("zara", HoloCatalogus.WERK, werk, "los", "zwart", 2));
+        assertEquals("zarablazer", HoloCatalogus.kiesBeeld("zara", HoloCatalogus.WERK, werk, "los", "zwart", 3));
+
+        // Lege of ongeldige outfitlijst valt terug op standaardoutfits van de situatie
+        assertEquals("zaraonesie", HoloCatalogus.kiesBeeld("zara", HoloCatalogus.NACHT, List.of("onbekend"), "los", "zwart", 0));
+
+        // Situatie-herkenning: server-waarde krijgt voorrang, anders tijd van de dag
+        java.time.LocalDateTime maandagWerk = java.time.LocalDateTime.of(2026, 12, 28, 10, 0);
+        java.time.LocalDateTime maandagAvond = java.time.LocalDateTime.of(2026, 12, 28, 19, 30);
+        java.time.LocalDateTime nacht = java.time.LocalDateTime.of(2026, 12, 28, 23, 15);
+        java.time.LocalDateTime zondag = java.time.LocalDateTime.of(2026, 12, 27, 11, 0);
+        assertEquals(HoloCatalogus.WERK, HoloCatalogus.effectieveSituatie("auto", maandagWerk));
+        assertEquals(HoloCatalogus.THUIS, HoloCatalogus.effectieveSituatie("", maandagAvond));
+        assertEquals(HoloCatalogus.NACHT, HoloCatalogus.effectieveSituatie("auto", nacht));
+        assertEquals(HoloCatalogus.THUIS, HoloCatalogus.effectieveSituatie("", zondag));
+        assertEquals(HoloCatalogus.NACHT, HoloCatalogus.effectieveSituatie("nacht", maandagWerk));
+    }
 }

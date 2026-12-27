@@ -83,7 +83,7 @@ final class Hologram {
                         | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON, PixelFormat.TRANSLUCENT);
         p.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
         p.setTitle("Hologram");
-        HoloBeeld b = new HoloBeeld(c, k.gezicht(), k.naam(GesprekDienst.wie), Hologram::klikWeg, Hologram::verberg);
+        HoloBeeld b = new HoloBeeld(c, k.gezicht(), k.hologramBeeld(), k.naam(GesprekDienst.wie), Hologram::klikWeg, Hologram::verberg);
         w.addView(b, p);
         venster = w;
         neem(b);

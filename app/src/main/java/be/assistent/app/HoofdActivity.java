@@ -264,9 +264,16 @@ public class HoofdActivity extends Activity {
     @Override protected void onPause() { super.onPause(); if (vertrouwd && !mislukt) leesGezicht(); CookieManager.getInstance().flush(); }
     @Override protected void onStop() { super.onStop(); if (brug != null) { brug.kijkMee(false); brug.stopAlles(); } }
 
-    /** Welke tekenstijl je op Home koos, zodat ze er boven andere apps hetzelfde uitziet. */
+    /** Welke tekenstijl je op Home koos, tenzij je in de app al een eigen fotomodel koos. */
     private void leesGezicht() {
-        web.evaluateJavascript("localStorage.getItem('gezicht')", s -> { if (s != null && s.matches("\"[a-z]{2,20}\"")) new Keuzes(this).zetGezicht(s.substring(1, s.length() - 1)); });
+        Keuzes k = new Keuzes(this);
+        if (HoloCatalogus.isFotoModel(k.gezicht())) return;
+        web.evaluateJavascript("localStorage.getItem('gezicht')", s -> {
+            if (s != null && s.matches("\"[a-z]{2,20}\"")) {
+                String stijl = s.substring(1, s.length() - 1);
+                if (HoloCatalogus.isBekend(stijl)) k.zetGezicht(stijl);
+            }
+        });
     }
 
     /** Eén keer, zodra de app haar gewone werk kan doen. Later kan het nog bij Instellingen van de app. */

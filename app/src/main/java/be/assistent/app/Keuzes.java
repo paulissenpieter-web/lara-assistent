@@ -142,9 +142,72 @@ final class Keuzes {
     void zetHologramDonker(boolean aan) { p.edit().putBoolean("hologram_donker", aan).apply(); }
     boolean hologramGevraagd() { return p.getBoolean("hologram_gevraagd", false); }
     void zetHologramGevraagd() { p.edit().putBoolean("hologram_gevraagd", true).apply(); }
-    /** De tekenstijl van Home. Een stijl die de app niet kent, wordt Tekenfilm. */
-    String gezicht() { String s = p.getString("gezicht", ""); return java.util.Arrays.asList("aquarel", "strip", "kat").contains(s) ? s : "tekenfilm"; }
-    void zetGezicht(String s) { p.edit().putString("gezicht", s).apply(); }
+    /** De gekozen hologramstijl of het gekozen model. Verwijderde of onbekende stijlen worden Tekenfilm. */
+    String gezicht() { return HoloCatalogus.schoonModel(p.getString("gezicht", "")); }
+    void zetGezicht(String s) { p.edit().putString("gezicht", HoloCatalogus.schoonModel(s)).apply(); }
+
+    String kapsel(String modelId) {
+        HoloCatalogus.Model m = HoloCatalogus.model(modelId);
+        String s = p.getString("holo_kapsel_" + m.id(), "");
+        HoloCatalogus.Keuze k = m.zoekKapsel(s);
+        return k == null ? "" : k.id();
+    }
+    void zetKapsel(String modelId, String kapselId) {
+        HoloCatalogus.Model m = HoloCatalogus.model(modelId);
+        p.edit().putString("holo_kapsel_" + m.id(), kapselId == null ? "" : kapselId).apply();
+    }
+
+    String haarkleur(String modelId) {
+        HoloCatalogus.Model m = HoloCatalogus.model(modelId);
+        String s = p.getString("holo_kleur_" + m.id(), "");
+        HoloCatalogus.Keuze k = m.zoekKleur(s);
+        return k == null ? "" : k.id();
+    }
+    void zetHaarkleur(String modelId, String kleurId) {
+        HoloCatalogus.Model m = HoloCatalogus.model(modelId);
+        p.edit().putString("holo_kleur_" + m.id(), kleurId == null ? "" : kleurId).apply();
+    }
+
+    /** Gekoppelde outfits voor een model en situatie (werk/thuis/nacht); nooit leeg voor fotomodellen. */
+    List<String> situatieOutfits(String modelId, String situatie) {
+        HoloCatalogus.Model m = HoloCatalogus.model(modelId);
+        String ruw = p.getString("holo_outfits_" + m.id() + "_" + situatie, "");
+        List<String> gekozen = new ArrayList<>();
+        if (!ruw.isEmpty()) {
+            for (String deel : ruw.split(",")) {
+                String schoon = deel.trim();
+                if (!schoon.isEmpty()) gekozen.add(schoon);
+            }
+        }
+        return HoloCatalogus.geldigeOutfits(m, gekozen, situatie);
+    }
+    void zetSituatieOutfits(String modelId, String situatie, List<String> outfits) {
+        HoloCatalogus.Model m = HoloCatalogus.model(modelId);
+        List<String> schoon = HoloCatalogus.geldigeOutfits(m, outfits, situatie);
+        p.edit().putString("holo_outfits_" + m.id() + "_" + situatie, String.join(",", schoon)).apply();
+    }
+
+    /** Laatst gekende situatie van de server (werk, thuis, nacht of auto). */
+    String situatie() { return p.getString("situatie", ""); }
+    void zetSituatie(String s) { p.edit().putString("situatie", s == null ? "" : s.trim()).apply(); }
+
+    /** Actieve situatie voor het hologram: server-situatie indien bekend, anders volgens het uur van de dag. */
+    String actieveSituatie() { return HoloCatalogus.effectieveSituatie(situatie(), java.time.LocalDateTime.now()); }
+
+    /** Portretbestand (zonder .webp) voor het huidige model, de actieve situatie en de datum van vandaag. */
+    String hologramBeeld() {
+        String modelId = gezicht();
+        if (!HoloCatalogus.isFotoModel(modelId)) return "";
+        String sit = actieveSituatie();
+        return HoloCatalogus.kiesBeeld(
+                modelId,
+                sit,
+                situatieOutfits(modelId, sit),
+                kapsel(modelId),
+                haarkleur(modelId),
+                java.time.LocalDate.now().toEpochDay()
+        );
+    }
 
     boolean zelfBijwerken() { return p.getBoolean("bijwerken", true); }
     void zetZelfBijwerken(boolean aan) { p.edit().putBoolean("bijwerken", aan).apply(); }

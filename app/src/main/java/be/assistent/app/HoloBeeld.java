@@ -30,7 +30,7 @@ final class HoloBeeld extends FrameLayout {
     private String fase = "luister", zin;
 
     @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
-    HoloBeeld(Context c, String stijl, String naam, Runnable klikWeg, Runnable verberg) {
+    HoloBeeld(Context c, String stijl, String beeld, String naam, Runnable klikWeg, Runnable verberg) {
         super(c);
         web = new WebView(c);
         web.setBackgroundColor(Color.TRANSPARENT);
@@ -38,7 +38,7 @@ final class HoloBeeld extends FrameLayout {
         web.getSettings().setAllowFileAccess(false);
         web.getSettings().setAllowContentAccess(false);
         web.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
-        web.addJavascriptInterface(new Brug(stijl), "app");
+        web.addJavascriptInterface(new Brug(stijl, beeld), "app");
         web.setWebViewClient(new WebViewClient() {
             @Override public WebResourceResponse shouldInterceptRequest(WebView w, WebResourceRequest r) { return bestand(r.getUrl().toString()); }
             @Override public boolean shouldOverrideUrlLoading(WebView w, WebResourceRequest r) { return true; }
@@ -70,16 +70,19 @@ final class HoloBeeld extends FrameLayout {
         String naam = link.startsWith(BASIS) ? link.substring(BASIS.length()) : "";
         String soort = naam.endsWith(".js") ? "text/javascript" : naam.endsWith(".webp") ? "image/webp" : "text/html";
         try {
-            if (naam.matches("[a-z]+\\.(html|js|webp)")) return new WebResourceResponse(soort, "utf-8", getContext().getAssets().open("hologram/" + naam));
+            if (naam.matches("[a-z]+(-[a-z]+)?\\.(html|js|webp)|modellen/[a-z]+\\.webp")) {
+                return new WebResourceResponse(soort, "utf-8", getContext().getAssets().open("hologram/" + naam));
+            }
         } catch (IOException e) { /* bestaat niet */ }
         return new WebResourceResponse("text/plain", "utf-8", 404, "Niet gevonden", Map.of(), new ByteArrayInputStream(new byte[0]));
     }
 
     private final class Brug {
-        private final String stijl;
-        Brug(String s) { stijl = s; }
+        private final String stijl, beeld;
+        Brug(String s, String b) { stijl = s; beeld = b == null ? "" : b; }
         @JavascriptInterface public double luid() { return Microfoon.luid; }
         @JavascriptInterface public String stijl() { return stijl; }
+        @JavascriptInterface public String beeld() { return beeld; }
         @JavascriptInterface public void klaar() {
             hoofd.post(() -> {
                 klaar = true;

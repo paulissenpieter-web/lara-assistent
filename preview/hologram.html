@@ -1,0 +1,2278 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Lara · Hologram Studio &amp; Modelkeuze</title>
+  <meta name="description" content="Interactief hologram-lookbook om Lara, Elena, Nina en Zara met kledij, kapsels en haarkleuren te bekijken en te selecteren voor de app.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --canvas: #07130F;
+      --canvas-diep: #040B09;
+      --oppervlak: #0E1D18;
+      --oppervlak-2: #132620;
+      --oppervlak-hover: #183029;
+      --rand: #1F3B33;
+      --rand-sterk: #2E574C;
+      --accent: #17695A;
+      --accent-helder: #6FCBB6;
+      --accent-zacht: rgba(111, 203, 182, 0.14);
+      --tekst: #EAF5F1;
+      --tekst-zacht: #9AB7AE;
+      --tekst-gedempt: #6E8F85;
+      --waarschuwing: #F3CA82;
+      --fout: #F2A391;
+      --font-sans: 'Plus Jakarta Sans', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+      --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+      --radius-s: 8px;
+      --radius-m: 12px;
+      --radius-l: 16px;
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font: 14px/1.5 var(--font-sans);
+      color: var(--tekst);
+      background:
+        radial-gradient(ellipse 70% 45% at 15% 0%, rgba(23, 105, 90, 0.24) 0%, transparent 65%),
+        linear-gradient(180deg, var(--canvas) 0%, var(--canvas-diep) 100%);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* 3-Zone Top Bar */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      display: grid;
+      grid-template-columns: auto 1fr auto;
+      align-items: center;
+      gap: 20px;
+      padding: 12px 24px;
+      background: rgba(7, 19, 15, 0.88);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--rand);
+    }
+
+    .merk {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      text-decoration: none;
+      color: var(--tekst);
+      white-space: nowrap;
+    }
+    .merk-stip {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--accent-helder);
+      box-shadow: 0 0 12px rgba(111, 203, 182, 0.65);
+      flex-shrink: 0;
+    }
+    .merk-naam {
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+
+    .hoofdnav {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    .hoofdnav::-webkit-scrollbar { display: none; }
+    .hoofdnav a {
+      color: var(--tekst-zacht);
+      text-decoration: none;
+      font-size: 13.5px;
+      font-weight: 500;
+      padding: 6px 12px;
+      border-radius: var(--radius-s);
+      white-space: nowrap;
+      transition: color 0.15s, background 0.15s;
+    }
+    .hoofdnav a:hover {
+      color: var(--tekst);
+      background: rgba(255, 255, 255, 0.05);
+    }
+    .hoofdnav a.actief {
+      color: var(--tekst);
+      background: var(--oppervlak-2);
+    }
+
+    .cta-knop {
+      appearance: none;
+      border: 1px solid rgba(111, 203, 182, 0.45);
+      background: var(--accent);
+      color: #FFFFFF;
+      font: 600 13px/1 var(--font-sans);
+      padding: 10px 16px;
+      border-radius: var(--radius-s);
+      cursor: pointer;
+      white-space: nowrap;
+      transition: filter 0.15s, transform 0.12s;
+    }
+    .cta-knop:hover { filter: brightness(1.12); }
+    .cta-knop:active { transform: translateY(1px); }
+
+    @media (max-width: 820px) {
+      .topbar {
+        grid-template-columns: 1fr auto;
+        padding: 10px 14px;
+        gap: 10px;
+      }
+      .hoofdnav {
+        grid-column: 1 / -1;
+        justify-content: flex-start;
+        order: 3;
+        padding-top: 4px;
+        border-top: 1px solid rgba(31, 59, 51, 0.6);
+      }
+    }
+
+    /* Hoofdlijst: links sticky telefoon-stage, rechts studio-configurator */
+    .studio {
+      max-width: 1320px;
+      margin: 0 auto;
+      padding: 24px 24px 56px;
+      display: grid;
+      grid-template-columns: minmax(300px, 376px) minmax(0, 1fr);
+      gap: 28px;
+      align-items: start;
+    }
+    @media (max-width: 960px) {
+      .studio {
+        grid-template-columns: 1fr;
+        padding: 16px 14px 48px;
+        gap: 20px;
+      }
+    }
+
+    /* Linkerkolom: Live Telefoon Stage */
+    .podium-kolom {
+      position: sticky;
+      top: 74px;
+      width: 100%;
+      max-width: 376px;
+      justify-self: center;
+    }
+    @media (max-width: 960px) {
+      .podium-kolom { position: static; max-width: 360px; }
+    }
+
+    .telefoon {
+      width: 100%;
+      aspect-ratio: 9 / 17.4;
+      border-radius: 34px;
+      border: 6px solid #192B25;
+      box-shadow:
+        0 28px 64px rgba(0, 0, 0, 0.62),
+        0 0 0 1px rgba(111, 203, 182, 0.18);
+      position: relative;
+      overflow: hidden;
+      background: #0B1517;
+      user-select: none;
+    }
+
+    .telefoon-status {
+      position: relative;
+      z-index: 3;
+      display: flex;
+      justify-content: space-between;
+      padding: 12px 22px 6px;
+      font-size: 12px;
+      font-weight: 600;
+      color: rgba(255, 255, 255, 0.88);
+    }
+    .telefoon.licht .telefoon-status { color: rgba(15, 25, 22, 0.84); }
+
+    .app-bg { position: absolute; inset: 0; z-index: 1; transition: opacity 0.25s; }
+    .bg-donker { background: linear-gradient(160deg, #13212B 0%, #0D161E 50%, #091114 100%); }
+    .bg-licht  { background: linear-gradient(180deg, #F3F6F5 0%, #E3ECE8 100%); }
+    .bg-studio { background: radial-gradient(circle at 50% 42%, #132D26 0%, #06100D 74%); }
+
+    .app-raster {
+      position: relative;
+      z-index: 2;
+      padding: 20px 20px 0;
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 12px;
+      opacity: 0.68;
+    }
+    .app-icoon {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 5px;
+      font-size: 10px;
+      color: rgba(255, 255, 255, 0.72);
+    }
+    .telefoon.licht .app-icoon { color: rgba(20, 35, 30, 0.68); }
+    .app-icoon i {
+      display: block;
+      width: 42px;
+      height: 42px;
+      border-radius: 12px;
+      background: rgba(255, 255, 255, 0.11);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+    }
+    .telefoon.licht .app-icoon i {
+      background: rgba(23, 105, 90, 0.11);
+      border-color: rgba(23, 105, 90, 0.18);
+    }
+
+    .app-kaartjes {
+      position: relative;
+      z-index: 2;
+      padding: 18px 18px 0;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      opacity: 0.48;
+    }
+    .app-kaart {
+      padding: 10px 12px;
+      border-radius: 11px;
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      font-size: 11.5px;
+      color: rgba(255, 255, 255, 0.86);
+    }
+    .telefoon.licht .app-kaart {
+      background: rgba(255, 255, 255, 0.86);
+      border-color: rgba(20, 40, 34, 0.1);
+      color: #1A2B26;
+    }
+    .app-kaart b { display: block; font-size: 11.5px; margin-bottom: 1px; }
+
+    .gloed {
+      position: absolute;
+      left: -8%;
+      right: -8%;
+      bottom: -4%;
+      height: 76%;
+      z-index: 4;
+      pointer-events: none;
+      background: radial-gradient(closest-side at 50% 56%, rgba(111, 203, 182, 0.48), rgba(111, 203, 182, 0.15) 52%, rgba(111, 203, 182, 0) 80%);
+      transition: opacity 0.25s;
+    }
+    .holo-laag {
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      height: 82%;
+      z-index: 5;
+      pointer-events: none;
+      display: flex;
+      align-items: flex-end;
+      justify-content: center;
+      filter: drop-shadow(0 0 22px rgba(111, 203, 182, 0.30));
+      mask-image: linear-gradient(to bottom, #000 0%, #000 84%, transparent 100%);
+      -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 84%, transparent 100%);
+      transition: filter 0.25s;
+    }
+    .holo-laag.zonder-gloed { filter: none; }
+    .holo-laag.geen-vervaging { mask-image: none; -webkit-mask-image: none; }
+    .holo-laag canvas { width: 100%; height: 100%; display: block; }
+    .holo-laag canvas[hidden] { display: none; }
+
+    .zoom-knop {
+      position: absolute;
+      top: 38px;
+      right: 14px;
+      z-index: 7;
+      width: 34px;
+      height: 34px;
+      border-radius: 50%;
+      background: rgba(12, 47, 41, 0.85);
+      border: 1px solid rgba(111, 203, 182, 0.32);
+      color: #FFFFFF;
+      display: grid;
+      place-items: center;
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    .zoom-knop:hover {
+      background: var(--accent);
+      border-color: var(--accent-helder);
+    }
+
+    .ondertitel {
+      position: absolute;
+      left: 14px;
+      right: 14px;
+      bottom: 54px;
+      z-index: 6;
+      text-align: center;
+      font-size: 12px;
+      line-height: 1.38;
+      color: #FFFFFF;
+      background: rgba(7, 19, 15, 0.82);
+      border: 1px solid rgba(111, 203, 182, 0.22);
+      border-radius: 10px;
+      padding: 6px 10px;
+      backdrop-filter: blur(6px);
+      opacity: 0;
+      transition: opacity 0.2s;
+      pointer-events: none;
+    }
+    .ondertitel.toon { opacity: 1; }
+
+    .fase-label {
+      position: absolute;
+      left: 50%;
+      bottom: 16px;
+      transform: translateX(-50%);
+      z-index: 6;
+      padding: 6px 15px;
+      border-radius: 10px;
+      background: rgba(12, 47, 41, 0.92);
+      border: 1px solid rgba(111, 203, 182, 0.32);
+      color: #FFFFFF;
+      font-size: 12.5px;
+      font-weight: 500;
+      white-space: nowrap;
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+      transition: opacity 0.2s;
+    }
+    .fase-label:empty { opacity: 0; }
+
+    /* Actieve variant-balk onder de telefoon */
+    .podium-info {
+      margin-top: 12px;
+      padding: 12px 14px;
+      border-radius: var(--radius-m);
+      background: var(--oppervlak);
+      border: 1px solid var(--rand);
+    }
+    .podium-titel-rij {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .podium-naam {
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--tekst);
+    }
+    .podium-bestand {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--tekst-gedempt);
+    }
+    .podium-detail {
+      margin-top: 3px;
+      font-size: 12.5px;
+      color: var(--tekst-zacht);
+    }
+
+    .podium-acties {
+      margin-top: 10px;
+      padding-top: 10px;
+      border-top: 1px solid var(--rand);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .bg-segment {
+      display: inline-flex;
+      background: var(--canvas-diep);
+      border: 1px solid var(--rand);
+      border-radius: var(--radius-s);
+      padding: 2px;
+      gap: 2px;
+    }
+    .bg-segment button {
+      appearance: none;
+      border: none;
+      background: transparent;
+      color: var(--tekst-zacht);
+      font: 600 11.5px/1 var(--font-sans);
+      padding: 6px 9px;
+      border-radius: 6px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 0.15s, color 0.15s;
+    }
+    .bg-segment button.actief {
+      background: var(--accent);
+      color: #FFFFFF;
+    }
+
+    .podium-schuiven {
+      margin-top: 10px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+      font-size: 12px;
+      color: var(--tekst-zacht);
+    }
+    .podium-schuiven label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    input[type="range"] {
+      accent-color: var(--accent-helder);
+      width: 86px;
+      cursor: pointer;
+    }
+    input[type="checkbox"] {
+      accent-color: var(--accent-helder);
+      cursor: pointer;
+    }
+
+    /* Rechterkolom: Studio Configurator */
+    .configurator {
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+      min-width: 0;
+    }
+
+    .intro {
+      padding-bottom: 4px;
+    }
+    .intro h1 {
+      margin: 0;
+      font-size: 26px;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      line-height: 1.2;
+      color: var(--tekst);
+    }
+    .intro p {
+      margin: 6px 0 0;
+      font-size: 14px;
+      color: var(--tekst-zacht);
+      max-width: 66ch;
+    }
+
+    .sectie {
+      background: var(--oppervlak);
+      border: 1px solid var(--rand);
+      border-radius: var(--radius-l);
+      padding: 18px 20px;
+    }
+    .sectie-kop {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    .sectie-kop h2 {
+      margin: 0;
+      font-size: 15.5px;
+      font-weight: 700;
+      letter-spacing: -0.015em;
+      color: var(--tekst);
+    }
+    .sectie-meta {
+      font-size: 12.5px;
+      color: var(--tekst-gedempt);
+    }
+    .sectie-acties {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .tekst-knop {
+      appearance: none;
+      border: 1px solid var(--rand);
+      background: transparent;
+      color: var(--tekst-zacht);
+      font: 500 12px/1 var(--font-sans);
+      padding: 6px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: border-color 0.15s, color 0.15s, background 0.15s;
+    }
+    .tekst-knop:hover {
+      border-color: var(--accent-helder);
+      color: var(--tekst);
+      background: rgba(111, 203, 182, 0.06);
+    }
+
+    /* Modellen Grid (5 nieuwe modellen) */
+    .modellen-grid {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 10px;
+    }
+    @media (max-width: 1120px) {
+      .modellen-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    }
+    @media (max-width: 560px) {
+      .modellen-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+
+    .model-kaart {
+      position: relative;
+      border: 1px solid var(--rand);
+      background: var(--canvas);
+      border-radius: var(--radius-m);
+      padding: 8px;
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s, transform 0.15s;
+      display: flex;
+      flex-direction: column;
+      text-align: left;
+    }
+    .model-kaart:hover {
+      border-color: var(--rand-sterk);
+      transform: translateY(-2px);
+    }
+    .model-kaart.actief {
+      border-color: var(--accent-helder);
+      background: rgba(23, 105, 90, 0.24);
+      box-shadow: 0 0 0 1px rgba(111, 203, 182, 0.35);
+    }
+    .model-kaart.uitgesloten {
+      opacity: 0.56;
+    }
+    .model-kaart.uitgesloten.actief {
+      opacity: 0.92;
+    }
+
+    .kaart-foto-wrap {
+      position: relative;
+      width: 100%;
+      border-radius: 8px;
+      overflow: hidden;
+      background: radial-gradient(circle at 50% 42%, #15362D 0%, #07130F 86%);
+    }
+    .model-kaart .kaart-foto-wrap {
+      aspect-ratio: 3 / 3.45;
+    }
+    .kaart-foto-wrap img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      object-position: center 15%;
+      display: block;
+    }
+
+    /* Inbouw-vinkje rechtsboven elke kaart */
+    .vink-knop {
+      position: absolute;
+      top: 7px;
+      right: 7px;
+      z-index: 3;
+      width: 26px;
+      height: 26px;
+      border-radius: 7px;
+      border: 1px solid rgba(255, 255, 255, 0.26);
+      background: rgba(7, 19, 15, 0.76);
+      color: transparent;
+      display: grid;
+      place-items: center;
+      cursor: pointer;
+      font-size: 14px;
+      font-weight: 700;
+      transition: background 0.15s, border-color 0.15s, color 0.15s;
+    }
+    .vink-knop:hover {
+      border-color: var(--accent-helder);
+    }
+    .vink-knop.gekozen {
+      background: var(--accent);
+      border-color: var(--accent-helder);
+      color: #FFFFFF;
+    }
+
+    .model-voet {
+      padding: 8px 2px 2px;
+    }
+    .model-naam-rij {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .model-naam {
+      font-size: 14.5px;
+      font-weight: 700;
+      color: var(--tekst);
+    }
+    .model-teller {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--accent-helder);
+    }
+    .model-meta {
+      margin-top: 2px;
+      font-size: 11.5px;
+      color: var(--tekst-zacht);
+    }
+
+    /* Bestaande app-modellen vergelijkstrip */
+    .bestaand-balk {
+      margin-top: 14px;
+      padding-top: 14px;
+      border-top: 1px solid var(--rand);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+    .bestaand-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--tekst-gedempt);
+      margin-right: 4px;
+    }
+    .bestaand-knop {
+      appearance: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 11px 5px 5px;
+      border-radius: var(--radius-s);
+      border: 1px solid var(--rand);
+      background: var(--canvas);
+      color: var(--tekst-zacht);
+      font: 600 12.5px/1 var(--font-sans);
+      cursor: pointer;
+      transition: border-color 0.15s, color 0.15s, background 0.15s;
+    }
+    .bestaand-knop:hover {
+      border-color: var(--rand-sterk);
+      color: var(--tekst);
+    }
+    .bestaand-knop.actief {
+      border-color: var(--accent-helder);
+      background: rgba(23, 105, 90, 0.35);
+      color: #FFFFFF;
+    }
+    .bestaand-knop img {
+      width: 26px;
+      height: 26px;
+      border-radius: 5px;
+      object-fit: cover;
+      object-position: center 20%;
+      background: #0D201B;
+    }
+
+    /* Variant-grids (Kledij, Kapsels, Haarkleuren) */
+    .variant-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(136px, 1fr));
+      gap: 10px;
+    }
+
+    .variant-kaart {
+      position: relative;
+      border: 1px solid var(--rand);
+      background: var(--canvas);
+      border-radius: var(--radius-m);
+      padding: 6px;
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s, transform 0.12s;
+      display: flex;
+      flex-direction: column;
+      text-align: left;
+    }
+    .variant-kaart:hover {
+      border-color: var(--rand-sterk);
+      transform: translateY(-1px);
+    }
+    .variant-kaart.actief {
+      border-color: var(--accent-helder);
+      background: rgba(23, 105, 90, 0.28);
+    }
+    .variant-kaart.gekozen-rand {
+      box-shadow: inset 0 0 0 1px rgba(111, 203, 182, 0.25);
+    }
+
+    .variant-kaart .kaart-foto-wrap {
+      aspect-ratio: 4 / 3.8;
+    }
+    .variant-kaart.focus-kledij img {
+      object-position: center 72%;
+    }
+    .variant-kaart.focus-haar img {
+      object-position: center 14%;
+    }
+
+    .variant-voet {
+      padding: 7px 2px 2px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .variant-naam {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--tekst);
+      line-height: 1.25;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .variant-sub {
+      font-size: 11px;
+      color: var(--tekst-gedempt);
+      font-family: var(--font-mono);
+    }
+    .kleur-stip {
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      border: 1px solid rgba(255, 255, 255, 0.45);
+      flex-shrink: 0;
+      display: inline-block;
+    }
+
+    .subkop {
+      margin: 18px 0 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--tekst-zacht);
+    }
+    .subkop:first-of-type { margin-top: 2px; }
+
+    .noot-balk {
+      margin-top: 12px;
+      font-size: 12.5px;
+      color: var(--tekst-zacht);
+      line-height: 1.48;
+    }
+
+    /* Houding & Spraak */
+    .knoppen-rij {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+    }
+    .keuze-knop {
+      appearance: none;
+      border: 1px solid var(--rand);
+      background: var(--canvas);
+      color: var(--tekst);
+      padding: 8px 12px;
+      border-radius: var(--radius-s);
+      font: 600 12.5px/1 var(--font-sans);
+      cursor: pointer;
+      white-space: nowrap;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .keuze-knop:hover { border-color: var(--accent-helder); }
+    .keuze-knop.actief {
+      background: var(--accent);
+      border-color: var(--accent-helder);
+      color: #FFFFFF;
+    }
+
+    textarea#tekst {
+      width: 100%;
+      margin-top: 12px;
+      min-height: 58px;
+      resize: vertical;
+      border-radius: var(--radius-s);
+      border: 1px solid var(--rand);
+      background: var(--canvas-diep);
+      color: var(--tekst);
+      padding: 10px 12px;
+      font: 13.5px/1.45 var(--font-sans);
+    }
+    textarea#tekst:focus {
+      outline: none;
+      border-color: var(--accent-helder);
+    }
+
+    .spraak-voet {
+      margin-top: 10px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .spraak-voet label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12.5px;
+      color: var(--tekst-zacht);
+      cursor: pointer;
+    }
+
+    /* Selectie-overzicht voor inbouw */
+    .selectie-lijst {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+    @media (max-width: 680px) {
+      .selectie-lijst { grid-template-columns: 1fr; }
+    }
+
+    .selectie-kaart {
+      padding: 13px 14px;
+      border-radius: var(--radius-m);
+      background: var(--canvas);
+      border: 1px solid var(--rand);
+    }
+    .selectie-kaart.uit {
+      opacity: 0.48;
+      border-style: dashed;
+    }
+    .selectie-kaart-kop {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+    .selectie-kaart-kop strong {
+      font-size: 14px;
+      color: var(--tekst);
+    }
+    .selectie-status {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--accent-helder);
+    }
+    .selectie-kaart.uit .selectie-status {
+      color: var(--tekst-gedempt);
+    }
+    .selectie-rij {
+      font-size: 12.5px;
+      color: var(--tekst-zacht);
+      margin-top: 4px;
+      line-height: 1.45;
+    }
+    .selectie-rij span.label {
+      color: var(--tekst-gedempt);
+      font-weight: 600;
+    }
+
+    .selectie-voet {
+      margin-top: 14px;
+      padding-top: 14px;
+      border-top: 1px solid var(--rand);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .selectie-totaal {
+      font-size: 13px;
+      color: var(--tekst-zacht);
+    }
+    .selectie-totaal strong { color: var(--tekst); }
+
+    .fout {
+      margin-top: 8px;
+      color: var(--fout);
+      font-size: 12.5px;
+      min-height: 18px;
+    }
+
+    /* Fullscreen Lightbox */
+    .lightbox {
+      position: fixed;
+      inset: 0;
+      z-index: 100;
+      background: rgba(4, 11, 9, 0.92);
+      backdrop-filter: blur(10px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+    }
+    .lightbox.open { display: flex; }
+    .lightbox-inhoud {
+      position: relative;
+      max-width: 560px;
+      width: 100%;
+      background: var(--oppervlak);
+      border: 1px solid var(--rand-sterk);
+      border-radius: var(--radius-l);
+      padding: 18px;
+      text-align: center;
+    }
+    .lightbox-inhoud img {
+      max-height: 74vh;
+      max-width: 100%;
+      object-fit: contain;
+      display: block;
+      margin: 0 auto;
+      border-radius: 10px;
+      background: radial-gradient(circle at 50% 45%, #163C32 0%, #07130F 85%);
+    }
+    .lightbox-caption {
+      margin-top: 12px;
+      font-size: 13.5px;
+      color: var(--tekst);
+      font-weight: 600;
+    }
+    .lightbox-bestand {
+      margin-top: 2px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--tekst-gedempt);
+    }
+    .lightbox-sluit {
+      position: absolute;
+      top: 12px;
+      right: 12px;
+      width: 34px;
+      height: 34px;
+      border-radius: 50%;
+      border: 1px solid var(--rand-sterk);
+      background: var(--canvas);
+      color: var(--tekst);
+      font-size: 16px;
+      cursor: pointer;
+      display: grid;
+      place-items: center;
+    }
+    .lightbox-sluit:hover { border-color: var(--accent-helder); }
+
+    /* Toast feedback */
+    .toast {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      z-index: 120;
+      padding: 10px 16px;
+      border-radius: var(--radius-s);
+      background: var(--accent);
+      border: 1px solid var(--accent-helder);
+      color: #FFFFFF;
+      font-size: 13px;
+      font-weight: 600;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+      opacity: 0;
+      transform: translateY(8px);
+      pointer-events: none;
+      transition: opacity 0.2s, transform 0.2s;
+    }
+    .toast.toon {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        transition-duration: 0.01ms !important;
+        scroll-behavior: auto !important;
+      }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <a class="merk" href="/">
+      <span class="merk-stip" aria-hidden="true"></span>
+      <span class="merk-naam">Lara · Hologram Studio</span>
+    </a>
+    <nav class="hoofdnav" aria-label="Hoofdnavigatie">
+      <a href="/" class="actief">Hologram Lookbook</a>
+      <a href="#selectie-overzicht">Jouw selectie</a>
+      <a href="/?tab=docs&amp;doc=HANDOFF.md">Documentatie</a>
+      <a href="/?tab=downloads">Downloads</a>
+    </nav>
+    <button type="button" class="cta-knop" id="kopieerTopKnop">Kopieer selectie</button>
+  </header>
+
+  <main class="studio">
+    <aside class="podium-kolom" aria-label="Live hologram-voorbeeld">
+      <section class="telefoon" id="telefoon" aria-label="Voorbeeld op telefoonscherm">
+        <div class="app-bg bg-donker" id="appBg"></div>
+        <div class="telefoon-status"><span>14:38</span><span>5G · 87%</span></div>
+        <div class="app-raster" id="appRaster">
+          <div class="app-icoon"><i></i><span>Agenda</span></div>
+          <div class="app-icoon"><i></i><span>Berichten</span></div>
+          <div class="app-icoon"><i></i><span>Mail</span></div>
+          <div class="app-icoon"><i></i><span>Foto’s</span></div>
+          <div class="app-icoon"><i></i><span>Kaarten</span></div>
+          <div class="app-icoon"><i></i><span>Notities</span></div>
+          <div class="app-icoon"><i></i><span>Hue</span></div>
+          <div class="app-icoon"><i></i><span>Lara</span></div>
+        </div>
+        <div class="app-kaartjes" id="appKaartjes">
+          <div class="app-kaart"><b>Agenda · Vandaag</b>15:00 — Overleg projectplanning</div>
+          <div class="app-kaart"><b>Berichten</b>“Ben je er straks rond 17u30?”</div>
+        </div>
+
+        <div class="gloed" id="gloed"></div>
+        <div class="holo-laag" id="holoLaag">
+          <canvas id="doekGl"></canvas>
+          <canvas id="doek2d" hidden></canvas>
+        </div>
+        <button type="button" class="zoom-knop" id="zoomKnop" title="Bekijk beeld op volledige grootte" aria-label="Bekijk beeld op volledige grootte">⤢</button>
+        <div class="ondertitel" id="ondertitel"></div>
+        <div class="fase-label" id="faseLabel">Ik luister</div>
+      </section>
+
+      <div class="podium-info">
+        <div class="podium-titel-rij">
+          <span class="podium-naam" id="podiumNaam">Zara · Zwarte jumpsuit (Hoge paardenstaart)</span>
+          <span class="podium-bestand" id="podiumBestand">zarahoogstaart.webp</span>
+        </div>
+        <div class="podium-detail" id="podiumDetail">Zwarte jumpsuit · Hoge paardenstaart · Zwart</div>
+
+        <div class="podium-acties">
+          <div class="bg-segment" id="bgKnoppen" role="group" aria-label="Achtergrond">
+            <button type="button" class="actief" data-bg="donker">Donker</button>
+            <button type="button" data-bg="licht">Licht</button>
+            <button type="button" data-bg="studio">Studio</button>
+          </div>
+          <button type="button" class="tekst-knop" id="closeupKnop">Close-up gezicht</button>
+          <button type="button" class="tekst-knop" id="zoomTekstKnop">Volledig beeld</button>
+        </div>
+
+        <div class="podium-acties" style="margin-top:8px;">
+          <button type="button" class="cta-knop" id="snelSpreekKnop" style="padding:7px 12px;font-size:12.5px;">Laat praten</button>
+          <button type="button" class="tekst-knop" id="snelKnipperKnop">Knipper nu</button>
+          <button type="button" class="tekst-knop" id="snelKnikKnop">Knik</button>
+        </div>
+
+        <div class="podium-schuiven">
+          <label>Gloed <input type="range" id="gloedSterkte" min="0" max="100" value="70"></label>
+          <label><input type="checkbox" id="randGloed" checked> Randgloed</label>
+          <label><input type="checkbox" id="onderVervaging" checked> Zachte rand</label>
+        </div>
+      </div>
+    </aside>
+
+    <section class="configurator">
+      <div class="intro">
+        <h1>Nieuwe hologrammodellen bekijken &amp; selecteren</h1>
+        <p>Klik op een kaart om het model direct live op het telefoonscherm te zien. Gebruik het vinkje rechtsboven op elke kaart om vast te leggen welke modellen, outfits, kapsels en haarkleuren we later naast de bestaande modellen inbouwen.</p>
+      </div>
+
+      <!-- 1. Modellen -->
+      <div class="sectie">
+        <div class="sectie-kop">
+          <h2>1. Kies model</h2>
+          <span class="sectie-meta">5 nieuwe modellen · 45 beelden</span>
+        </div>
+        <div class="modellen-grid" id="modellenGrid"></div>
+        <div class="noot-balk" id="modelNoot"></div>
+
+        <div class="bestaand-balk" id="bestaandBalk">
+          <span class="bestaand-label">Vergelijk met bestaande app-modellen:</span>
+        </div>
+      </div>
+
+      <!-- 2. Kledij -->
+      <div class="sectie" id="kledijSectie">
+        <div class="sectie-kop">
+          <h2 id="kledijTitel">2. Kledij</h2>
+          <div class="sectie-acties">
+            <button type="button" class="tekst-knop" id="kledijAllesAan">Alles aanvinken</button>
+            <button type="button" class="tekst-knop" id="kledijAllesUit">Alles uit</button>
+          </div>
+        </div>
+        <div class="variant-grid" id="kledijGrid"></div>
+      </div>
+
+      <!-- 3. Kapsels & haarkleuren -->
+      <div class="sectie" id="haarSectie">
+        <div class="sectie-kop">
+          <h2 id="haarTitel">3. Kapsels &amp; haarkleuren</h2>
+          <span class="sectie-meta">Klik om te bekijken · vink aan voor inbouw</span>
+        </div>
+
+        <div class="subkop">
+          <span id="kapselKop">Kapsels</span>
+          <div class="sectie-acties">
+            <button type="button" class="tekst-knop" id="kapselAllesAan">Alles aan</button>
+            <button type="button" class="tekst-knop" id="kapselAllesUit">Alles uit</button>
+          </div>
+        </div>
+        <div class="variant-grid" id="kapselGrid"></div>
+
+        <div class="subkop">
+          <span id="kleurKop">Haarkleuren</span>
+          <div class="sectie-acties">
+            <button type="button" class="tekst-knop" id="kleurAllesAan">Alles aan</button>
+            <button type="button" class="tekst-knop" id="kleurAllesUit">Alles uit</button>
+          </div>
+        </div>
+        <div class="variant-grid" id="kleurGrid"></div>
+      </div>
+
+      <!-- 4. Houding & spraak -->
+      <div class="sectie">
+        <div class="sectie-kop">
+          <h2>4. Gezichtsanimatie &amp; spraaktest</h2>
+          <span class="sectie-meta">Test lipbewegingen, knipperen, hoofdbeweging en ademen (WebGL)</span>
+        </div>
+        <div class="knoppen-rij" id="faseKnoppen">
+          <button type="button" class="keuze-knop actief" data-fase="luister">Luisteren</button>
+          <button type="button" class="keuze-knop" data-fase="denk">Denken</button>
+          <button type="button" class="keuze-knop" data-fase="groet">Groeten</button>
+          <button type="button" class="keuze-knop" id="knipperNu">Knipper nu</button>
+        </div>
+        <div class="podium-schuiven" style="margin: 10px 0 12px;">
+          <label><input type="checkbox" id="optLippen" checked> Lipbewegingen</label>
+          <label><input type="checkbox" id="optKnipper" checked> Knipperen</label>
+          <label><input type="checkbox" id="optHoofdAdem" checked> Hoofdbeweging &amp; ademen</label>
+        </div>
+        <textarea id="tekst" aria-label="Voorbeeldtekst om voor te lezen">Hoi! Ik ben Zara. Zo zie je mijn lipbewegingen, knipperen, hoofdbeweging en rustige ademhaling live in actie.</textarea>
+        <div class="spraak-voet">
+          <div class="knoppen-rij">
+            <button type="button" class="cta-knop" id="spreekKnop">Laat spreken</button>
+            <button type="button" class="keuze-knop" id="stopKnop">Stop</button>
+            <button type="button" class="keuze-knop" data-zin="Hoi! Waarmee kan ik je helpen?">Korte groet</button>
+            <button type="button" class="keuze-knop" data-zin="Ik heb drie nieuwe berichten gelezen en de lichten in de woonkamer gedimd.">Avondstand</button>
+            <button type="button" class="keuze-knop" data-zin="Goedemorgen! Voor vijf uur voeg ik jouw nieuwe muziek en foto's toe aan de groep.">Klankentest NL</button>
+          </div>
+          <label><input type="checkbox" id="metStem" checked> Browserstem voorlezen</label>
+        </div>
+        <div class="fout" id="fout" role="alert"></div>
+      </div>
+
+      <!-- 5. Selectie-overzicht voor inbouw -->
+      <div class="sectie" id="selectie-overzicht">
+        <div class="sectie-kop">
+          <h2>5. Jouw selectie voor inbouw in de app</h2>
+          <div class="sectie-acties">
+            <button type="button" class="tekst-knop" id="selecteerAanbevolen">Aanbevolen set</button>
+            <button type="button" class="tekst-knop" id="selecteerAlles">Alles aan</button>
+            <button type="button" class="tekst-knop" id="wisSelectie">Wis alles</button>
+          </div>
+        </div>
+        <div class="selectie-lijst" id="selectieLijst"></div>
+        <div class="selectie-voet">
+          <div class="selectie-totaal" id="selectieTotaal"></div>
+          <button type="button" class="cta-knop" id="kopieerOnderKnop">Kopieer selectie voor de chat</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="Volledig portret">
+    <div class="lightbox-inhoud">
+      <button type="button" class="lightbox-sluit" id="lightboxSluit" aria-label="Sluiten">✕</button>
+      <img id="lightboxImg" alt="" referrerpolicy="no-referrer">
+      <div class="lightbox-caption" id="lightboxCaption"></div>
+      <div class="lightbox-bestand" id="lightboxBestand"></div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script type="module">
+    import { Spraak } from "/hologram-js/spraak.js";
+    import { Leven, zacht } from "/hologram-js/leven.js";
+    import { HoloPlaat, profielVoor } from "/holo-plaat.mjs";
+
+    const $ = id => document.getElementById(id);
+    const W = 640, H = 857;
+    const ASSET_VERSIE = "10";
+    const OPSLAG_SLEUTEL = "lara_hologram_selectie_v3";
+    const WAT = { luister: "Ik luister", denk: "Even denken…", spreek: "", groet: "Hoi!" };
+    const verminderBeweging = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    const BESTAAND = [
+      { id: "tekenfilm", naam: "Tekenfilm", bestand: "tekenfilm.webp" },
+      { id: "kat",       naam: "Kat",       bestand: "kat.webp" },
+    ];
+
+    const MODEL_SPEC = {
+      lara: {
+        naam: "Lara",
+        basis: "flarablazer",
+        noot: "Lara heeft 6 outfits, 2 kapsels (lang golvend en messy bun) en 3 haarkleuren (kastanje, zwart en koper).",
+        outfits: [
+          { id: "blazer",  naam: "Zakelijke blazer",     img: "flarablazer",  nieuw: true },
+          { id: "blouse",  naam: "Witte blouse",         img: "flarablouse",  nieuw: true },
+          { id: "coltrui", naam: "Bordeaux coltrui",     img: "flaracoltrui", nieuw: true },
+          { id: "spijker", naam: "Spijkerjasje (licht)", img: "jeans",        nieuw: true },
+          { id: "tshirt",  naam: "Strak T-shirt",        img: "laratshirt",   nieuw: true },
+          { id: "onesie",  naam: "Cozy onesie",          img: "laraonesie",   nieuw: true },
+        ],
+        kapsels: [
+          { id: "lang", naam: "Lang golvend haar", img: "flarablazer", nieuw: true },
+          { id: "bun",  naam: "Messy bun",         img: "plarabun",    nieuw: true },
+        ],
+        kleuren: [
+          { id: "kastanje", naam: "Kastanje", hex: "#6B4530", img: "flarablazer", nieuw: true },
+          { id: "zwart",    naam: "Zwart",    hex: "#19191B", img: "klzwart",     nieuw: true },
+          { id: "koper",    naam: "Koper",    hex: "#A84E24", img: "klkoper",     nieuw: true },
+        ],
+      },
+      elena: {
+        naam: "Elena",
+        basis: "felenablazer",
+        noot: "Elena heeft 5 outfits, 3 kapsels (lang golvend, losse staart, messy bun) en 2 haarkleuren (blond en koper).",
+        outfits: [
+          { id: "blazer",  naam: "Zakelijke blazer",     img: "felenablazer",  nieuw: true },
+          { id: "coltrui", naam: "Bordeaux coltrui",     img: "pelenacoltrui", nieuw: true },
+          { id: "spijker", naam: "Spijkerjasje (licht)", img: "pelenaspijker", nieuw: true },
+          { id: "tshirt",  naam: "Strak T-shirt",        img: "elenatshirt",   nieuw: true },
+          { id: "onesie",  naam: "Cozy onesie",          img: "elenaonesie",   nieuw: true },
+        ],
+        kapsels: [
+          { id: "lang",   naam: "Lang golvend haar", img: "felenablazer", nieuw: true },
+          { id: "staart", naam: "Losse staart",      img: "elenastaart",  nieuw: true },
+          { id: "bun",    naam: "Messy bun",         img: "pelenabun",    nieuw: true },
+        ],
+        kleuren: [
+          { id: "blond", naam: "Blond", hex: "#C79A5E", img: "felenablazer", nieuw: true },
+          { id: "koper", naam: "Koper", hex: "#A84E24", img: "pelenakoper",  nieuw: true },
+        ],
+      },
+      nina: {
+        naam: "Nina",
+        basis: "fninablazer",
+        noot: "Nina heeft 5 outfits, 3 kapsels (lang golvend, losse staart, messy bun) en 2 haarkleuren (goudblond en zwart).",
+        outfits: [
+          { id: "blazer",  naam: "Zakelijke blazer",     img: "fninablazer",  nieuw: true },
+          { id: "coltrui", naam: "Bordeaux coltrui",     img: "pninacoltrui", nieuw: true },
+          { id: "spijker", naam: "Spijkerjasje (licht)", img: "pninaspijker", nieuw: true },
+          { id: "tshirt",  naam: "Strak T-shirt",        img: "ninatshirt",   nieuw: true },
+          { id: "onesie",  naam: "Cozy onesie",          img: "ninaonesie",   nieuw: true },
+        ],
+        kapsels: [
+          { id: "lang",   naam: "Lang golvend haar", img: "fninablazer", nieuw: true },
+          { id: "staart", naam: "Losse staart",      img: "ninastaart",  nieuw: true },
+          { id: "bun",    naam: "Messy bun",         img: "pninabun",    nieuw: true },
+        ],
+        kleuren: [
+          { id: "goudblond", naam: "Goudblond", hex: "#C69D63", img: "fninablazer", nieuw: true },
+          { id: "zwart",     naam: "Zwart",     hex: "#19191B", img: "pninazwart",  nieuw: true },
+        ],
+      },
+      zara: {
+        naam: "Zara",
+        basis: "zaravierbasis",
+        noot: "Zara (jumpsuit v4, zeer slank figuur met volle boezem): alle 6 outfits (jumpsuit, blazer, bordeaux coltrui, spijkerjasje, strak T-shirt, cozy onesie) en 4 locs-kapsels met Zara’s eigen gezicht.",
+        outfits: [
+          { id: "jumpsuit", naam: "Zwarte jumpsuit",      img: "zaravierbasis", nieuw: true },
+          { id: "blazer",   naam: "Zakelijke blazer",     img: "zarablazer",    nieuw: true },
+          { id: "coltrui",  naam: "Bordeaux coltrui",     img: "zaracoltrui",   nieuw: true },
+          { id: "spijker",  naam: "Spijkerjasje (licht)", img: "zaraspijker",   nieuw: true },
+          { id: "tshirt",   naam: "Strak T-shirt",        img: "zaratshirt",    nieuw: true },
+          { id: "onesie",   naam: "Cozy onesie",          img: "zaraonesie",    nieuw: true },
+        ],
+        kapsels: [
+          { id: "los",        naam: "Locs los",           img: "zaravierbasis",  nieuw: true },
+          { id: "halfop",     naam: "Half-opgestoken",    img: "zarahalfop",     nieuw: true },
+          { id: "hoogstaart", naam: "Hoge paardenstaart", img: "zarahoogstaart", nieuw: true },
+          { id: "zijstaart",  naam: "Lage zijstaart",     img: "zarazijstaart",  nieuw: true },
+        ],
+        kleuren: [
+          { id: "zwart", naam: "Zwart", hex: "#19191B", img: "zaravierbasis", nieuw: true },
+        ],
+      },
+      zora: {
+        naam: "Zora",
+        basis: "zaraslank",
+        noot: "Zora (5e model · jumpsuit v2, eigen figuur): dezelfde 6 outfits en 4 locs-kapsels als Zara, plus haar eerdere buns.",
+        outfits: [
+          { id: "jumpsuit", naam: "Zwarte jumpsuit",      img: "zaraslank",    nieuw: true },
+          { id: "blazer",   naam: "Zakelijke blazer",     img: "pzarablazer",  nieuw: true },
+          { id: "coltrui",  naam: "Bordeaux coltrui",     img: "pzaracoltrui", nieuw: true },
+          { id: "spijker",  naam: "Spijkerjasje (licht)", img: "pzaraspijker", nieuw: true },
+          { id: "tshirt",   naam: "Strak T-shirt",        img: "pzaratshirt",  nieuw: true },
+          { id: "onesie",   naam: "Cozy onesie",          img: "pzaraonesie",  nieuw: true },
+        ],
+        kapsels: [
+          { id: "los",        naam: "Locs los",              img: "zaraslank",      nieuw: true },
+          { id: "halfop",     naam: "Half-opgestoken",       img: "zorahalfop",     nieuw: true },
+          { id: "hoogstaart", naam: "Hoge paardenstaart",    img: "zorahoogstaart", nieuw: true },
+          { id: "zijstaart",  naam: "Lage zijstaart",        img: "zorazijstaart",  nieuw: true },
+          { id: "bun",        naam: "Locs bun (oud)",        img: "pzaralocsbun",   nieuw: false },
+          { id: "messybun",   naam: "Locs messy bun (oud)",  img: "pzaralocsmessy", nieuw: false },
+        ],
+        kleuren: [
+          { id: "zwart", naam: "Zwart", hex: "#19191B", img: "zaraslank", nieuw: true },
+        ],
+      },
+    };
+
+    const MODEL_VOLGORDE = ["lara", "elena", "nina", "zara", "zora"];
+
+    const COMBO_BEELDEN = {
+      "zara:jumpsuit:halfop": "zarahalfop",
+      "zara:jumpsuit:hoogstaart": "zarahoogstaart",
+      "zara:jumpsuit:zijstaart": "zarazijstaart",
+      "zara:coltrui:halfop": "zaracoltruihalfop",
+      "zara:coltrui:hoogstaart": "zaracoltruihoogstaart",
+      "zara:coltrui:zijstaart": "zaracoltruizijstaart",
+      "zara:onesie:halfop": "zaraonesiehalfop",
+      "zara:onesie:hoogstaart": "zaraonesiehoogstaart",
+      "zara:onesie:zijstaart": "zaraonesiezijstaart",
+      "zora:jumpsuit:halfop": "zorahalfop",
+      "zora:jumpsuit:hoogstaart": "zorahoogstaart",
+      "zora:jumpsuit:zijstaart": "zorazijstaart",
+    };
+
+    function zoekComboBeeld(modelId, outfitId, kapselId) {
+      return COMBO_BEELDEN[`${modelId}:${outfitId}:${kapselId}`] || null;
+    }
+
+    function standaardSelectie() {
+      const s = {};
+      for (const id of MODEL_VOLGORDE) {
+        const m = MODEL_SPEC[id];
+        const isZaraOfZora = id === "zara" || id === "zora";
+        s[id] = {
+          aan: true,
+          outfits: m.outfits.map(o => o.id),
+          kapsels: isZaraOfZora
+            ? ["los", "halfop", "hoogstaart", "zijstaart"]
+            : m.kapsels.map(k => k.id),
+          kleuren: m.kleuren.map(c => c.id),
+        };
+      }
+      return s;
+    }
+
+    function laadSelectie() {
+      try {
+        const ruw = localStorage.getItem(OPSLAG_SLEUTEL) || localStorage.getItem("lara_hologram_selectie_v2") || localStorage.getItem("lara_hologram_selectie_v1");
+        if (!ruw) return standaardSelectie();
+        const parsed = JSON.parse(ruw);
+        const s = standaardSelectie();
+        const isOudeVersie = !localStorage.getItem(OPSLAG_SLEUTEL);
+        for (const id of MODEL_VOLGORDE) {
+          if (isOudeVersie && (id === "zara" || id === "zora")) continue;
+          const op = parsed?.[id];
+          if (!op) continue;
+          const m = MODEL_SPEC[id];
+          const validO = new Set(m.outfits.map(x => x.id));
+          const validK = new Set(m.kapsels.map(x => x.id));
+          const validC = new Set(m.kleuren.map(x => x.id));
+          s[id] = {
+            aan: Boolean(op.aan),
+            outfits: Array.isArray(op.outfits) ? op.outfits.filter(x => validO.has(x)) : s[id].outfits,
+            kapsels: Array.isArray(op.kapsels) ? op.kapsels.filter(x => validK.has(x)) : s[id].kapsels,
+            kleuren: Array.isArray(op.kleuren) ? op.kleuren.filter(x => validC.has(x)) : s[id].kleuren,
+          };
+        }
+        return s;
+      } catch {
+        return standaardSelectie();
+      }
+    }
+
+    let selectie = laadSelectie();
+    function bewaarSelectie() {
+      try {
+        localStorage.setItem(OPSLAG_SLEUTEL, JSON.stringify(selectie));
+      } catch {
+        /* localStorage kan geblokkeerd zijn */
+      }
+    }
+
+    // Beelden cache
+    const beelden = {};
+    const laadPromise = {};
+    function padVoorSleutel(sleutel) {
+      if (sleutel.startsWith("bestaand:")) {
+        return `/bestaand-hologram/${sleutel.slice(9)}.webp`;
+      }
+      return `/hologram-assets/${sleutel}.webp?v=${ASSET_VERSIE}`;
+    }
+    function zorgVoorBeeld(sleutel) {
+      if (beelden[sleutel]) return Promise.resolve(beelden[sleutel]);
+      if (!laadPromise[sleutel]) {
+        laadPromise[sleutel] = new Promise((ok, fout) => {
+          const img = new Image();
+          img.referrerPolicy = "no-referrer";
+          img.onload = () => {
+            beelden[sleutel] = img;
+            ok(img);
+          };
+          img.onerror = () => fout(new Error(`Kon beeld niet laden: ${sleutel}`));
+          img.src = padVoorSleutel(sleutel);
+        });
+      }
+      return laadPromise[sleutel];
+    }
+
+    const stem = new Spraak();
+    const leven2d = new Leven();
+
+    let vergelijkBestaand = null; // null of id uit BESTAAND
+    let gezicht = "zara";
+    let outfit = "jumpsuit";
+    let kapsel = "hoogstaart";
+    let kleur = "zwart";
+    let laatstGeklikt = "kapsel";
+
+    let fase = "luister";
+    let actiefBeeld = "zarahoogstaart";
+    let vorigBeeld = null;
+    let wisselT = 1;
+    let t = 0;
+    let vorige = performance.now();
+    let knikT = -9;
+    let volgendeKnik = 4.2;
+    const gemikt = { h: [0, 0, 0], l: 0, w: 0 };
+    let h0 = [0, 0, 0];
+
+    const doekGl = $("doekGl");
+    const doek = $("doek2d");
+    const ctx = doek.getContext("2d");
+    let plaat = null;
+    try {
+      plaat = new HoloPlaat(doekGl);
+    } catch {
+      doekGl.hidden = true;
+      doek.hidden = false;
+    }
+
+    function toonToast(bericht) {
+      const el = $("toast");
+      el.textContent = bericht;
+      el.classList.add("toon");
+      clearTimeout(toonToast.timer);
+      toonToast.timer = setTimeout(() => el.classList.remove("toon"), 2400);
+    }
+
+    function telUniekeBestandenVoorModel(id) {
+      const m = MODEL_SPEC[id];
+      const s = selectie[id];
+      if (!s.aan) return new Set();
+      const bestanden = new Set();
+      for (const o of m.outfits) if (s.outfits.includes(o.id)) bestanden.add(o.img);
+      for (const k of m.kapsels) if (s.kapsels.includes(k.id)) bestanden.add(k.img);
+      for (const c of m.kleuren) if (s.kleuren.includes(c.id)) bestanden.add(c.img);
+      return bestanden;
+    }
+
+    function bouwModellenGrid() {
+      const container = $("modellenGrid");
+      container.replaceChildren();
+
+      for (const id of MODEL_VOLGORDE) {
+        const m = MODEL_SPEC[id];
+        const s = selectie[id];
+        const actief = !vergelijkBestaand && gezicht === id;
+        const unieke = telUniekeBestandenVoorModel(id).size;
+
+        const kaart = document.createElement("div");
+        kaart.className = "model-kaart" + (actief ? " actief" : "") + (!s.aan ? " uitgesloten" : "");
+        kaart.setAttribute("role", "button");
+        kaart.setAttribute("tabindex", "0");
+
+        const fotoWrap = document.createElement("div");
+        fotoWrap.className = "kaart-foto-wrap";
+
+        const img = document.createElement("img");
+        img.src = `/hologram-assets/${m.basis}.webp?v=${ASSET_VERSIE}`;
+        img.alt = m.naam;
+        img.referrerPolicy = "no-referrer";
+        img.loading = "eager";
+        fotoWrap.appendChild(img);
+
+        const vink = document.createElement("button");
+        vink.type = "button";
+        vink.className = "vink-knop" + (s.aan ? " gekozen" : "");
+        vink.textContent = "✓";
+        vink.title = s.aan ? `${m.naam} uit selectie halen` : `${m.naam} opnemen in selectie`;
+        vink.setAttribute("aria-pressed", String(s.aan));
+        vink.addEventListener("click", (e) => {
+          e.stopPropagation();
+          s.aan = !s.aan;
+          bewaarSelectie();
+          renderAlles();
+        });
+        fotoWrap.appendChild(vink);
+
+        const voet = document.createElement("div");
+        voet.className = "model-voet";
+
+        const naamRij = document.createElement("div");
+        naamRij.className = "model-naam-rij";
+        const naamEl = document.createElement("span");
+        naamEl.className = "model-naam";
+        naamEl.textContent = m.naam;
+        const tellerEl = document.createElement("span");
+        tellerEl.className = "model-teller";
+        tellerEl.textContent = s.aan ? `${unieke} gekozen` : "Uit";
+        naamRij.append(naamEl, tellerEl);
+
+        const metaEl = document.createElement("div");
+        metaEl.className = "model-meta";
+        metaEl.textContent = `${m.outfits.length} kledij · ${m.kapsels.length} kapsels · ${m.kleuren.length} ${m.kleuren.length === 1 ? "kleur" : "kleuren"}`;
+
+        voet.append(naamRij, metaEl);
+        kaart.append(fotoWrap, voet);
+
+        const kiesModel = () => {
+          vergelijkBestaand = null;
+          gezicht = id;
+          laatstGeklikt = "outfit";
+          resetModelKeuzes(id);
+          renderAlles();
+        };
+        kaart.addEventListener("click", kiesModel);
+        kaart.addEventListener("keydown", (e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            kiesModel();
+          }
+        });
+        container.appendChild(kaart);
+      }
+
+      // Bestaande app-modellen strip
+      const balk = $("bestaandBalk");
+      balk.replaceChildren();
+      const lbl = document.createElement("span");
+      lbl.className = "bestaand-label";
+      lbl.textContent = "Vergelijk met huidige app-modellen:";
+      balk.appendChild(lbl);
+
+      for (const b of BESTAAND) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "bestaand-knop" + (vergelijkBestaand === b.id ? " actief" : "");
+        const thumb = document.createElement("img");
+        thumb.src = `/bestaand-hologram/${b.bestand}`;
+        thumb.alt = b.naam;
+        thumb.referrerPolicy = "no-referrer";
+        const txt = document.createElement("span");
+        txt.textContent = b.naam;
+        btn.append(thumb, txt);
+        btn.addEventListener("click", () => {
+          vergelijkBestaand = vergelijkBestaand === b.id ? null : b.id;
+          renderAlles();
+        });
+        balk.appendChild(btn);
+      }
+    }
+
+    function resetModelKeuzes(id) {
+      const m = MODEL_SPEC[id];
+      if (!m.outfits.some(o => o.id === outfit)) outfit = m.outfits[0].id;
+      if (!m.kapsels.some(k => k.id === kapsel)) kapsel = m.kapsels[0].id;
+      if (!m.kleuren.some(c => c.id === kleur)) kleur = m.kleuren[0].id;
+    }
+
+    function maakVariantKaart({ item, focusKlasse, actief, gekozen, toonKleurStip, onKlik, onVink }) {
+      const kaart = document.createElement("div");
+      kaart.className = `variant-kaart ${focusKlasse}${actief ? " actief" : ""}${gekozen ? " gekozen-rand" : ""}`;
+      kaart.setAttribute("role", "button");
+      kaart.setAttribute("tabindex", "0");
+
+      const wrap = document.createElement("div");
+      wrap.className = "kaart-foto-wrap";
+      const img = document.createElement("img");
+      img.src = `/hologram-assets/${item.img}.webp?v=${ASSET_VERSIE}`;
+      img.alt = item.naam;
+      img.referrerPolicy = "no-referrer";
+      img.loading = "lazy";
+      wrap.appendChild(img);
+
+      const vink = document.createElement("button");
+      vink.type = "button";
+      vink.className = "vink-knop" + (gekozen ? " gekozen" : "");
+      vink.textContent = "✓";
+      vink.title = gekozen ? "Uit selectie halen" : "Aanvinken voor inbouw";
+      vink.setAttribute("aria-pressed", String(gekozen));
+      vink.addEventListener("click", (e) => {
+        e.stopPropagation();
+        onVink();
+      });
+      wrap.appendChild(vink);
+
+      const voet = document.createElement("div");
+      voet.className = "variant-voet";
+      const naam = document.createElement("div");
+      naam.className = "variant-naam";
+      if (toonKleurStip && item.hex) {
+        const stip = document.createElement("span");
+        stip.className = "kleur-stip";
+        stip.style.background = item.hex;
+        naam.appendChild(stip);
+      }
+      const naamTxt = document.createElement("span");
+      naamTxt.textContent = item.naam;
+      naam.appendChild(naamTxt);
+
+      const sub = document.createElement("div");
+      sub.className = "variant-sub";
+      sub.textContent = `${item.img}.webp`;
+
+      voet.append(naam, sub);
+      kaart.append(wrap, voet);
+
+      kaart.addEventListener("click", onKlik);
+      kaart.addEventListener("dblclick", () => openLightbox(`/hologram-assets/${item.img}.webp?v=${ASSET_VERSIE}`, item.naam, `${item.img}.webp`));
+      kaart.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onKlik();
+        }
+      });
+      return kaart;
+    }
+
+    function toggleLijstItem(lijst, itemId) {
+      const idx = lijst.indexOf(itemId);
+      if (idx >= 0) lijst.splice(idx, 1);
+      else lijst.push(itemId);
+    }
+
+    function bouwVariantGrids() {
+      const m = MODEL_SPEC[gezicht];
+      const s = selectie[gezicht];
+
+      const actiefOutfitObj = m.outfits.find(x => x.id === outfit) || m.outfits[0];
+      const heeftCombo = Boolean(zoekComboBeeld(gezicht, outfit, kapsel));
+
+      $("kledijTitel").textContent = `2. Kledij voor ${m.naam} (${s.outfits.length}/${m.outfits.length} aangevinkt)`;
+      const kledijGrid = $("kledijGrid");
+      kledijGrid.replaceChildren();
+      for (const o of m.outfits) {
+        const comboVoorOutfit = zoekComboBeeld(gezicht, o.id, kapsel);
+        const toonItem = comboVoorOutfit ? { ...o, img: comboVoorOutfit } : o;
+        kledijGrid.appendChild(maakVariantKaart({
+          item: toonItem,
+          focusKlasse: "focus-kledij",
+          actief: !vergelijkBestaand && outfit === o.id && (laatstGeklikt === "outfit" || heeftCombo),
+          gekozen: s.aan && s.outfits.includes(o.id),
+          toonKleurStip: false,
+          onKlik: () => {
+            vergelijkBestaand = null;
+            outfit = o.id;
+            if (kapsel !== m.kapsels[0].id && !zoekComboBeeld(gezicht, o.id, kapsel)) {
+              kapsel = m.kapsels[0].id;
+            }
+            kleur = m.kleuren[0].id;
+            laatstGeklikt = "outfit";
+            renderAlles();
+          },
+          onVink: () => {
+            if (!s.aan) s.aan = true;
+            toggleLijstItem(s.outfits, o.id);
+            bewaarSelectie();
+            renderAlles();
+          },
+        }));
+      }
+
+      $("haarTitel").textContent = `3. Kapsels & haarkleuren voor ${m.naam}`;
+      $("kapselKop").textContent = `Kapsels (${s.kapsels.length}/${m.kapsels.length} aangevinkt)`;
+      const kapselGrid = $("kapselGrid");
+      kapselGrid.replaceChildren();
+      for (const k of m.kapsels) {
+        const comboImg = k.id === m.kapsels[0].id
+          ? actiefOutfitObj.img
+          : zoekComboBeeld(gezicht, outfit, k.id);
+        const toonItem = comboImg ? { ...k, img: comboImg } : k;
+        kapselGrid.appendChild(maakVariantKaart({
+          item: toonItem,
+          focusKlasse: "focus-haar",
+          actief: !vergelijkBestaand && kapsel === k.id && (laatstGeklikt === "kapsel" || heeftCombo || k.id === m.kapsels[0].id),
+          gekozen: s.aan && s.kapsels.includes(k.id),
+          toonKleurStip: false,
+          onKlik: () => {
+            vergelijkBestaand = null;
+            kapsel = k.id;
+            kleur = m.kleuren[0].id;
+            laatstGeklikt = "kapsel";
+            renderAlles();
+          },
+          onVink: () => {
+            if (!s.aan) s.aan = true;
+            toggleLijstItem(s.kapsels, k.id);
+            bewaarSelectie();
+            renderAlles();
+          },
+        }));
+      }
+
+      $("kleurKop").textContent = `Haarkleuren (${s.kleuren.length}/${m.kleuren.length} aangevinkt)`;
+      const kleurGrid = $("kleurGrid");
+      kleurGrid.replaceChildren();
+      for (const c of m.kleuren) {
+        kleurGrid.appendChild(maakVariantKaart({
+          item: c,
+          focusKlasse: "focus-haar",
+          actief: !vergelijkBestaand && laatstGeklikt === "kleur" && kleur === c.id,
+          gekozen: s.aan && s.kleuren.includes(c.id),
+          toonKleurStip: true,
+          onKlik: () => {
+            vergelijkBestaand = null;
+            kleur = c.id;
+            laatstGeklikt = "kleur";
+            renderAlles();
+          },
+          onVink: () => {
+            if (!s.aan) s.aan = true;
+            toggleLijstItem(s.kleuren, c.id);
+            bewaarSelectie();
+            renderAlles();
+          },
+        }));
+      }
+    }
+
+    function bepaalHuidigBeeld() {
+      if (vergelijkBestaand) {
+        const b = BESTAAND.find(x => x.id === vergelijkBestaand);
+        return {
+          sleutel: `bestaand:${b.id}`,
+          titel: `${b.naam} (huidig app-model)`,
+          detail: "Bestaand model in de Android-app — ter vergelijking",
+          bestand: b.bestand,
+        };
+      }
+      const m = MODEL_SPEC[gezicht];
+      const o = m.outfits.find(x => x.id === outfit) || m.outfits[0];
+      const k = m.kapsels.find(x => x.id === kapsel) || m.kapsels[0];
+      const c = m.kleuren.find(x => x.id === kleur) || m.kleuren[0];
+      const combo = laatstGeklikt !== "kleur" ? zoekComboBeeld(gezicht, o.id, k.id) : null;
+      if (combo) {
+        return {
+          sleutel: combo,
+          titel: `${m.naam} · ${o.naam} (${k.naam})`,
+          detail: `${o.naam} · ${k.naam} · ${c.naam}`,
+          bestand: `${combo}.webp`,
+        };
+      }
+      if (laatstGeklikt !== "kleur" && k.id === m.kapsels[0].id) {
+        return {
+          sleutel: o.img,
+          titel: `${m.naam} · ${o.naam}`,
+          detail: `${o.naam} · ${k.naam} · ${c.naam}`,
+          bestand: `${o.img}.webp`,
+        };
+      }
+      const actiefItem = laatstGeklikt === "kapsel" ? k : laatstGeklikt === "kleur" ? c : o;
+      return {
+        sleutel: actiefItem.img,
+        titel: `${m.naam} · ${actiefItem.naam}`,
+        detail: `${o.naam} · ${k.naam} · ${c.naam}`,
+        bestand: `${actiefItem.img}.webp`,
+      };
+    }
+
+    async function zetBeeld(nieuweSleutel) {
+      if (nieuweSleutel === actiefBeeld && beelden[actiefBeeld]) {
+        if (!plaat || plaat.huidigeSleutel !== actiefBeeld || vergelijkBestaand) werkPlaatPortretBij();
+        return;
+      }
+      try {
+        await zorgVoorBeeld(nieuweSleutel);
+      } catch (e) {
+        $("fout").textContent = e.message || "Kon dit beeld niet laden.";
+        return;
+      }
+      if (bepaalHuidigBeeld().sleutel !== nieuweSleutel) return;
+      $("fout").textContent = "";
+      vorigBeeld = actiefBeeld;
+      actiefBeeld = nieuweSleutel;
+      wisselT = 0;
+      werkPlaatPortretBij();
+    }
+
+    function bouwSelectieOverzicht() {
+      const lijst = $("selectieLijst");
+      lijst.replaceChildren();
+
+      let aantalModellen = 0;
+      const alleBestanden = new Set();
+
+      for (const id of MODEL_VOLGORDE) {
+        const m = MODEL_SPEC[id];
+        const s = selectie[id];
+        const bestanden = telUniekeBestandenVoorModel(id);
+        const actief = s.aan && bestanden.size > 0;
+        if (actief) {
+          aantalModellen++;
+          for (const b of bestanden) alleBestanden.add(b);
+        }
+
+        const kaart = document.createElement("div");
+        kaart.className = "selectie-kaart" + (actief ? "" : " uit");
+
+        const kop = document.createElement("div");
+        kop.className = "selectie-kaart-kop";
+        const naam = document.createElement("strong");
+        naam.textContent = m.naam;
+        const status = document.createElement("span");
+        status.className = "selectie-status";
+        status.textContent = actief ? `${bestanden.size} unieke beelden` : "Niet geselecteerd";
+        kop.append(naam, status);
+        kaart.appendChild(kop);
+
+        const voegRijToe = (label, namen) => {
+          const r = document.createElement("div");
+          r.className = "selectie-rij";
+          const l = document.createElement("span");
+          l.className = "label";
+          l.textContent = `${label}: `;
+          const v = document.createElement("span");
+          v.textContent = namen.length ? namen.join(", ") : "geen";
+          r.append(l, v);
+          kaart.appendChild(r);
+        };
+
+        if (s.aan) {
+          voegRijToe("Kledij", m.outfits.filter(o => s.outfits.includes(o.id)).map(o => o.naam));
+          voegRijToe("Kapsels", m.kapsels.filter(k => s.kapsels.includes(k.id)).map(k => k.naam));
+          voegRijToe("Haarkleur", m.kleuren.filter(c => s.kleuren.includes(c.id)).map(c => c.naam));
+        } else {
+          const r = document.createElement("div");
+          r.className = "selectie-rij";
+          r.textContent = "Vink dit model aan in stap 1 om het op te nemen.";
+          kaart.appendChild(r);
+        }
+        lijst.appendChild(kaart);
+      }
+
+      const totaalEl = $("selectieTotaal");
+      totaalEl.replaceChildren();
+      const s1 = document.createElement("strong");
+      s1.textContent = `${aantalModellen} van ${MODEL_VOLGORDE.length} modellen`;
+      const s2 = document.createElement("strong");
+      s2.textContent = `${alleBestanden.size} unieke .webp-bestanden`;
+      totaalEl.append("Geselecteerd voor inbouw: ", s1, " · ", s2);
+
+      $("kopieerTopKnop").textContent = `Kopieer selectie (${alleBestanden.size})`;
+    }
+
+    function maakSelectieTekst() {
+      const regels = ["Mijn hologram-selectie voor inbouw naast de bestaande modellen:"];
+      const alleBestanden = new Set();
+
+      for (const id of MODEL_VOLGORDE) {
+        const m = MODEL_SPEC[id];
+        const s = selectie[id];
+        const bestanden = telUniekeBestandenVoorModel(id);
+        if (!s.aan || bestanden.size === 0) continue;
+        for (const b of bestanden) alleBestanden.add(b);
+
+        const outfits = m.outfits.filter(o => s.outfits.includes(o.id)).map(o => `${o.naam} (${o.img})`);
+        const kapsels = m.kapsels.filter(k => s.kapsels.includes(k.id)).map(k => `${k.naam} (${k.img})`);
+        const kleuren = m.kleuren.filter(c => s.kleuren.includes(c.id)).map(c => `${c.naam} (${c.img})`);
+
+        regels.push("");
+        regels.push(`${m.naam} (${bestanden.size} unieke bestanden):`);
+        regels.push(`- Kledij: ${outfits.length ? outfits.join(", ") : "geen"}`);
+        regels.push(`- Kapsels: ${kapsels.length ? kapsels.join(", ") : "geen"}`);
+        regels.push(`- Haarkleur: ${kleuren.length ? kleuren.join(", ") : "geen"}`);
+      }
+
+      if (alleBestanden.size === 0) {
+        return "Nog geen hologram-opties aangevinkt.";
+      }
+      regels.push("");
+      regels.push(`Totaal: ${alleBestanden.size} unieke .webp-bestanden.`);
+      return regels.join("\n");
+    }
+
+    async function kopieerSelectie() {
+      const tekst = maakSelectieTekst();
+      try {
+        await navigator.clipboard.writeText(tekst);
+        toonToast("Selectie gekopieerd — plak deze in de chat voor inbouw.");
+      } catch {
+        toonToast("Kon niet automatisch kopiëren.");
+      }
+    }
+
+    function openLightbox(src, titel, bestand) {
+      $("lightboxImg").src = src;
+      $("lightboxImg").alt = titel;
+      $("lightboxCaption").textContent = titel;
+      $("lightboxBestand").textContent = bestand;
+      $("lightbox").classList.add("open");
+    }
+
+    function sluitLightbox() {
+      $("lightbox").classList.remove("open");
+    }
+
+    function renderAlles() {
+      resetModelKeuzes(gezicht);
+      bouwModellenGrid();
+      bouwVariantGrids();
+      bouwSelectieOverzicht();
+
+      const info = bepaalHuidigBeeld();
+      $("podiumNaam").textContent = info.titel;
+      $("podiumBestand").textContent = info.bestand;
+      $("podiumDetail").textContent = info.detail;
+      $("modelNoot").textContent = vergelijkBestaand
+        ? "Je bekijkt nu een bestaand model uit de huidige Android-app. Klik op Lara, Elena, Nina, Zara of Zora om terug te schakelen."
+        : MODEL_SPEC[gezicht].noot;
+
+      zetBeeld(info.sleutel);
+    }
+
+    // Spraak & Houding
+    function zetFase(f) {
+      fase = f;
+      $("faseLabel").textContent = WAT[f] ?? "";
+      document.querySelectorAll("#faseKnoppen [data-fase]").forEach(b => {
+        b.classList.toggle("actief", b.dataset.fase === f);
+      });
+    }
+
+    function stopSpraak() {
+      try { window.speechSynthesis?.cancel(); } catch {}
+      stem.klaar();
+      $("ondertitel").classList.remove("toon");
+      if (fase === "spreek") zetFase("luister");
+    }
+
+    function spreek(tekst) {
+      tekst = (tekst || "").trim();
+      if (!tekst) return;
+      stopSpraak();
+      zetFase("spreek");
+      $("ondertitel").textContent = tekst;
+      $("ondertitel").classList.add("toon");
+      stem.zeg(tekst);
+
+      const wilStem = $("metStem").checked && "speechSynthesis" in window;
+      if (wilStem) {
+        try {
+          const u = new SpeechSynthesisUtterance(tekst);
+          u.lang = "nl-NL";
+          const stemmen = speechSynthesis.getVoices();
+          const nl = stemmen.find(s => /nl[-_]?(be|nl)/i.test(s.lang) && /vrouw|female|colette|fleur|lotte|sanne|ellen/i.test(s.name))
+            || stemmen.find(s => /nl/i.test(s.lang));
+          if (nl) u.voice = nl;
+          u.onboundary = e => { if (e.name === "word") stem.woord(e.charIndex); };
+          u.onend = () => {
+            stem.klaar();
+            $("ondertitel").classList.remove("toon");
+            if (fase === "spreek") zetFase("luister");
+          };
+          stem.nu.stem = true;
+          speechSynthesis.speak(u);
+        } catch {}
+      }
+      const verwachteDuur = Math.max(900, stem.nu.duur / stem.tempo + 350);
+      setTimeout(() => {
+        if (!wilStem && stem.nu) {
+          stem.klaar();
+          $("ondertitel").classList.remove("toon");
+          if (fase === "spreek") zetFase("luister");
+        } else if (wilStem && stem.nu && !speechSynthesis.speaking && performance.now() - stem.nu.aan > verwachteDuur) {
+          stem.klaar();
+          $("ondertitel").classList.remove("toon");
+          if (fase === "spreek") zetFase("luister");
+        }
+      }, verwachteDuur + 200);
+    }
+
+    function gebruikWebGl() {
+      return Boolean(plaat && !vergelijkBestaand && profielVoor(gezicht, actiefBeeld));
+    }
+
+    function werkPlaatPortretBij() {
+      if (!plaat) return;
+      const img = beelden[actiefBeeld];
+      const profiel = !vergelijkBestaand ? profielVoor(gezicht, actiefBeeld) : null;
+      if (img && profiel) {
+        plaat.zetPortret(img, profiel, actiefBeeld);
+        doekGl.hidden = false;
+        doek.hidden = true;
+      } else {
+        doekGl.hidden = true;
+        doek.hidden = false;
+      }
+    }
+
+    function tekenBeeld(img, alpha) {
+      if (!img || alpha <= 0.005) return;
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      const verhouding = Math.min(W / img.naturalWidth, H / img.naturalHeight);
+      const dw = img.naturalWidth * verhouding;
+      const dh = img.naturalHeight * verhouding;
+      const dx = (W - dw) / 2;
+      const dy = H - dh;
+      ctx.drawImage(img, dx, dy, dw, dh);
+      ctx.restore();
+    }
+
+    function lus(nu) {
+      requestAnimationFrame(lus);
+      const dt = Math.min(0.05, Math.max(0.001, (nu - vorige) / 1000));
+      vorige = nu;
+      t += dt;
+
+      const s = stem.stap(dt);
+
+      if (stem.nu) {
+        const zonderStem = !$("metStem").checked;
+        const klaarZonderStem = zonderStem && stem.nu.p > stem.nu.duur + 160;
+        const klaarStil = !zonderStem && stem.nu.p > stem.nu.duur + 450 && !(window.speechSynthesis && window.speechSynthesis.speaking);
+        if (klaarZonderStem || klaarStil) {
+          stem.klaar();
+          $("ondertitel").classList.remove("toon");
+          if (fase === "spreek") zetFase("luister");
+        }
+      }
+
+      if (gebruikWebGl() && plaat.klaar) {
+        const L = plaat.leven;
+        const r = verminderBeweging ? 0.25 : 1;
+        if (fase === "luister") {
+          if (t >= volgendeKnik) { knikT = t; volgendeKnik = t + 4.8 + Math.random() * 2.5; }
+          L.oogdoel = [0.08 * Math.sin(t * 0.8), 0];
+          L.sprong = t + 99 + L.t;
+          plaat.kijk = [0, 0];
+          gemikt.h = [0.04, 0.025, 0.06 + 0.018 * Math.sin(t * 0.7)];
+          gemikt.l = 0.03 + 0.008 * Math.sin(t * 0.9);
+          gemikt.w = 0.28;
+        } else {
+          if (L.sprong > L.t + 50) L.sprong = L.t;
+          plaat.kijk = fase === "denk" ? [0.68, -0.82] : [0, 0];
+          gemikt.h = fase === "denk"
+            ? [0.075, -0.065, -0.145]
+            : fase === "groet"
+              ? [0, 0.02, -0.045]
+              : [0, 0, 0.024 * Math.sin(t * 1.3) * s.praat];
+          gemikt.l = fase === "spreek" ? 0.014 : 0;
+          gemikt.w = fase === "denk" ? 0.68 : fase === "groet" ? 0.55 : 0;
+        }
+        const f = 1 - Math.exp(-dt * 4.5);
+        const k = t - knikT;
+        const b = (k >= 0 && k < 0.85) ? Math.sin(k / 0.85 * Math.PI * 2) * 0.085 * (1 - k / 0.85) : 0;
+        h0 = h0.map((v, i) => v + (gemikt.h[i] * r - v) * f);
+        plaat.hoofd = [h0[0], h0[1] + b * r, h0[2]];
+        plaat.leun += (gemikt.l * r - plaat.leun) * f;
+        plaat.wenk += (gemikt.w - plaat.wenk) * f;
+
+        L.stap(dt, { ...s, rustig: verminderBeweging });
+        plaat.zetSpraak(s, dt);
+        plaat.teken();
+        return;
+      }
+
+      // 2D-fallback voor bestaande app-vergelijkingsmodellen
+      const L = leven2d.stap(dt, { ...s, rustig: verminderBeweging });
+      if (wisselT < 1) wisselT = Math.min(1, wisselT + dt * 4.2);
+
+      const dpr = Math.min(devicePixelRatio || 1, 2);
+      const cw = Math.round(doek.clientWidth * dpr);
+      const ch = Math.round(doek.clientHeight * dpr);
+      if (cw && ch && (doek.width !== cw || doek.height !== ch)) {
+        doek.width = cw;
+        doek.height = ch;
+      }
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, doek.width, doek.height);
+      if (!beelden[actiefBeeld]) return;
+
+      const schaal = Math.min(doek.width / W, doek.height / H) * 1.03;
+      const bewegingsFactor = verminderBeweging ? 0.15 : 1;
+      const praatImpuls = stem.nu ? Math.sin(t * 9) * 1.1 * (s.praat || 0) : 0;
+      const ademY = (Math.sin(t * 1.45) * 3.5 + praatImpuls) * bewegingsFactor;
+      const faseKantel = fase === "denk" ? -0.022 : fase === "luister" ? 0.011 : fase === "groet" ? -0.015 : 0;
+      const kantel = (faseKantel + L.h[2] * 0.016 + Math.sin(t * 0.72) * 0.005) * bewegingsFactor;
+      const driftX = (L.h[0] * 4.2 + (fase === "groet" ? Math.sin(t * 2.4) * 3 : 0)) * bewegingsFactor;
+      const schaalAdem = 1 + (Math.sin(t * 1.45) * 0.005 + (fase === "luister" ? 0.01 : 0)) * bewegingsFactor;
+      const extraLift = fase === "groet" ? -4.5 * Math.max(0, Math.sin(t * 2.2)) * bewegingsFactor : 0;
+
+      ctx.save();
+      ctx.translate(doek.width / 2 + driftX * dpr, doek.height + (ademY + extraLift) * dpr);
+      ctx.rotate(kantel);
+      ctx.scale(schaal * schaalAdem, schaal * schaalAdem);
+      ctx.translate(-W / 2, -H + 8);
+
+      const ease = zacht(wisselT);
+      if (vorigBeeld && wisselT < 1 && beelden[vorigBeeld]) {
+        tekenBeeld(beelden[vorigBeeld], 1 - ease);
+      }
+      tekenBeeld(beelden[actiefBeeld], ease);
+      ctx.restore();
+    }
+
+    // Event-koppelingen
+    $("kopieerTopKnop").addEventListener("click", kopieerSelectie);
+    $("kopieerOnderKnop").addEventListener("click", kopieerSelectie);
+
+    const openActiefLightbox = () => {
+      const info = bepaalHuidigBeeld();
+      openLightbox(padVoorSleutel(info.sleutel), info.titel, info.bestand);
+    };
+    $("zoomKnop").addEventListener("click", openActiefLightbox);
+    $("zoomTekstKnop").addEventListener("click", openActiefLightbox);
+    $("closeupKnop").addEventListener("click", () => {
+      if (!plaat) return;
+      plaat.closeup = !plaat.closeup;
+      $("closeupKnop").textContent = plaat.closeup ? "Volledige houding" : "Close-up gezicht";
+    });
+    $("snelSpreekKnop").addEventListener("click", () => spreek($("tekst").value));
+    $("snelKnipperKnop").addEventListener("click", () => {
+      if (plaat) plaat.knipperNu();
+    });
+    $("snelKnikKnop").addEventListener("click", () => {
+      knikT = t;
+    });
+    const syncAnimOpties = () => {
+      if (!plaat) return;
+      plaat.opties.lippen = $("optLippen").checked;
+      plaat.opties.knipperen = $("optKnipper").checked;
+      plaat.opties.hoofdAdem = $("optHoofdAdem").checked;
+    };
+    $("optLippen").addEventListener("change", syncAnimOpties);
+    $("optKnipper").addEventListener("change", syncAnimOpties);
+    $("optHoofdAdem").addEventListener("change", syncAnimOpties);
+    $("lightboxSluit").addEventListener("click", sluitLightbox);
+    $("lightbox").addEventListener("click", (e) => { if (e.target === $("lightbox")) sluitLightbox(); });
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape") sluitLightbox(); });
+
+    $("kledijAllesAan").addEventListener("click", () => {
+      const m = MODEL_SPEC[gezicht];
+      selectie[gezicht].aan = true;
+      selectie[gezicht].outfits = m.outfits.map(o => o.id);
+      bewaarSelectie();
+      renderAlles();
+    });
+    $("kledijAllesUit").addEventListener("click", () => {
+      selectie[gezicht].outfits = [];
+      bewaarSelectie();
+      renderAlles();
+    });
+    $("kapselAllesAan").addEventListener("click", () => {
+      const m = MODEL_SPEC[gezicht];
+      selectie[gezicht].aan = true;
+      selectie[gezicht].kapsels = m.kapsels.map(k => k.id);
+      bewaarSelectie();
+      renderAlles();
+    });
+    $("kapselAllesUit").addEventListener("click", () => {
+      selectie[gezicht].kapsels = [];
+      bewaarSelectie();
+      renderAlles();
+    });
+    $("kleurAllesAan").addEventListener("click", () => {
+      const m = MODEL_SPEC[gezicht];
+      selectie[gezicht].aan = true;
+      selectie[gezicht].kleuren = m.kleuren.map(c => c.id);
+      bewaarSelectie();
+      renderAlles();
+    });
+    $("kleurAllesUit").addEventListener("click", () => {
+      selectie[gezicht].kleuren = [];
+      bewaarSelectie();
+      renderAlles();
+    });
+
+    $("selecteerAanbevolen").addEventListener("click", () => {
+      selectie = standaardSelectie();
+      bewaarSelectie();
+      renderAlles();
+      toonToast("Aanbevolen selectie hersteld.");
+    });
+    $("selecteerAlles").addEventListener("click", () => {
+      for (const id of MODEL_VOLGORDE) {
+        const m = MODEL_SPEC[id];
+        selectie[id] = {
+          aan: true,
+          outfits: m.outfits.map(o => o.id),
+          kapsels: m.kapsels.map(k => k.id),
+          kleuren: m.kleuren.map(c => c.id),
+        };
+      }
+      bewaarSelectie();
+      renderAlles();
+      toonToast("Alle modellen en varianten aangevinkt.");
+    });
+    $("wisSelectie").addEventListener("click", () => {
+      for (const id of MODEL_VOLGORDE) {
+        selectie[id] = { aan: false, outfits: [], kapsels: [], kleuren: [] };
+      }
+      bewaarSelectie();
+      renderAlles();
+      toonToast("Selectie gewist.");
+    });
+
+    document.querySelectorAll("#faseKnoppen [data-fase]").forEach(b => {
+      b.addEventListener("click", () => {
+        if (b.dataset.fase !== "spreek") stopSpraak();
+        zetFase(b.dataset.fase);
+      });
+    });
+    $("knipperNu").addEventListener("click", () => { if (plaat) plaat.knipperNu(); });
+    $("spreekKnop").addEventListener("click", () => spreek($("tekst").value));
+    $("stopKnop").addEventListener("click", stopSpraak);
+    document.querySelectorAll("[data-zin]").forEach(b => {
+      b.addEventListener("click", () => {
+        $("tekst").value = b.dataset.zin;
+        spreek(b.dataset.zin);
+      });
+    });
+
+    document.querySelectorAll("#bgKnoppen button").forEach(b => {
+      b.addEventListener("click", () => {
+        const bg = b.dataset.bg;
+        document.querySelectorAll("#bgKnoppen button").forEach(x => x.classList.toggle("actief", x === b));
+        $("appBg").className = "app-bg bg-" + bg;
+        $("telefoon").classList.toggle("licht", bg === "licht");
+        $("appRaster").style.display = bg === "studio" ? "none" : "grid";
+        $("appKaartjes").style.display = bg === "studio" ? "none" : "flex";
+      });
+    });
+    $("gloedSterkte").addEventListener("input", e => { $("gloed").style.opacity = String(Number(e.target.value) / 100); });
+    $("randGloed").addEventListener("change", e => { $("holoLaag").classList.toggle("zonder-gloed", !e.target.checked); });
+    $("onderVervaging").addEventListener("change", e => { $("holoLaag").classList.toggle("geen-vervaging", !e.target.checked); });
+
+    async function start() {
+      $("gloed").style.opacity = "0.70";
+      renderAlles();
+      try {
+        await zorgVoorBeeld("zarahoogstaart");
+        werkPlaatPortretBij();
+        requestAnimationFrame(lus);
+
+        await Promise.allSettled([
+          "flarablazer", "felenablazer", "fninablazer", "zaravierbasis", "zaraslank",
+        ].map(zorgVoorBeeld));
+
+        // Stille preload van de overige varianten op de achtergrond
+        const alleSleutels = new Set();
+        for (const id of MODEL_VOLGORDE) {
+          const m = MODEL_SPEC[id];
+          for (const o of m.outfits) alleSleutels.add(o.img);
+          for (const k of m.kapsels) alleSleutels.add(k.img);
+          for (const c of m.kleuren) alleSleutels.add(c.img);
+        }
+        for (const img of Object.values(COMBO_BEELDEN)) alleSleutels.add(img);
+        Promise.allSettled([...alleSleutels].map(zorgVoorBeeld));
+      } catch (e) {
+        $("fout").textContent = e.message || "Kon de hologrambeelden niet laden.";
+      }
+    }
+    start();
+  </script>
+</body>
+</html>

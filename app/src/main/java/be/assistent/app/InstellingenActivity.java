@@ -30,8 +30,8 @@ public class InstellingenActivity extends Activity {
     private Keuzes k;
     private Spreker spreker;
     private EditText adres1, adres2, trigger, trigger2;
-    private TextView updateStand, vertrekStand, agendaStand, docStand;
-    private Button auto, altijd, docVerwijder, docWis;
+    private TextView updateStand, vertrekStand, agendaStand, docStand, holoStand;
+    private Button auto, altijd, docVerwijder, docWis, holoModel, holoKapsel, holoKleur, holoWerk, holoThuis, holoNacht;
     private Switch thuis, vertrek, agenda, contacten, berichten, beeld, donker;
     private int naarBeeld;  // welke schakelaar op de toestemming wacht: 1 of 2
 
@@ -90,6 +90,14 @@ public class InstellingenActivity extends Activity {
         Scherm.kop(l, prive + " in beeld");
         beeld = schakel(l, "Toon haar boven andere apps", k.hologram() && Hologram.mag(this), aan -> { k.zetHologram(aan); if (aan) vraagBeeld(1); });
         donker = schakel(l, "Laat het scherm oplichten als het uit is", k.hologramDonker() && Hologram.mag(this), aan -> { k.zetHologramDonker(aan); if (aan) vraagBeeld(2); });
+        holoModel = Scherm.knop(l, "", this::kiesHoloModel);
+        holoKapsel = Scherm.knop(l, "", this::kiesHoloKapsel);
+        holoKleur = Scherm.knop(l, "", this::kiesHoloKleur);
+        holoWerk = Scherm.knop(l, "", () -> kiesHoloOutfits(HoloCatalogus.WERK));
+        holoThuis = Scherm.knop(l, "", () -> kiesHoloOutfits(HoloCatalogus.THUIS));
+        holoNacht = Scherm.knop(l, "", () -> kiesHoloOutfits(HoloCatalogus.NACHT));
+        holoStand = Scherm.tekst(l, "", 14);
+        toonHologram();
         Scherm.tekst(l, "Je ziet haar als je een triggerwoord zegt en deze app niet openstaat. Tik op haar om haar te verbergen; het gesprek gaat dan gewoon verder. Haar antwoord hoor je, maar het staat nooit op het scherm. In de auto blijft ze uit beeld. Android vraagt hiervoor \"Weergeven over andere apps\". Daardoor kan ze ook de navigatie openen zonder dat je op een melding tikt.", 14);
         Scherm.knop(l, "Lukt het aanzetten niet?", () -> beperkt("Toon haar boven andere apps"));
 
@@ -251,6 +259,133 @@ public class InstellingenActivity extends Activity {
         }).start();
     }
 
+    // --- Hologram ---
+
+    private void toonHologram() {
+        if (holoModel == null) return;
+        HoloCatalogus.Model m = HoloCatalogus.model(k.gezicht());
+        holoModel.setText("Model: " + m.naam());
+        if (!m.foto()) {
+            holoKapsel.setVisibility(android.view.View.GONE);
+            holoKleur.setVisibility(android.view.View.GONE);
+            holoWerk.setVisibility(android.view.View.GONE);
+            holoThuis.setVisibility(android.view.View.GONE);
+            holoNacht.setVisibility(android.view.View.GONE);
+            holoStand.setText("Klassieke tekenstijl. Kies Lara, Elena, Nina, Zara of Zora voor fotorealistische outfits per situatie.");
+            return;
+        }
+        HoloCatalogus.Keuze kapsel = m.zoekKapsel(k.kapsel(m.id()));
+        HoloCatalogus.Keuze kleur = m.zoekKleur(k.haarkleur(m.id()));
+        holoKapsel.setVisibility(m.kapsels().size() > 1 ? android.view.View.VISIBLE : android.view.View.GONE);
+        if (kapsel != null) holoKapsel.setText("Kapsel: " + kapsel.naam());
+        holoKleur.setVisibility(m.kleuren().size() > 1 ? android.view.View.VISIBLE : android.view.View.GONE);
+        if (kleur != null) holoKleur.setText("Haarkleur: " + kleur.naam());
+        holoWerk.setVisibility(android.view.View.VISIBLE);
+        holoThuis.setVisibility(android.view.View.VISIBLE);
+        holoNacht.setVisibility(android.view.View.VISIBLE);
+        holoWerk.setText(outfitKnopTekst(m, HoloCatalogus.WERK));
+        holoThuis.setText(outfitKnopTekst(m, HoloCatalogus.THUIS));
+        holoNacht.setText(outfitKnopTekst(m, HoloCatalogus.NACHT));
+
+        String sit = k.actieveSituatie();
+        String vandaagId = HoloCatalogus.kiesOutfitVoorDag(m, k.situatieOutfits(m.id(), sit), sit, java.time.LocalDate.now().toEpochDay());
+        HoloCatalogus.Keuze vandaag = m.zoekOutfit(vandaagId);
+        holoStand.setText("Nu actief (" + HoloCatalogus.situatieNaam(sit).toLowerCase(java.util.Locale.ROOT) + "): "
+                + (vandaag == null ? m.naam() : vandaag.naam())
+                + ". Koppel je meerdere outfits aan een situatie, dan wisselt ze elke dag automatisch.");
+    }
+
+    private String outfitKnopTekst(HoloCatalogus.Model m, String situatie) {
+        List<String> ids = k.situatieOutfits(m.id(), situatie);
+        StringBuilder sb = new StringBuilder("Outfits ").append(HoloCatalogus.situatieNaam(situatie)).append(": ");
+        for (int i = 0; i < ids.size(); i++) {
+            if (i > 0) sb.append(", ");
+            HoloCatalogus.Keuze o = m.zoekOutfit(ids.get(i));
+            sb.append(o == null ? ids.get(i) : o.naam());
+        }
+        if (ids.size() > 1) sb.append(" (wisselt dagelijks)");
+        return sb.toString();
+    }
+
+    private void kiesHoloModel() {
+        List<HoloCatalogus.Model> alle = HoloCatalogus.alleModellen();
+        String[] namen = new String[alle.size()];
+        int nu = 0;
+        String huidig = k.gezicht();
+        for (int i = 0; i < alle.size(); i++) {
+            namen[i] = alle.get(i).naam();
+            if (alle.get(i).id().equals(huidig)) nu = i;
+        }
+        new AlertDialog.Builder(this).setTitle("Kies model of stijl").setSingleChoiceItems(namen, nu, (d, i) -> {
+            k.zetGezicht(alle.get(i).id());
+            toonHologram();
+            d.dismiss();
+        }).setNegativeButton("Sluiten", null).show();
+    }
+
+    private void kiesHoloKapsel() {
+        HoloCatalogus.Model m = HoloCatalogus.model(k.gezicht());
+        if (m.kapsels().size() < 2) return;
+        String[] namen = new String[m.kapsels().size()];
+        int nu = 0;
+        String huidig = k.kapsel(m.id());
+        for (int i = 0; i < m.kapsels().size(); i++) {
+            namen[i] = m.kapsels().get(i).naam();
+            if (m.kapsels().get(i).id().equals(huidig)) nu = i;
+        }
+        new AlertDialog.Builder(this).setTitle("Kies kapsel voor " + m.naam()).setSingleChoiceItems(namen, nu, (d, i) -> {
+            k.zetKapsel(m.id(), m.kapsels().get(i).id());
+            toonHologram();
+            d.dismiss();
+        }).setNegativeButton("Sluiten", null).show();
+    }
+
+    private void kiesHoloKleur() {
+        HoloCatalogus.Model m = HoloCatalogus.model(k.gezicht());
+        if (m.kleuren().size() < 2) return;
+        String[] namen = new String[m.kleuren().size()];
+        int nu = 0;
+        String huidig = k.haarkleur(m.id());
+        for (int i = 0; i < m.kleuren().size(); i++) {
+            namen[i] = m.kleuren().get(i).naam();
+            if (m.kleuren().get(i).id().equals(huidig)) nu = i;
+        }
+        new AlertDialog.Builder(this).setTitle("Kies haarkleur voor " + m.naam()).setSingleChoiceItems(namen, nu, (d, i) -> {
+            k.zetHaarkleur(m.id(), m.kleuren().get(i).id());
+            toonHologram();
+            d.dismiss();
+        }).setNegativeButton("Sluiten", null).show();
+    }
+
+    private void kiesHoloOutfits(String situatie) {
+        HoloCatalogus.Model m = HoloCatalogus.model(k.gezicht());
+        if (!m.foto() || m.outfits().isEmpty()) return;
+        List<String> huidig = k.situatieOutfits(m.id(), situatie);
+        String[] namen = new String[m.outfits().size()];
+        boolean[] aan = new boolean[m.outfits().size()];
+        for (int i = 0; i < m.outfits().size(); i++) {
+            namen[i] = m.outfits().get(i).naam();
+            aan[i] = huidig.contains(m.outfits().get(i).id());
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Outfits voor " + HoloCatalogus.situatieNaam(situatie))
+                .setMultiChoiceItems(namen, aan, (d, i, v) -> aan[i] = v)
+                .setPositiveButton("Bewaren", (d, w) -> {
+                    List<String> gekozen = new ArrayList<>();
+                    for (int i = 0; i < m.outfits().size(); i++) {
+                        if (aan[i]) gekozen.add(m.outfits().get(i).id());
+                    }
+                    if (gekozen.isEmpty()) {
+                        toon("Kies minstens één outfit.");
+                        return;
+                    }
+                    k.zetSituatieOutfits(m.id(), situatie, gekozen);
+                    toonHologram();
+                })
+                .setNegativeButton("Annuleren", null)
+                .show();
+    }
+
     // --- Auto ---
 
     private void toonAuto() { auto.setText(k.auto().isEmpty() ? "Kies je auto" : "Auto: " + k.autoNaam()); }
@@ -396,6 +531,7 @@ public class InstellingenActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        toonHologram();
         toonVertrek();
         toonDocumenten();
         if (naarBeeld > 0) {
