@@ -77,7 +77,7 @@ from zoneinfo import ZoneInfo
 
 # ---------------------------------------------------------------- 1. Instellingen
 
-UITGAVE = 62  # het updateprogramma leest deze regel
+UITGAVE = 63  # het updateprogramma leest deze regel
 MAP = Path(__file__).resolve().parent
 DATABASE = Path(os.environ.get("ASSISTENT_DB", MAP / "assistent.db"))
 CLOUD_BESTAND = Path(os.environ.get("ASSISTENT_CLOUD", MAP / "cloud.json"))
@@ -324,6 +324,7 @@ def open_database():
     open_tijd(verbinding)
     open_documenten(verbinding)
     open_situatie(verbinding)
+    open_fotos(verbinding)
     verbinding.execute("CREATE TABLE IF NOT EXISTS metingen (id INTEGER PRIMARY KEY AUTOINCREMENT, "
                        "tijd TEXT NOT NULL DEFAULT (datetime('now')), nummer TEXT NOT NULL, stappen TEXT NOT NULL)")
     # Bestaande gegevens van een oudere versie blijven behouden.
@@ -2557,6 +2558,7 @@ def mogelijkheden_nu():
     pers = lees_persoonlijkheid()
     sit = huidige_situatie() if "huidige_situatie" in globals() else {"actief": "thuis", "naam": "Thuis", "automatisch": True, "thuis_rond": "18:30"}
     hue_ok = bool(lees_instelling("hue_ip") and lees_instelling("hue_sleutel"))
+    foto = toon_foto_kort() if "toon_foto_kort" in globals() else {"klaar": False, "modus": "lokaal", "model_naam": "", "aantal": 0}
     return {
         "aurora": namen["aurora"],
         "barbara": namen["barbara"],
@@ -2584,6 +2586,10 @@ def mogelijkheden_nu():
         "situatie": sit["naam"],
         "situatie_auto": sit["automatisch"],
         "hue_gekoppeld": hue_ok,
+        "foto_klaar": bool(foto["klaar"]),
+        "foto_modus": foto["modus"],
+        "foto_model": foto["model_naam"],
+        "foto_aantal": foto["aantal"],
     }
 
 
@@ -2592,14 +2598,19 @@ def zelf_samenvatting_prompt():
     m = mogelijkheden_nu()
     web = "aan" if m["internet"] else "uit"
     hue_txt = "Philips Hue-verlichting lokaal via je thuisnetwerk aansturen (nu gekoppeld)" if m["hue_gekoppeld"] else "Philips Hue-verlichting lokaal via LAN aansturen (nog te koppelen bij Instellingen)"
+    foto_txt = (
+        f"lokaal foto's en tekeningen genereren zonder cloud (nu klaar via {'lokale beeldserver' if m['foto_modus'] == 'worker' else (m['foto_model'] or 'sd-cli')})"
+        if m["foto_klaar"]
+        else "lokaal foto's en tekeningen genereren zonder cloud (nog te installeren via 'assistent beeld' in Termux of via lokale beeldserver bij Instellingen → Foto-generator)"
+    )
     return (
         f"\n\nWat jij ({m['aurora']}) echt bent en kunt (verzin nooit andere functies): "
         f"je draait lokaal op de telefoon van de gebruiker (model: {m['model']}, situatie: {m['situatie']}). "
         f"Je kunt: agenda & afspraken (ook afspraak-briefings op vraag), taken & herinneringen, avondafsluiting ('sluit mijn dag af' met verenigde tijdlijn en taken doorschuiven), situatie-modi (Auto/Werk/Thuis/Nacht met geleerd thuisritme), "
         f"boodschappenlijst, persoonlijk geheugen, budget, klantdossiers bundelen (alles over een klant/persoon), 'waar was ik mee bezig?'-hervatting, meervoudige opdrachten in één zin opsplitsen, "
         f"documenten & foto's uitlezen/onthouden/koppelen aan klanten (ook via 'Delen naar Lara', het +-je tot 50 MB en lokale PC/Syncthing sync-mappen met alleen-lezen bescherming), automatisch deadlines, opzegtermijnen & actiepunten uit documenten halen, over alle onthouden documenten heen zoeken of twee bestanden vergelijken, "
-        f"{hue_txt}, verslagen, lesinhoud, notities, logboek, dagboek, timers, rijtijd/navigatie starten, contactnummer klaarzetten om te bellen, WhatsApp/sms voorlezen, en op internet zoeken (staat nu {web}). "
-        f"Wat je NIET kunt: zelf afbeeldingen genereren, e-mails of WhatsApp/sms versturen, zelf bellen zonder tik, andere apps bedienen (zoals Spotify of YouTube), andere domotica naast Hue schakelen of betalingen doen. "
+        f"{foto_txt}, {hue_txt}, verslagen, lesinhoud, notities, logboek, dagboek, timers, rijtijd/navigatie starten, contactnummer klaarzetten om te bellen, WhatsApp/sms voorlezen, en op internet zoeken (staat nu {web}). "
+        f"Wat je NIET kunt: video's genereren, e-mails of WhatsApp/sms versturen, zelf bellen zonder tik, andere apps bedienen (zoals Spotify of YouTube), andere domotica naast Hue schakelen of betalingen doen. "
         f"Je hebt een ingebouwde handleiding die de gebruiker altijd kan opvragen ('handleiding' of 'hoe werkt ...'). "
         f"Analyseer altijd eerst de echte vraag van de gebruiker; haal er nooit ongevraagd de agenda, taken of lijst bij. Als de gebruiker vraagt of je iets kunt dat je niet kunt, zeg dat dan eerlijk en kort zonder het op internet op te zoeken."
     )
@@ -2715,7 +2726,7 @@ def antwoord_zelf(tekst, modus="aurora"):
         if re.search(r"(?i)\b(?:niet|beperkingen|grenzen)\b", t) and not re.search(r"(?i)\b(?:wel|allemaal|zoal)\b", t):
             return (
                 f"Wat ik bewust niet kan:\n"
-                f"- Zelf afbeeldingen of tekeningen genereren.\n"
+                f"- Video's of filmpjes genereren.\n"
                 f"- E-mails, WhatsApp-berichten of sms'en versturen.\n"
                 f"- Zelf bellen zonder dat jij op bellen tikt.\n"
                 f"- Andere apps bedienen (zoals Spotify of YouTube), andere domotica naast lokale Philips Hue aansturen, je scherm meekijken of betalingen doen."
@@ -2739,25 +2750,51 @@ def antwoord_zelf(tekst, modus="aurora"):
                 f"Ik ben {m['barbara']}, de online assistent. Ik beantwoord zakelijk en kort algemene vragen, schrijf of vertaal teksten en help bij opzoekwerk"
                 + (f" (internetzoeken staat {'aan' if m['internet'] else 'uit'})." if True else ".")
                 + f"\nIk zie je eigen gegevens niet (agenda, taken, lijst, budget, geheugen en documenten blijven privé op je telefoon bij {m['aurora']}). "
-                f"Ik kan ook geen afbeeldingen genereren, e-mails/berichten versturen of andere apps bedienen."
+                f"Ik genereer zelf ook geen afbeeldingen (schakel daarvoor naar {m['aurora']} lokaal) en ik verstuur geen e-mails/berichten en bedien geen andere apps."
             )
         hue_lijn = "Philips Hue gekoppeld (lokaal via LAN)" if m["hue_gekoppeld"] else "Philips Hue lokaal via LAN (nog te koppelen bij Instellingen)"
+        foto_lijn = (
+            f"Lokale foto-generator klaar ({'lokale beeldserver' if m['foto_modus'] == 'worker' else (m['foto_model'] or 'sd-cli')}, {m['foto_aantal']} gemaakt)"
+            if m["foto_klaar"]
+            else "Lokale foto-generator zonder cloud (nog te installeren met 'assistent beeld' in Termux of via Instellingen → Foto-generator)"
+        )
         return (
             f"Dit kan ik lokaal op je telefoon ({m['model']}, situatie: {m['situatie']}):\n"
             f"- Agenda & afspraken ({m['agendas']} gekoppeld), afspraak-briefings, taken ({m['taken']} open), avondafsluiting ('sluit mijn dag af') en 'waar was ik mee bezig?'-hervatting.\n"
             f"- Situatie-modi (Auto, Werk, Thuis, Nacht) met geleerd thuisritme en spraakwissel ('situatie werk').\n"
             f"- Klantdossiers bundelen (alles over één klant), boodschappenlijst, geheugen ({m['geheugen']} feiten), budget, verslagen, lesinhoud, notities, logboek en dagboek.\n"
             f"- Documenten & foto's uitlezen, onthouden, koppelen aan klanten, automatisch deadlines/opzegtermijnen/actiepunten herkennen, over alle documenten zoeken en bestanden vergelijken ({m['docs_totaal']} bekend, {m['docs_onthouden']} onthouden; via telefoonmappen, 'Delen naar Lara', het +-je tot 50 MB en PC/Syncthing sync-mappen).\n"
+            f"- Beelden maken: {foto_lijn}.\n"
             f"- Smarthome: {hue_lijn}. Meervoudige opdrachten in één zin, timers, rijtijd/navigatie starten, nummer klaarzetten om te bellen en WhatsApp/sms voorlezen.\n"
             f"- Op internet zoeken: staat nu {'aan' if m['internet'] else 'uit'}.\n"
-            f"Wat ik niet kan: zelf afbeeldingen genereren, e-mails/berichten versturen, zelf bellen zonder jouw tik of andere apps (zoals Spotify) bedienen."
+            f"Wat ik niet kan: video's genereren, e-mails/berichten versturen, zelf bellen zonder jouw tik of andere apps (zoals Spotify) bedienen."
             + _zelf_toon_slot(modus)
         )
 
     if onderwerp == "beeld_gen":
+        if re.search(r"(?i)\b(?:video(?:'?s)?|filmpje(?:s)?)\b", kern):
+            return (
+                "Nee, ik kan geen video's of filmpjes genereren. "
+                "Stilstaande afbeeldingen en tekeningen kan ik wel 100% lokaal op je telefoon maken (via Instellingen → Foto-generator)."
+                + _zelf_toon_slot(modus)
+            )
+        if modus == "barbara":
+            return (
+                f"Ik ({m['barbara']}) genereer online zelf geen afbeeldingen. "
+                f"Schakel naar {m['aurora']} om foto's en tekeningen 100% lokaal op je telefoon te maken."
+            )
+        if m["foto_klaar"]:
+            bron = "je lokale beeldserver" if m["foto_modus"] == "worker" else (m["foto_model"] or "sd-cli")
+            return (
+                f"Ja, ik kan 100% lokaal afbeeldingen en tekeningen genereren zonder cloud (via {bron}). "
+                f"Tijdens het tekenen zet ik het taalmodel even op pauze in RAM en warm ik het direct daarna weer op. "
+                f"Zeg bijvoorbeeld: 'Maak een foto van een rode kat in de sneeuw' of open Instellingen → Foto-generator."
+                + _zelf_toon_slot(modus)
+            )
         return (
-            "Nee, ik kan zelf geen afbeeldingen genereren. "
-            "Ik kan wel bestaande foto's bekijken, beschrijven en tekst eruit voorlezen (lokaal via het +-je of je gekozen mappen)."
+            "Ja, ik heb een lokale foto-generator (100% offline, zonder cloud), maar het beeldmodel staat nog niet geïnstalleerd op je telefoon. "
+            "Open Termux en draai 'assistent beeld' (of koppel een lokale beeldserver bij Instellingen → Foto-generator). "
+            "Bestaande foto's kan ik nu al lokaal bekijken en uitlezen via het +-je."
             + _zelf_toon_slot(modus)
         )
     if onderwerp == "foto_lezen":
@@ -2846,9 +2883,10 @@ def antwoord_zelf(tekst, modus="aurora"):
         f"WEL mogelijk: agenda ({m['agendas']} gekoppeld), taken ({m['taken']} open), herinneringen, timers, avondafsluiting ('sluit mijn dag af'), situatie-modi (Auto/Werk/Thuis/Nacht), "
         f"boodschappenlijst, geheugen, budget, documenten en foto's uitlezen/samenvatten/onthouden (tot 50 MB, ook via +-knop; {m['docs_totaal']} bekend), "
         f"Philips Hue lokaal via LAN ({'gekoppeld' if m['hue_gekoppeld'] else 'nog te koppelen'}), "
+        f"lokaal afbeeldingen/foto's genereren zonder cloud ({'klaar' if m['foto_klaar'] else 'nog te installeren via assistent beeld'}), "
         f"verslagen, lesinhoud, notities, logboek, dagboek, rijtijd/navigatie starten, nummer klaarzetten om te bellen, WhatsApp/sms voorlezen, "
         f"op internet zoeken (nu {'aan' if m['internet'] else 'uit'}), teksten/uitleg/rekenwerk/ideeën geven. "
-        f"NIET mogelijk: afbeeldingen genereren, e-mails of WhatsApp/sms versturen, zelf bellen zonder tik, bestanden aanmaken of bewerken, "
+        f"NIET mogelijk: video's genereren, e-mails of WhatsApp/sms versturen, zelf bellen zonder tik, documenten aanmaken of bewerken, "
         f"andere apps bedienen (Spotify/YouTube), andere domotica naast Hue schakelen, betalingen doen, live scherm of camera meekijken."
     )
     toon_regels = "\nAntwoord zeer zakelijk, kort en direct (max 2 zinnen)." if modus == "barbara" else stijl_prompt("babbelen")
@@ -2869,7 +2907,7 @@ def antwoord_zelf(tekst, modus="aurora"):
     except (AIFout, Gestopt):
         pass
     return (
-        "Dat kan ik waarschijnlijk niet — ik houd het bij je agenda, taken, lijst, documenten/foto's, budget, geheugen, verslagen en opzoekwerk."
+        "Dat kan ik waarschijnlijk niet — ik houd het bij je agenda, taken, lijst, documenten/foto's, lokale foto-generator, budget, geheugen, verslagen en opzoekwerk."
     )
 
 
@@ -2883,8 +2921,8 @@ HANDLEIDING_HOOFDSTUKKEN = (
         "trefwoorden": ("overzicht", "basis", "mogelijkheden", "functies", "beperkingen", "grenzen", "start", "beginnen", "handleiding", "algemeen"),
         "uitleg": (
             "Ik draai volledig lokaal op je telefoon (OnePlus 10 Pro / Termux) met een lokaal AI-model. "
-            "Ik help je als persoonlijke assistent met gewone vragen, teksten, advies, ideeën én je eigen gegevens: agenda, taken, timers, boodschappenlijst, geheugen, klantdossiers, documenten & deadlines, verslagen, budget en lokale Philips Hue-verlichting. "
-            "Wat ik bewust niet doe: zelf mails of WhatsApp versturen, zelf bellen zonder jouw tik, andere apps besturen (zoals Spotify), betalingen doen of afbeeldingen genereren.\n"
+            "Ik help je als persoonlijke assistent met gewone vragen, teksten, advies, ideeën én je eigen gegevens: agenda, taken, timers, boodschappenlijst, geheugen, klantdossiers, documenten & deadlines, lokale foto-generator, verslagen, budget en lokale Philips Hue-verlichting. "
+            "Wat ik bewust niet doe: zelf mails of WhatsApp versturen, zelf bellen zonder jouw tik, andere apps besturen (zoals Spotify), betalingen doen of video's genereren.\n"
             "Vraag gerust: 'Wat kun je allemaal?' of 'Handleiding over [onderwerp]'."
         ),
         "live": lambda m: f"Actief model: {m['model']} · Situatie: {m['situatie']} · Uitgave: {m['uitgave']}.",
@@ -3052,6 +3090,23 @@ HANDLEIDING_HOOFDSTUKKEN = (
             "Let op: Shelly en andere domotica worden nog niet aangestuurd."
         ),
         "live": lambda m: f"Status Hue Bridge: {'gekoppeld' if m['hue_gekoppeld'] else 'nog niet gekoppeld'}.",
+    },
+    {
+        "id": "foto_generator",
+        "categorie": "Beeld & creatief",
+        "titel": "Lokale foto-generator (100% offline op je telefoon)",
+        "trefwoorden": ("foto-generator", "fotogenerator", "beeldgenerator", "afbeelding genereren", "foto maken", "tekenen", "illustratie", "aquarel", "strip", "stable diffusion", "sd-cli", "sdxl", "turbo", "galerij", "worker", "ram", "beeldmodel"),
+        "uitleg": (
+            "Ik kan stilstaande foto's, tekeningen, aquarellen, schetsen en illustraties 100% lokaal genereren zonder cloud of betaalde API.\n"
+            "Geheugenbeheer (OnePlus 10 Pro, 12 GB RAM): ik vertaal je Nederlandse beschrijving eerst met het warme taalmodel, geef Ollama's model daarna kort vrij uit RAM (zonder Ollama of Lara af te sluiten), teken de afbeelding lokaal met stable-diffusion.cpp (sd-cli) of via een lokale beeldserver (2e Termux-sessie/LAN), bewaar de PNG in je chat en galerij, en warm het taalmodel direct weer op.\n"
+            "Installeren in Termux: draai 'assistent beeld' (SD 1.5, ~1,1 GB) of 'assistent beeld turbo' (SDXL-Turbo, ~2,1 GB, 4 stappen), of stel een lokale beeldserver in via Instellingen → Foto-generator (lokaal).\n"
+            "Spraak: 'Maak een foto van een rode kat in de sneeuw', 'Teken een aquarel van een oude molen in landschap', 'Toon mijn gemaakte foto's'."
+        ),
+        "live": lambda m: (
+            f"Foto-generator: klaar ({'lokale beeldserver' if m['foto_modus'] == 'worker' else (m['foto_model'] or 'sd-cli')}) · {m['foto_aantal']} afbeelding(en) gemaakt."
+            if m["foto_klaar"]
+            else "Foto-generator: nog niet geïnstalleerd (draai 'assistent beeld' in Termux of koppel een lokale beeldserver bij Instellingen → Foto-generator)."
+        ),
     },
     {
         "id": "persoonlijkheid",
@@ -3377,6 +3432,8 @@ def stop_antwoord(nummer, gesprek):
         gestopt.append(nummer)
         if nummer == beurt["nummer"] and beurt["verbinding"]:
             verbreek(beurt["verbinding"])
+        if nummer == beurt["nummer"] and "stop_foto_proces" in globals():
+            stop_foto_proces()
 
 
 def verbreek(verbinding):
@@ -3505,13 +3562,23 @@ def kies_model(naam):
 
 
 def herstel_na_uitval():
-    """Viel alles uit terwijl een ander model bezig was? Neem dan weer het kleinste, anders blijft dat gebeuren."""
+    """Viel alles uit terwijl een ander model of de foto-generator bezig was? Schaal dan veilig terug."""
     naam = lees_instelling("model_bezig")
     if naam:
         zet_instelling("model_bezig", "")
         zet_instelling("lokaal_model", MODEL)
         bewaar_bericht("assistent", f"Ik viel uit terwijl {noem_model(naam)} aan het antwoorden was. Waarschijnlijk was er te weinig "
                        f"werkgeheugen. Ik gebruik nu weer {noem_model(MODEL)}. Stel je laatste vraag gerust opnieuw.", "storing")
+    if lees_instelling("foto_bezig_crash") == "1":
+        zet_instelling("foto_bezig_crash", "")
+        zet_instelling("foto_formaat", "snel")
+        zet_instelling("foto_stappen", "4")
+        bewaar_bericht(
+            "assistent",
+            "Ik viel uit tijdens het lokaal maken van een afbeelding (waarschijnlijk te weinig werkgeheugen). "
+            "Ik heb de foto-generator automatisch teruggezet op het lichtste formaat (384×384, 4 stappen).",
+            "storing",
+        )
 
 
 def vraag_lokaal(tekst, geschiedenis, mag_doorgeven=False, mag_opzoeken=False):
@@ -5396,7 +5463,7 @@ def warm_ai_op(gesprek=0):
 
     Met een gesprek leest het ook alvast wat daar gezegd werd. Dat gebeurt terwijl jij nog spreekt."""
     global warm_verbinding
-    if gekozen_model() not in (MODEL, *DENKMODELLEN) or time.monotonic() < warm_tot and (not gesprek or wegwijzer()) or ai_slot.locked() or not warm_slot.acquire(blocking=False):
+    if globals().get("foto_bezig") or gekozen_model() not in (MODEL, *DENKMODELLEN) or time.monotonic() < warm_tot and (not gesprek or wegwijzer()) or ai_slot.locked() or not warm_slot.acquire(blocking=False):
         return
     try:
         vraag = {"model": MODEL, "think": False, "stream": False, "keep_alive": blijf_geladen(),
@@ -7365,6 +7432,7 @@ def noem_commandos():
             "- Situatie werk / thuis / auto / nacht / automatisch (situatie-modi & geleerd thuisritme)\n"
             "- Sluit mijn dag af / Schuif mijn open taken door naar morgen (verenigde avondafsluiting)\n"
             "- Zet de woonkamer uit / Dim de keuken naar 40 procent / Welke lampen staan er nog aan? (Philips Hue via LAN)\n"
+            "- Maak een foto van een rode kat in de sneeuw / Teken een aquarel van een oude molen / Toon mijn gemaakte foto's (lokale foto-generator)\n"
             "- Meervoudige opdrachten in één zin (bv. \"Zet een taak voor de factuur van Jan, plan vrijdag om 10u een opvolging en open zijn offerte\")\n"
             "- Documenten en foto's uploaden via de +-knop (samenvatten, vragen stellen of onthouden)\n- Wat kun je (niet)?\n"
             + ("\nJe eigen commando's:\n" + "\n".join(f"- {c['zin']}" for c in eigen) if eigen
@@ -14422,10 +14490,740 @@ def doe_sync_mappen(w):
     )
 
 
+# --- Lokale foto-generator (#11, OnePlus 10 Pro / 12 GB RAM, nul cloud) ---
+
+class BeeldFout(Exception):
+    pass
+
+
+FOTO_MAP = Path(os.environ.get("ASSISTENT_FOTOS", MAP / "fotos"))
+BEELD_MAP = Path(os.environ.get("ASSISTENT_BEELD", MAP / "beeld"))
+BEELD_TOEGESTANE_BINAIRS = {"sd", "sd-cli", "stable-diffusion"}
+BEELD_MODEL_EXT = (".gguf", ".safetensors", ".ckpt")
+FOTO_MAX_PROMPT = 600
+FOTO_TIMEOUT = 600  # seconden (CPU op OnePlus 10 Pro kan 30-180s nemen)
+FOTO_FORMATEN = {
+    "snel": (384, 384, "Snel (384×384)"),
+    "vierkant": (512, 512, "Vierkant (512×512)"),
+    "landschap": (640, 448, "Landschap (640×448)"),
+    "portret": (448, 640, "Portret (448×640)"),
+}
+FOTO_STIJLEN = {
+    "": ("Vrij (geen vaste stijl)", ""),
+    "foto": ("Fotorealistisch", "photorealistic photograph, natural lighting, sharp focus, high detail"),
+    "illustratie": ("Illustratie", "detailed digital illustration, clean composition, vibrant colors"),
+    "aquarel": ("Aquarel", "watercolor painting, soft brush strokes, paper texture, artistic"),
+    "strip": ("Stripstijl", "comic book illustration, crisp ink outlines, expressive colors"),
+    "schets": ("Potloodschets", "detailed pencil sketch on textured paper, fine shading"),
+    "cinematisch": ("Cinematisch", "cinematic film still, dramatic lighting, shallow depth of field, 35mm"),
+}
+FOTO_STANDAARD_NEGATIEF = "blurry, low quality, deformed, ugly, watermark, text, extra fingers, distorted"
+
+foto_slot = threading.Lock()
+foto_bezig = False
+_foto_proces_slot = threading.Lock()
+_foto_proces = None
+
+
+class _GeenRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise BeeldFout("De lokale beeldserver stuurde een omleiding terug; dat is uit veiligheid geblokkeerd.")
+
+
+_FOTO_OPENER = urllib.request.build_opener(_GeenRedirect())
+
+
+def open_fotos(verbinding):
+    verbinding.execute(
+        """
+        CREATE TABLE IF NOT EXISTS gegenereerde_fotos (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            bestand TEXT NOT NULL,
+            prompt_nl TEXT NOT NULL,
+            prompt_en TEXT NOT NULL DEFAULT '',
+            stijl TEXT NOT NULL DEFAULT '',
+            breedte INTEGER NOT NULL DEFAULT 512,
+            hoogte INTEGER NOT NULL DEFAULT 512,
+            stappen INTEGER NOT NULL DEFAULT 8,
+            zaad INTEGER NOT NULL DEFAULT 0,
+            duur_s REAL NOT NULL DEFAULT 0,
+            gemaakt TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+        )
+        """
+    )
+    verbinding.execute(
+        "CREATE INDEX IF NOT EXISTS gegenereerde_fotos_tijd ON gegenereerde_fotos (id DESC)"
+    )
+
+
+def stop_foto_proces():
+    """Breekt een lopende lokale beeldgeneratie meteen en veilig af."""
+    with _foto_proces_slot:
+        proc = _foto_proces
+    if proc and proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+
+
+def _is_lokaal_of_lan_url(url):
+    """Laat uitsluitend http:// naar localhost/127.0.0.1 of een privaat LAN-IP toe (voorkomt SSRF)."""
+    s = str(url or "").strip()
+    if not s:
+        return False
+    try:
+        p = urllib.parse.urlsplit(s)
+    except ValueError:
+        return False
+    if p.scheme != "http" or not p.hostname or p.username or p.password:
+        return False
+    host = p.hostname.lower()
+    if host in ("127.0.0.1", "localhost"):
+        return True
+    return _is_lan_ip(host)
+
+
+def _veilig_beeld_pad(pad_str, alleen_binair=False):
+    """Controleert of een opgegeven lokaal pad binnen toegestane mappen valt en veilig uitvoerbaar/leesbaar is."""
+    s = str(pad_str or "").strip()
+    if not s or "\x00" in s:
+        return None
+    try:
+        p = Path(s).expanduser().resolve()
+    except (OSError, ValueError):
+        return None
+    if not p.is_file():
+        return None
+    toegestaan = [BEELD_MAP.resolve(), MAP.resolve(), Path.home().resolve()]
+    prefix = os.environ.get("PREFIX", "").strip()
+    if prefix:
+        try:
+            toegestaan.append(Path(prefix).resolve())
+        except (OSError, ValueError):
+            pass
+    for extra in ("/usr/local/bin", "/usr/bin"):
+        try:
+            toegestaan.append(Path(extra).resolve())
+        except (OSError, ValueError):
+            pass
+    if not any(p.is_relative_to(basis) for basis in toegestaan):
+        return None
+    if alleen_binair:
+        if p.name not in BEELD_TOEGESTANE_BINAIRS or not os.access(p, os.X_OK):
+            return None
+    else:
+        if p.suffix.lower() not in BEELD_MODEL_EXT:
+            return None
+    return p
+
+
+def vind_beeld_binair():
+    """Vindt de lokale stable-diffusion.cpp binary (ingesteld of automatisch ontdekt)."""
+    ingesteld = lees_instelling("foto_binair", "")
+    if ingesteld:
+        p = _veilig_beeld_pad(ingesteld, alleen_binair=True)
+        if p:
+            return p
+    for naam in ("sd-cli", "sd", "stable-diffusion"):
+        kandidaat = BEELD_MAP / naam
+        p = _veilig_beeld_pad(str(kandidaat), alleen_binair=True)
+        if p:
+            return p
+        gevonden = shutil.which(naam)
+        if gevonden:
+            p = _veilig_beeld_pad(gevonden, alleen_binair=True)
+            if p:
+                return p
+    return None
+
+
+def vind_beeld_model():
+    """Vindt het lokale beeldmodel (.gguf / .safetensors / .ckpt) in BEELD_MAP of via instelling."""
+    ingesteld = lees_instelling("foto_model", "")
+    if ingesteld:
+        p = _veilig_beeld_pad(ingesteld, alleen_binair=False)
+        if p:
+            return p
+    if BEELD_MAP.is_dir():
+        kandidaten = sorted(
+            (p for p in BEELD_MAP.iterdir() if p.is_file() and p.suffix.lower() in BEELD_MODEL_EXT),
+            key=lambda x: (0 if "turbo" in x.name.lower() else 1, 0 if x.suffix.lower() == ".gguf" else 1, x.name.lower()),
+        )
+        for k in kandidaten:
+            p = _veilig_beeld_pad(str(k), alleen_binair=False)
+            if p:
+                return p
+    return None
+
+
+def _is_turbo_model(model_pad):
+    return bool(model_pad and "turbo" in str(model_pad).lower())
+
+
+def lees_foto_instellingen():
+    """Leest actuele foto-generator instellingen met veilige standaardwaarden voor 12 GB RAM."""
+    modus = lees_instelling("foto_modus", "lokaal")
+    if modus not in ("lokaal", "worker"):
+        modus = "lokaal"
+    formaat = lees_instelling("foto_formaat", "vierkant")
+    if formaat not in FOTO_FORMATEN:
+        formaat = "vierkant"
+    model = vind_beeld_model()
+    standaard_stappen = 4 if _is_turbo_model(model) else 10
+    try:
+        stappen = int(lees_instelling("foto_stappen", str(standaard_stappen)) or standaard_stappen)
+    except ValueError:
+        stappen = standaard_stappen
+    stappen = max(1, min(30, stappen))
+    standaard_cfg = 1.0 if _is_turbo_model(model) else 7.0
+    try:
+        cfg = float(lees_instelling("foto_cfg", str(standaard_cfg)) or standaard_cfg)
+    except ValueError:
+        cfg = standaard_cfg
+    cfg = max(1.0, min(15.0, round(cfg, 1)))
+    try:
+        draden = int(lees_instelling("foto_draden", str(min(6, max(2, (os.cpu_count() or 4) - 2)))) or 4)
+    except ValueError:
+        draden = 4
+    draden = max(1, min(12, draden))
+    worker_url = lees_instelling("foto_worker_url", "").strip()
+    if worker_url and not _is_lokaal_of_lan_url(worker_url):
+        worker_url = ""
+    binair = vind_beeld_binair()
+    klaar = bool(worker_url) if modus == "worker" else bool(binair and model)
+    return {
+        "modus": modus,
+        "klaar": klaar,
+        "bezig": foto_bezig,
+        "binair": str(binair) if binair else "",
+        "binair_ingesteld": lees_instelling("foto_binair", ""),
+        "model": str(model) if model else "",
+        "model_naam": model.name if model else "",
+        "model_ingesteld": lees_instelling("foto_model", ""),
+        "worker_url": worker_url,
+        "formaat": formaat,
+        "stappen": stappen,
+        "cfg": cfg,
+        "draden": draden,
+        "prompt_hulp": lees_instelling("foto_prompt_hulp", "1") != "0",
+        "beeld_map": str(BEELD_MAP),
+    }
+
+
+def stel_foto_in(gegevens):
+    """Valideert en bewaart de foto-generator instellingen. Geeft foutmelding of ''."""
+    if not isinstance(gegevens, dict):
+        return "Ongeldige instellingen."
+    modus = str(gegevens.get("modus", "lokaal")).strip().lower()
+    if modus not in ("lokaal", "worker"):
+        return "Kies als motor 'lokaal' (sd-cli) of 'worker' (2e Termux-sessie / LAN)."
+    binair = str(gegevens.get("binair", "")).strip()
+    if binair and not _veilig_beeld_pad(binair, alleen_binair=True):
+        return "Dat programma is niet gevonden of niet toegestaan (alleen sd-cli, sd of stable-diffusion binnen je eigen map)."
+    model = str(gegevens.get("model", "")).strip()
+    if model and not _veilig_beeld_pad(model, alleen_binair=False):
+        return "Dat modelbestand (.gguf, .safetensors of .ckpt) is niet gevonden binnen je eigen map."
+    worker_url = str(gegevens.get("worker_url", "")).strip().rstrip("/")
+    if worker_url and not _is_lokaal_of_lan_url(worker_url):
+        return "De worker-URL mag alleen http:// op 127.0.0.1, localhost of je eigen thuisnetwerk (LAN) zijn."
+    if modus == "worker" and not worker_url:
+        return "Vul een lokale worker-URL in (bv. http://127.0.0.1:7860 of een LAN-IP)."
+    formaat = str(gegevens.get("formaat", "vierkant")).strip().lower()
+    if formaat not in FOTO_FORMATEN:
+        formaat = "vierkant"
+    try:
+        stappen = max(1, min(30, int(gegevens.get("stappen", 8))))
+    except (TypeError, ValueError):
+        return "Aantal stappen moet tussen 1 en 30 liggen."
+    try:
+        cfg = max(1.0, min(15.0, round(float(gegevens.get("cfg", 7.0)), 1)))
+    except (TypeError, ValueError):
+        return "CFG-schaal moet tussen 1.0 en 15.0 liggen."
+    try:
+        draden = max(1, min(12, int(gegevens.get("draden", 4))))
+    except (TypeError, ValueError):
+        return "Aantal CPU-draden moet tussen 1 en 12 liggen."
+    zet_instelling("foto_modus", modus)
+    zet_instelling("foto_binair", binair)
+    zet_instelling("foto_model", model)
+    zet_instelling("foto_worker_url", worker_url)
+    zet_instelling("foto_formaat", formaat)
+    zet_instelling("foto_stappen", str(stappen))
+    zet_instelling("foto_cfg", str(cfg))
+    zet_instelling("foto_draden", str(draden))
+    zet_instelling("foto_prompt_hulp", "1" if gegevens.get("prompt_hulp", True) else "0")
+    return ""
+
+
+def lees_gegenereerde_fotos(limiet=24):
+    """Geeft de laatst gemaakte lokale afbeeldingen terug."""
+    limiet = max(1, min(100, int(limiet)))
+    with db_slot:
+        rijen = db.execute(
+            "SELECT id, bestand, prompt_nl, prompt_en, stijl, breedte, hoogte, stappen, zaad, duur_s, gemaakt "
+            "FROM gegenereerde_fotos ORDER BY id DESC LIMIT ?",
+            (limiet,),
+        ).fetchall()
+    uit = []
+    for r in rijen:
+        uit.append({
+            "id": r["id"],
+            "url": f"/api/foto-bestand?id={r['id']}",
+            "prompt_nl": r["prompt_nl"],
+            "prompt_en": r["prompt_en"],
+            "stijl": r["stijl"],
+            "breedte": r["breedte"],
+            "hoogte": r["hoogte"],
+            "stappen": r["stappen"],
+            "zaad": r["zaad"],
+            "duur_s": round(float(r["duur_s"] or 0), 1),
+            "gemaakt": r["gemaakt"],
+        })
+    return uit
+
+
+def vind_gegenereerde_foto(foto_id):
+    """Geeft (veilig_pad, download_naam) of (None, '') met strikte map-opsluiting binnen FOTO_MAP."""
+    try:
+        fid = int(foto_id)
+    except (TypeError, ValueError):
+        return None, ""
+    if fid <= 0:
+        return None, ""
+    with db_slot:
+        rij = db.execute("SELECT bestand, prompt_nl FROM gegenereerde_fotos WHERE id = ?", (fid,)).fetchone()
+    if not rij:
+        return None, ""
+    naam = Path(rij["bestand"]).name
+    if not re.fullmatch(r"foto_[0-9_]+_[0-9a-f]{8}\.png", naam):
+        return None, ""
+    basis = FOTO_MAP.resolve()
+    pad = (basis / naam).resolve()
+    if not pad.is_relative_to(basis) or not pad.is_file():
+        return None, ""
+    kort = re.sub(r"[^a-zA-Z0-9_-]+", "_", maak_schoon(rij["prompt_nl"], 40)).strip("_") or f"foto_{fid}"
+    return pad, f"lara-{kort}.png"
+
+
+def verwijder_gegenereerde_foto(foto_id):
+    """Verwijdert een lokaal gegenereerde foto veilig van schijf en uit de database."""
+    pad, _ = vind_gegenereerde_foto(foto_id)
+    try:
+        fid = int(foto_id)
+    except (TypeError, ValueError):
+        return "Ongeldig fotonummer."
+    if pad and pad.is_file():
+        try:
+            pad.unlink()
+        except OSError:
+            pass
+    with db_slot, db:
+        cur = db.execute("DELETE FROM gegenereerde_fotos WHERE id = ?", (fid,))
+    return "" if cur.rowcount else "Foto niet gevonden."
+
+
+def toon_foto_kort():
+    inst = lees_foto_instellingen()
+    with db_slot:
+        aantal = db.execute("SELECT COUNT(*) FROM gegenereerde_fotos").fetchone()[0]
+    return {
+        "klaar": inst["klaar"],
+        "bezig": inst["bezig"],
+        "modus": inst["modus"],
+        "model_naam": inst["model_naam"],
+        "worker_url": inst["worker_url"],
+        "aantal": aantal,
+    }
+
+
+def toon_foto_status():
+    return {
+        "instellingen": lees_foto_instellingen(),
+        "formaten": [{"id": k, "naam": v[2], "breedte": v[0], "hoogte": v[1]} for k, v in FOTO_FORMATEN.items()],
+        "stijlen": [{"id": k, "naam": v[0]} for k, v in FOTO_STIJLEN.items()],
+        "fotos": lees_gegenereerde_fotos(24),
+    }
+
+
+def _vertaal_beeldprompt(prompt_nl, stijl=""):
+    """Vertaalt een Nederlandse beschrijving met het nog warme Ollama-model naar een beknopte Engelse beeldprompt."""
+    schoon = maak_schoon(prompt_nl, FOTO_MAX_PROMPT).replace("\x00", "").strip()
+    stijl_suffix = FOTO_STIJLEN.get(stijl, ("", ""))[1]
+    inst = lees_foto_instellingen()
+    vertaald = schoon
+    if inst["prompt_hulp"] and ollama_draait():
+        try:
+            antw = lees_ollama({
+                "model": opdracht_model(),
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": (
+                            "Convert the user's Dutch image description into a concise, vivid English Stable Diffusion prompt "
+                            "(max 30 words, comma-separated visual phrases). Output ONLY the English prompt, no quotes, no explanation."
+                        ),
+                    },
+                    {"role": "user", "content": schoon},
+                ],
+                "options": {"temperature": 0.2, "num_ctx": 1024, "num_predict": 80},
+            })
+            kandidaat = maak_schoon(antw.strip().strip('"\'“”'), 400)
+            if kandidaat and len(kandidaat) >= 4:
+                vertaald = kandidaat
+        except (AIFout, OSError):
+            pass
+    if stijl_suffix and stijl_suffix.split(",")[0].lower() not in vertaald.lower():
+        vertaald = f"{vertaald}, {stijl_suffix}"
+    return vertaald
+
+
+def _ontlaad_ollama_voor_beeld():
+    """Laat Ollama zijn geladen model netjes uit RAM vrijgeven zonder Ollama of Lara af te sluiten."""
+    stop_opwarmen()
+    eind = time.monotonic() + 3.0
+    while warm_slot.locked() and time.monotonic() < eind:
+        time.sleep(0.05)
+    modellen = list(dict.fromkeys([gekozen_model(), MODEL]))
+    for m in modellen:
+        geef_model_vrij(m)
+    time.sleep(0.35)
+
+
+def _warm_na_beeld(gesprek=0):
+    """Schaalt Lara's spraak/chatmodel op de achtergrond terug op zodra de afbeelding klaar is."""
+    def _taak():
+        time.sleep(0.6)
+        if not foto_bezig:
+            warm_ai_op(gesprek)
+    threading.Thread(target=_taak, daemon=True, name="warm-na-beeld").start()
+
+
+def _valideer_afbeelding_bytes(raw):
+    """Controleert of de bytes echt een geldige PNG-afbeelding zijn."""
+    if not raw or len(raw) < 64 or len(raw) > 25_000_000:
+        raise BeeldFout("Het beeldmodel leverde geen geldig afbeeldingsbestand op.")
+    if not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise BeeldFout("Het teruggekregen bestand is geen geldige PNG-afbeelding.")
+
+
+def _run_sd_cli(binair, model, prompt_en, negatief, w, h, stappen, cfg, draden, zaad, doel_pad, gesprek=0):
+    """Draait stable-diffusion.cpp lokaal als los proces (nooit shell=True) met live voortgang."""
+    global _foto_proces
+    tmp_pad = doel_pad.with_suffix(".tmp.png")
+    tmp_pad.unlink(missing_ok=True)
+    # Voorkom dat een prompt die met '-' begint als CLI-vlag gezien wordt.
+    veilige_prompt = prompt_en if not prompt_en.startswith("-") else " " + prompt_en
+    veilig_neg = negatief if not negatief.startswith("-") else " " + negatief
+    cmd = [
+        str(binair),
+        "-m", str(model),
+        "-p", veilige_prompt,
+        "-n", veilig_neg,
+        "-W", str(w),
+        "-H", str(h),
+        "--steps", str(stappen),
+        "--cfg-scale", f"{cfg:.1f}",
+        "-t", str(draden),
+        "-s", str(zaad),
+        "-o", str(tmp_pad),
+    ]
+    zet_doc_status(f"Ik teken je afbeelding lokaal ({w}×{h}, {stappen} stappen)…", gesprek, 12)
+    uitvoer_regels = deque(maxlen=25)
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            bufsize=1,
+            cwd=str(BEELD_MAP if BEELD_MAP.is_dir() else MAP),
+        )
+    except OSError as fout:
+        raise BeeldFout(f"Kon het lokale beeldprogramma niet starten: {fout}") from fout
+    with _foto_proces_slot:
+        _foto_proces = proc
+    start_tijd = time.monotonic()
+    try:
+        assert proc.stdout is not None
+        while True:
+            controleer_stop()
+            if time.monotonic() - start_tijd > FOTO_TIMEOUT:
+                proc.terminate()
+                raise BeeldFout("Het maken van de afbeelding duurde te lang en is gestopt. Probeer formaat 'Snel' of minder stappen.")
+            klaar_lezen, _, _ = select.select([proc.stdout], [], [], 0.25)
+            if klaar_lezen:
+                regel = proc.stdout.readline()
+                if not regel:
+                    if proc.poll() is not None:
+                        break
+                    continue
+                schoon_r = regel.strip()
+                if schoon_r:
+                    uitvoer_regels.append(schoon_r)
+                if m_stap := re.search(r"(\d+)\s*/\s*(\d+)", schoon_r):
+                    nu_s, tot_s = int(m_stap.group(1)), max(1, int(m_stap.group(2)))
+                    if 0 <= nu_s <= tot_s and tot_s <= 60:
+                        pct = 15 + int(80 * nu_s / tot_s)
+                        zet_doc_status(f"Ik teken je afbeelding lokaal (stap {nu_s}/{tot_s})…", gesprek, pct)
+                elif m_pct := re.search(r"\b(\d{1,3})%", schoon_r):
+                    pct = max(15, min(95, int(m_pct.group(1))))
+                    zet_doc_status(f"Ik teken je afbeelding lokaal ({pct}%)…", gesprek, pct)
+            elif proc.poll() is not None:
+                break
+        rc = proc.wait(timeout=5)
+    except Gestopt:
+        stop_foto_proces()
+        tmp_pad.unlink(missing_ok=True)
+        raise
+    finally:
+        with _foto_proces_slot:
+            if _foto_proces is proc:
+                _foto_proces = None
+        if proc.stdout:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+    if rc != 0 or not tmp_pad.is_file():
+        tmp_pad.unlink(missing_ok=True)
+        detail = uitvoer_regels[-1][:180] if uitvoer_regels else f"code {rc}"
+        raise BeeldFout(f"De lokale foto-generator stopte met een fout ({detail}).")
+    raw = tmp_pad.read_bytes()
+    _valideer_afbeelding_bytes(raw)
+    os.replace(tmp_pad, doel_pad)
+
+
+def _run_foto_worker(worker_url, prompt_en, negatief, w, h, stappen, cfg, zaad, doel_pad, gesprek=0):
+    """Roept een lokale 2e Termux-sessie of LAN beeldserver aan (Automatic1111/sd.cpp server of OpenAI-compatibel)."""
+    if not _is_lokaal_of_lan_url(worker_url):
+        raise BeeldFout("De worker-URL moet op 127.0.0.1, localhost of je eigen thuisnetwerk staan.")
+    zet_doc_status(f"Ik laat je lokale beeldserver tekenen ({w}×{h})…", gesprek, 25)
+    eindpunten = [
+        (
+            f"{worker_url.rstrip('/')}/sdapi/v1/txt2img",
+            {
+                "prompt": prompt_en,
+                "negative_prompt": negatief,
+                "width": w,
+                "height": h,
+                "steps": stappen,
+                "cfg_scale": cfg,
+                "seed": zaad,
+            },
+            "a1111",
+        ),
+        (
+            f"{worker_url.rstrip('/')}/v1/images/generations",
+            {
+                "prompt": prompt_en,
+                "size": f"{w}x{h}",
+                "n": 1,
+                "response_format": "b64_json",
+            },
+            "openai",
+        ),
+    ]
+    laatste_fout = None
+    raw = b""
+    for url, payload, soort in eindpunten:
+        controleer_stop()
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            method="POST",
+        )
+        try:
+            with _FOTO_OPENER.open(req, timeout=FOTO_TIMEOUT) as resp:
+                inhoud = resp.read(30_000_000)
+            data = json.loads(inhoud.decode("utf-8", "replace"))
+            b64_str = ""
+            if soort == "a1111" and isinstance(data.get("images"), list) and data["images"]:
+                b64_str = str(data["images"][0]).split(",", 1)[-1]
+            elif soort == "openai" and isinstance(data.get("data"), list) and data["data"]:
+                b64_str = str(data["data"][0].get("b64_json") or "")
+            if b64_str:
+                raw = base64.b64decode(b64_str)
+                break
+        except (urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError, BeeldFout) as fout:
+            laatste_fout = fout
+            continue
+    if not raw:
+        raise BeeldFout(f"Kon geen afbeelding ophalen van de lokale beeldserver ({laatste_fout or 'geen beelddata'}).")
+    _valideer_afbeelding_bytes(raw)
+    tmp_pad = doel_pad.with_suffix(".tmp.png")
+    tmp_pad.write_bytes(raw)
+    os.replace(tmp_pad, doel_pad)
+
+
+def genereer_foto(prompt_nl, stijl="", formaat="", stappen=0, negatief="", zaad=0, gesprek=0):
+    """Genereert 100% lokaal een afbeelding met automatische RAM-wissel (Ollama pauzeren → tekenen → Ollama opwarmen)."""
+    global foto_bezig
+    schoon_nl = maak_schoon(prompt_nl, FOTO_MAX_PROMPT).replace("\x00", "").strip()
+    if len(schoon_nl) < 2:
+        raise BeeldFout("Beschrijf eerst wat ik moet tekenen of maken.")
+    inst = lees_foto_instellingen()
+    if not inst["klaar"]:
+        raise BeeldFout(
+            "De lokale foto-generator staat nog niet geïnstalleerd. "
+            "Open Termux en draai 'assistent beeld' (of 'bash gereedschap/haal_beeldmodel.sh'), of koppel een lokale beeldserver bij Instellingen → Foto-generator."
+        )
+    stijl = stijl if stijl in FOTO_STIJLEN else ""
+    fmt_key = formaat if formaat in FOTO_FORMATEN else inst["formaat"]
+    w, h, _ = FOTO_FORMATEN[fmt_key]
+    stappen_val = max(1, min(30, int(stappen or inst["stappen"])))
+    cfg_val = inst["cfg"]
+    neg = maak_schoon(negatief, 300) if negatief else FOTO_STANDAARD_NEGATIEF
+    zaad_val = int(zaad) if isinstance(zaad, int) and zaad > 0 else (secrets.randbelow(2_147_483_646) + 1)
+
+    if not foto_slot.acquire(blocking=False):
+        raise BeeldFout("Ik ben al bezig met een afbeelding. Wacht even tot die klaar is.")
+    start_tijd = time.monotonic()
+    try:
+        with ai_slot:
+            foto_bezig = True
+            zet_instelling("foto_bezig_crash", "1")
+            zet_doc_status("Ik maak de beeldbeschrijving klaar…", gesprek, 5)
+            prompt_en = _vertaal_beeldprompt(schoon_nl, stijl)
+            controleer_stop()
+
+            # Op dezelfde OnePlus 10 Pro (lokaal of 127.0.0.1 worker) geven we Ollama's RAM eerst netjes vrij zonder af te sluiten.
+            is_zelfde_toestel = inst["modus"] == "lokaal" or (
+                inst["worker_url"] and urllib.parse.urlsplit(inst["worker_url"]).hostname in ("127.0.0.1", "localhost")
+            )
+            if is_zelfde_toestel:
+                zet_doc_status("Ik maak werkgeheugen vrij voor de foto-generator…", gesprek, 10)
+                _ontlaad_ollama_voor_beeld()
+
+            FOTO_MAP.mkdir(parents=True, exist_ok=True)
+            bestandsnaam = f"foto_{datetime.now():%Y%m%d_%H%M%S}_{secrets.token_hex(4)}.png"
+            doel_pad = (FOTO_MAP / bestandsnaam).resolve()
+            if not doel_pad.is_relative_to(FOTO_MAP.resolve()):
+                raise BeeldFout("Ongeldig opslagpad voor afbeelding.")
+
+            if inst["modus"] == "worker":
+                _run_foto_worker(inst["worker_url"], prompt_en, neg, w, h, stappen_val, cfg_val, zaad_val, doel_pad, gesprek)
+            else:
+                binair = vind_beeld_binair()
+                model = vind_beeld_model()
+                if not binair or not model:
+                    raise BeeldFout("Het lokale beeldprogramma of model is niet meer gevonden. Controleer Instellingen → Foto-generator.")
+                _run_sd_cli(binair, model, prompt_en, neg, w, h, stappen_val, cfg_val, inst["draden"], zaad_val, doel_pad, gesprek)
+
+            duur = round(time.monotonic() - start_tijd, 1)
+            with db_slot, db:
+                cur = db.execute(
+                    "INSERT INTO gegenereerde_fotos (bestand, prompt_nl, prompt_en, stijl, breedte, hoogte, stappen, zaad, duur_s) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (bestandsnaam, schoon_nl, prompt_en, stijl, w, h, stappen_val, zaad_val, duur),
+                )
+                foto_id = cur.lastrowid
+            return {
+                "id": foto_id,
+                "url": f"/api/foto-bestand?id={foto_id}",
+                "prompt_nl": schoon_nl,
+                "prompt_en": prompt_en,
+                "stijl": stijl,
+                "breedte": w,
+                "hoogte": h,
+                "stappen": stappen_val,
+                "zaad": zaad_val,
+                "duur_s": duur,
+            }
+    finally:
+        zet_instelling("foto_bezig_crash", "")
+        foto_bezig = False
+        wis_doc_status()
+        foto_slot.release()
+        _warm_na_beeld(gesprek)
+
+
+_FOTO_LIJST_VRAAG = re.compile(
+    r"(?i)^(?:toon|laat\s+(?:me\s+|mij\s+)?zien|geef|welke)\s+(?:mijn\s+|de\s+)?(?:gemaakte|gegenereerde)\s+(?:foto['’]?s|afbeeldingen|tekeningen|plaatjes)$"
+)
+_FOTO_GEN_VRAAG = re.compile(
+    r"(?i)^(?:(?:kan|kun|wil|zou)\s+(?:je|jij)\s+(?:eens\s+|even\s+|voor\s+(?:me|mij)\s+)?)?"
+    r"(?:maak|genereer|teken|ontwerp|schilder|cre[eë]er)\s+"
+    r"(?:(?:eens|even|voor\s+(?:me|mij)|nog)\s+)*"
+    r"(?:een\s+|het\s+)?"
+    r"(?:(?:nieuwe|mooie|leuke|grappige|realistische|cinematische|vierkante|staande|liggende)\s+)*"
+    r"(?P<soort>foto|afbeelding|plaatje|tekening|illustratie|aquarel|strip(?:figuur|tekening)?|schets|logo|poster|prent|kunstwerk)\s+"
+    r"(?:van|met|over|voor)\s+(?P<rest>.+)$"
+)
+_FOTO_GEN_BLOK = re.compile(
+    r"(?i)\b(?:camera|selfie|afspraak|herinner|agenda|taak|taken|boodschappen|stuur|verstuur|mail|whatsapp|bekijk|lees|scan|uitlezen|document)\b"
+)
+
+
+def foto_gen_past(t):
+    """Herkent spraak- en chatopdrachten voor de lokale foto-generator."""
+    schoon = AANSPREKING.sub("", t).strip(" .,!?")
+    if not schoon:
+        return None
+    if _FOTO_LIJST_VRAAG.fullmatch(schoon):
+        return {"actie": "lijst"}
+    if _FOTO_GEN_BLOK.search(schoon):
+        return None
+    m = _FOTO_GEN_VRAAG.fullmatch(schoon)
+    if not m:
+        return None
+    soort = m.group("soort").lower()
+    rest = m.group("rest").strip(" .,!?")
+    if len(rest) < 3:
+        return None
+    stijl = ""
+    if soort in ("illustratie", "aquarel", "schets"):
+        stijl = soort
+    elif soort.startswith("strip"):
+        stijl = "strip"
+    elif soort == "foto":
+        stijl = "foto"
+    for key, woord in (("aquarel", "aquarel"), ("strip", "stripstijl"), ("schets", "potloodschets"), ("cinematisch", "cinematisch"), ("illustratie", "illustratie"), ("foto", "fotorealistisch")):
+        if re.search(rf"(?i)\b(?:in\s+)?{woord}\b", rest):
+            stijl = key
+            rest = re.sub(rf"(?i)\b(?:in\s+)?(?:een\s+)?{woord}(?:stijl)?\b", "", rest).strip(" ,.")
+    formaat = ""
+    if re.search(r"(?i)\b(?:landschap|liggend|breedbeeld)\b", schoon):
+        formaat = "landschap"
+        rest = re.sub(r"(?i)\b(?:in\s+)?(?:landschap|liggend|breedbeeld)(?:\s*formaat)?\b", "", rest).strip(" ,.")
+    elif re.search(r"(?i)\b(?:portret|staand)\b", schoon):
+        formaat = "portret"
+        rest = re.sub(r"(?i)\b(?:in\s+)?(?:portret|staand)(?:\s*formaat)?\b", "", rest).strip(" ,.")
+    elif re.search(r"(?i)\b(?:snel|klein)\b", schoon):
+        formaat = "snel"
+    return {"actie": "maak", "prompt": rest or m.group("rest").strip(), "stijl": stijl, "formaat": formaat}
+
+
+def doe_foto_gen(w):
+    if w.get("actie") == "lijst":
+        fotos = lees_gegenereerde_fotos(6)
+        if not fotos:
+            bewaar_bericht("assistent", "Je hebt nog geen afbeeldingen lokaal laten maken. Zeg bijvoorbeeld: 'Maak een foto van een rode kat in de sneeuw'.", "lokaal")
+            return
+        regels = [f"- {f['prompt_nl']} ({f['breedte']}×{f['hoogte']}, {f['duur_s']}s)" for f in fotos]
+        bronnen = [{"foto_id": f["id"], "url": f["url"], "titel": f["prompt_nl"]} for f in fotos[:3]]
+        bewaar_bericht("assistent", "Je laatst gemaakte afbeeldingen:\n" + "\n".join(regels), "lokaal", bronnen=bronnen)
+        return
+    try:
+        res = genereer_foto(w["prompt"], stijl=w.get("stijl", ""), formaat=w.get("formaat", ""), gesprek=dit_gesprek())
+        stijl_txt = f", stijl {FOTO_STIJLEN[res['stijl']][0].lower()}" if res["stijl"] in FOTO_STIJLEN and res["stijl"] else ""
+        bewaar_bericht(
+            "assistent",
+            f"Klaar! Ik heb je afbeelding lokaal gemaakt in {res['duur_s']} seconden ({res['breedte']}×{res['hoogte']}{stijl_txt}).",
+            "lokaal",
+            bronnen=[{"foto_id": res["id"], "url": res["url"], "titel": res["prompt_nl"]}],
+        )
+    except BeeldFout as fout:
+        bewaar_bericht("assistent", str(fout), "lokaal")
+
+
 HULP = (
     ("situatie", situatie_past, doe_situatie),
     ("avond", avond_past, doe_avond),
     ("hue", hue_past, doe_hue),
+    ("foto_gen", foto_gen_past, doe_foto_gen),
     ("doc_acties", doc_acties_past, doe_doc_acties),
     ("sync_mappen", sync_mappen_past, doe_sync_mappen),
     ("afspraak_briefing", afspraak_briefing_past, doe_afspraak_briefing),
@@ -20867,6 +21665,15 @@ class Pagina(BaseHTTPRequestHandler):
             if not pad:
                 return self.stuur(404, {"fout": "Bestand niet gevonden"})
             self.stuur_bestand(pad, download_naam)
+        elif self.path == "/api/fotos":
+            self.stuur(200, toon_foto_status())
+        elif self.path.split("?")[0] == "/api/foto-bestand":
+            vraag = urllib.parse.parse_qs(self.path.partition("?")[2])
+            pad, download_naam = vind_gegenereerde_foto(vraag.get("id", [""])[0])
+            if not pad:
+                return self.stuur(404, {"fout": "Afbeelding niet gevonden"})
+            als_download = vraag.get("download", [""])[0] == "1"
+            self.stuur_afbeelding(pad, download_naam, als_download=als_download)
         elif self.path.split("?")[0] == "/api/stand":
             vraag = {k: v[-1] for k, v in urllib.parse.parse_qs(self.path.partition("?")[2]).items()}
             self.stuur(200, stand(vraag))
@@ -21082,6 +21889,29 @@ class Pagina(BaseHTTPRequestHandler):
                 return self.stuur(200, {"fout": "", **toon_sync_status(), **stand(gegevens)})
             elif self.path == "/api/deel-tekst":
                 return self.stuur(200, verwerk_gedeelde_tekst(gegevens))
+            elif self.path == "/api/foto-instellen":
+                fout = stel_foto_in(gegevens)
+                return self.stuur(200, {"fout": fout, **toon_foto_status()})
+            elif self.path == "/api/foto-maak":
+                try:
+                    stappen_arg = int(gegevens.get("stappen") or 0)
+                except (TypeError, ValueError):
+                    stappen_arg = 0
+                try:
+                    res = genereer_foto(
+                        str(gegevens.get("prompt", "")),
+                        stijl=str(gegevens.get("stijl", "")),
+                        formaat=str(gegevens.get("formaat", "")),
+                        stappen=stappen_arg,
+                        negatief=str(gegevens.get("negatief", "")),
+                        gesprek=HOME,
+                    )
+                    return self.stuur(200, {"fout": "", "foto": res, **toon_foto_status()})
+                except (BeeldFout, Gestopt) as fout:
+                    return self.stuur(200, {"fout": str(fout) or "Afbeelding maken gestopt.", **toon_foto_status()})
+            elif self.path == "/api/foto-verwijder":
+                fout = verwijder_gegenereerde_foto(gegevens.get("id"))
+                return self.stuur(200, {"fout": fout, **toon_foto_status()})
             elif self.path == "/api/stop":
                 stop_antwoord(str(gegevens.get("nummer", ""))[:40], int(gegevens["gesprek"]))
                 return self.stuur(200, {})
@@ -21280,6 +22110,28 @@ class Pagina(BaseHTTPRequestHandler):
                     break
                 self.wfile.write(stuk)
 
+    def stuur_afbeelding(self, pad, download_naam, als_download=False):
+        """Stuurt een lokaal gegenereerde PNG veilig inline of als download."""
+        grootte = pad.stat().st_size
+        veilige_naam = re.sub(r"[^a-zA-Z0-9._-]+", "_", unicodedata.normalize("NFKD", download_naam).encode("ascii", "ignore").decode("ascii")).strip("_") or "afbeelding.png"
+        if not veilige_naam.lower().endswith(".png"):
+            veilige_naam += ".png"
+        self.send_response(200)
+        self.send_header("Content-Type", "image/png")
+        self.send_header("Content-Length", str(grootte))
+        self.send_header("Cache-Control", "private, max-age=3600")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        disp = "attachment" if als_download else "inline"
+        self.send_header("Content-Disposition", f'{disp}; filename="{veilige_naam}"')
+        self.end_headers()
+        with pad.open("rb") as f:
+            while True:
+                stuk = f.read(65536)
+                if not stuk:
+                    break
+                self.wfile.write(stuk)
+
     def _lees_upload_verzoek(self):
         if self.headers.get_content_type() != "application/octet-stream":
             self.stuur(415, {"fout": "Alleen binaire bestanden (application/octet-stream)"})
@@ -21341,7 +22193,7 @@ def stand(vraag=None):
         "vertrek": stand_vertrek(), "commandos": lees_commandos(), "toestelagendas": lees_toestelagendas(), "app_werk": wachtend_werk(),
         "timers": toon_timers(), "uren": toon_uren(),
         "logboek": [{**v, "uitleg": noem_vaste(v).partition(": ")[2]} for v in lees_logboek()],
-        "naam": lees_naam(), "namen": lees_namen(), "persoonlijkheid": toon_persoonlijkheid(), "situatie": toon_situatie(), "hue": toon_hue_kort(), "net_vertrokken": net_vertrokken(),
+        "naam": lees_naam(), "namen": lees_namen(), "persoonlijkheid": toon_persoonlijkheid(), "situatie": toon_situatie(), "hue": toon_hue_kort(), "foto": toon_foto_kort(), "net_vertrokken": net_vertrokken(),
         "versie": VERSIE, "lijst": lees_lijst(), "berichten": berichten[-aantal:], "bezig": bezig_in == bekijk, "bezig_in": bezig_in, "spraak": bool(lees_spraak() or spraak_via_cloud()),
         "spraak_cloud": bool(spraak_via_cloud()), "spraak_keuze": lees_instelling("spraak_cloud", "1") == "1", "spraak_traag": bool((sp := lees_spraak()) and not is_parakeet(sp[0])), "klaarhouden": lees_klaarhouden(), "bijwerken": lees_bijwerken(), "wegwijzer": lees_instelling("wegwijzer", "1") == "1",
         "cloud": cloud["aanbieder"].capitalize() if cloud else "",
@@ -21988,6 +22840,16 @@ nav .let-op { color: var(--fout); }
 #uren { margin: 18px 0; } #uren summary { cursor: pointer; } #uren summary h2 { display: inline; margin: 0; } #u-week { opacity: .75; margin-left: 6px; }
 #u-lijst .g > div { flex: 1; min-width: 0; overflow-wrap: anywhere; } #u-lijst small { display: block; }
 .bronnen a.wijs { font-weight: 600; } #r-thuis { width: 100%; margin-top: 4px; font: inherit; color: inherit; background: var(--vlak); border: 1px solid var(--rand); border-radius: 10px; padding: 8px 10px; }
+.foto-kaart { width: 100%; max-width: 340px; border: 1px solid var(--rand); border-radius: 12px; overflow: hidden; background: var(--vlak); margin-top: 4px; }
+.foto-kaart img { display: block; width: 100%; height: auto; max-height: 360px; object-fit: contain; background: light-dark(#eef2f0, #121615); }
+.foto-voet { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; font-size: .82rem; }
+.foto-voet span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--zacht); }
+.foto-galerij { display: grid; grid-template-columns: repeat(auto-fill, minmax(155px, 1fr)); gap: 10px; margin: 10px 0 14px; }
+.foto-tegel { border: 1px solid var(--rand); border-radius: 12px; overflow: hidden; background: var(--vlak); display: flex; flex-direction: column; }
+.foto-tegel img { display: block; width: 100%; aspect-ratio: 1 / 1; object-fit: cover; background: light-dark(#eef2f0, #121615); }
+.foto-tegel .foto-meta { padding: 6px 8px; font-size: .8rem; display: flex; flex-direction: column; gap: 4px; flex: 1; }
+.foto-tegel .foto-acties { display: flex; gap: 6px; margin-top: auto; align-items: center; justify-content: space-between; }
+.foto-tegel .foto-acties button { margin: 0; padding: 4px 8px; font-size: .78rem; }
 #wie { display: flex; gap: 4px; width: fit-content; margin: 0 auto 8px; padding: 3px; border: 1px solid var(--rand); border-radius: 999px; background: var(--vlak); --barbara: light-dark(#8a3d7c, #e7a5da); }
 #wie button { min-height: 38px; padding: 4px 16px; border: 0; border-radius: 999px; background: none; color: var(--zacht); font-size: .95rem; } #wie b { font-weight: 600; } #wie small { font-size: .78rem; opacity: .85; }
 #wie button[aria-pressed=true] { background: var(--accent); color: var(--op-accent); } #wie button[data-wie=barbara][aria-pressed=true] { background: var(--barbara); color: light-dark(#ffffff, #2a0f25); }
@@ -22471,6 +23333,58 @@ nav .let-op { color: var(--fout); }
   <div id="doc-acties-lijst"></div>
     </div>
   </details>
+  <details class="groep" id="foto-groep">
+    <summary><h2>Foto-generator (lokaal)</h2><small>Afbeeldingen maken zonder cloud op je eigen toestel</small></summary>
+    <div>
+  <p id="foto-stand" class="zacht">Status wordt geladen…</p>
+  <h3>Snel een afbeelding maken</h3>
+  <form id="foto-maak-form" autocomplete="off">
+    <label for="foto-prompt">Beschrijving</label>
+    <input id="foto-prompt" required maxlength="500" placeholder="Bv. Een rode kat in de sneeuw bij zonsondergang">
+    <label for="foto-stijl">Stijl</label>
+    <select id="foto-stijl"></select>
+    <label for="foto-maak-fmt">Formaat</label>
+    <select id="foto-maak-fmt"></select>
+    <label for="foto-maak-stappen">Stappen (leeg = standaard)</label>
+    <input id="foto-maak-stappen" type="number" min="1" max="30" placeholder="Bv. 8 (of 4 bij SDXL-Turbo)">
+    <button id="foto-maak-knop">Maak afbeelding lokaal</button>
+    <p id="foto-maak-uitslag" role="status"></p>
+  </form>
+  <h3>Gemaakte afbeeldingen</h3>
+  <div id="foto-galerij" class="foto-galerij"></div>
+  <h3>Motor &amp; geheugenbeheer (12 GB RAM)</h3>
+  <p class="zacht">Lara zet het taalmodel heel even op pauze in RAM tijdens het tekenen (zonder Ollama of Lara af te sluiten) en warmt het direct erna weer op. Spraak: zeg bv. "Maak een foto van een rode kat in de sneeuw" of "Toon mijn gemaakte foto's".</p>
+  <form id="foto-inst-form" autocomplete="off">
+    <label for="foto-modus">Motor</label>
+    <select id="foto-modus">
+      <option value="lokaal">Lokaal programma (stable-diffusion.cpp / sd-cli)</option>
+      <option value="worker">Lokale beeldserver (2e Termux-sessie of LAN)</option>
+    </select>
+    <div id="foto-lokaal-vak">
+      <label for="foto-binair">Pad naar sd-cli (leeg = automatisch zoeken in ~/assistent/beeld)</label>
+      <input id="foto-binair" maxlength="240" placeholder="Bv. ~/assistent/beeld/sd-cli">
+      <label for="foto-model">Pad naar beeldmodel .gguf / .safetensors (leeg = automatisch zoeken)</label>
+      <input id="foto-model" maxlength="240" placeholder="Bv. ~/assistent/beeld/sd-v1-5-q4_k.gguf">
+    </div>
+    <div id="foto-worker-vak" hidden>
+      <label for="foto-worker-url">Lokale beeldserver-URL (alleen 127.0.0.1, localhost of thuisnetwerk)</label>
+      <input id="foto-worker-url" maxlength="200" placeholder="Bv. http://127.0.0.1:7860">
+    </div>
+    <label for="foto-formaat">Standaard formaat</label>
+    <select id="foto-formaat"></select>
+    <label for="foto-stappen">Standaard stappen (1–30)</label>
+    <input id="foto-stappen" type="number" min="1" max="30" value="8">
+    <label for="foto-cfg">CFG-schaal (1.0–15.0; bij SDXL-Turbo meestal 1.0)</label>
+    <input id="foto-cfg" type="number" min="1" max="15" step="0.5" value="7.0">
+    <label for="foto-draden">CPU-draden (1–12)</label>
+    <input id="foto-draden" type="number" min="1" max="12" value="4">
+    <label class="vink"><input type="checkbox" id="foto-prompt-hulp" checked><span>Nederlandse beschrijving automatisch vertalen naar Engelse beeldprompt</span></label>
+    <button>Instellingen opslaan</button>
+    <p id="foto-inst-uitslag" role="status"></p>
+  </form>
+  <p class="zacht">Nog niet geïnstalleerd in Termux? Open Termux op je telefoon en draai <code>assistent beeld</code> (SD 1.5, ~1,1 GB) of <code>assistent beeld turbo</code> (SDXL-Turbo, ~2,1 GB, 4 stappen).</p>
+    </div>
+  </details>
   <details class="groep" id="hdl-groep">
     <summary><h2>Handleiding van Lara</h2><small>Naslagwerk over alle functies, instellingen en commando's</small></summary>
     <div>
@@ -22912,10 +23826,25 @@ function terugKnop(id, daarna) {
   k.onclick = async () => { k.disabled = true; const s = await haal("/api/ongedaan", {id}); toon(laatste); if (s) daarna?.(s); else k.disabled = false; };
   return k;
 }
-// Alleen gewone webadressen, en met de naam van de website erbij zodat je ziet waar je naartoe gaat.
+// Alleen gewone webadressen én lokaal gemaakte foto's (/api/foto-bestand?id=...).
 function bronLinks(bronnen) {
   const rij = maak("div", "bronnen");
   for (const b of bronnen) {
+    if (typeof b.url === "string" && /^\/api\/foto-bestand\?id=\d+$/.test(b.url)) {
+      const kaart = maak("div", "foto-kaart");
+      const link = maak("a");
+      link.href = b.url; link.target = "_blank"; link.rel = "noopener noreferrer"; link.title = b.titel || "Open afbeelding";
+      const img = maak("img");
+      img.src = b.url; img.alt = b.titel || "Gemaakte afbeelding"; img.loading = "lazy";
+      link.append(img);
+      const voet = maak("div", "foto-voet");
+      const dl = maak("a", "wijs", "Download PNG");
+      dl.href = b.url + "&download=1"; dl.setAttribute("download", "");
+      voet.append(maak("span", "", b.titel || "Gemaakte afbeelding"), dl);
+      kaart.append(link, voet);
+      rij.append(kaart);
+      continue;
+    }
     if (!/^https?:\/\//i.test(b.url)) continue;
     const a = maak("a", b.knop ? "wijs" : "", b.knop ? b.titel : new URL(b.url).hostname.replace(/^www\./, ""));
     a.href = b.url; a.title = b.titel; a.target = "_blank"; a.rel = "noopener noreferrer"; rij.append(a);
@@ -26284,6 +27213,146 @@ $("sync-scan").onclick = async () => {
   } catch { meld("sync-uitslag", "Scannen lukte niet.", true); }
 };
 if (!syncGeladen) { syncGeladen = true; laadSync(); }
+let fotoGeladen = false;
+function bijwerkFotoModusVak() {
+  const isWorker = $("foto-modus")?.value === "worker";
+  if ($("foto-lokaal-vak")) $("foto-lokaal-vak").hidden = isWorker;
+  if ($("foto-worker-vak")) $("foto-worker-vak").hidden = !isWorker;
+}
+function vulFotoSelect(el, items, waarde) {
+  if (!el) return;
+  el.replaceChildren(...items.map(it => {
+    const o = maak("option", "", it.naam);
+    o.value = it.id;
+    return o;
+  }));
+  if (waarde !== undefined) el.value = waarde;
+}
+function toonFotos(d) {
+  const inst = d?.instellingen;
+  if (!inst) return;
+  if ($("foto-stand")) {
+    if (inst.bezig) $("foto-stand").textContent = "Bezig met het lokaal genereren van een afbeelding…";
+    else if (inst.klaar && inst.modus === "worker") $("foto-stand").textContent = `Klaar via lokale beeldserver (${inst.worker_url}).`;
+    else if (inst.klaar) $("foto-stand").textContent = `Klaar lokaal: ${inst.model_naam || "model gevonden"} (${inst.formaat}, ${inst.stappen} stappen).`;
+    else $("foto-stand").textContent = `Nog niet geïnstalleerd (geen sd-cli + beeldmodel in ${inst.beeld_map}). Draai 'assistent beeld' in Termux of koppel een lokale beeldserver.`;
+  }
+  if (d.stijlen) vulFotoSelect($("foto-stijl"), d.stijlen, $("foto-stijl")?.value || "");
+  if (d.formaten) {
+    vulFotoSelect($("foto-maak-fmt"), d.formaten, $("foto-maak-fmt")?.value || inst.formaat);
+    vulFotoSelect($("foto-formaat"), d.formaten, inst.formaat);
+  }
+  if ($("foto-modus")) $("foto-modus").value = inst.modus || "lokaal";
+  if ($("foto-binair")) $("foto-binair").value = inst.binair_ingesteld || "";
+  if ($("foto-model")) $("foto-model").value = inst.model_ingesteld || "";
+  if ($("foto-worker-url")) $("foto-worker-url").value = inst.worker_url || "";
+  if ($("foto-stappen")) $("foto-stappen").value = String(inst.stappen ?? 8);
+  if ($("foto-cfg")) $("foto-cfg").value = String(inst.cfg ?? 7.0);
+  if ($("foto-draden")) $("foto-draden").value = String(inst.draden ?? 4);
+  if ($("foto-prompt-hulp")) $("foto-prompt-hulp").checked = !!inst.prompt_hulp;
+  bijwerkFotoModusVak();
+  const gal = $("foto-galerij");
+  if (!gal) return;
+  const fotos = d.fotos || [];
+  if (!fotos.length) {
+    gal.replaceChildren(maak("p", "zacht", "Nog geen lokaal gemaakte afbeeldingen."));
+    return;
+  }
+  gal.replaceChildren(...fotos.map(f => {
+    const tegel = maak("div", "foto-tegel");
+    const link = maak("a");
+    link.href = f.url; link.target = "_blank"; link.rel = "noopener noreferrer"; link.title = f.prompt_nl;
+    const img = maak("img");
+    img.src = f.url; img.alt = f.prompt_nl; img.loading = "lazy";
+    link.append(img);
+    const meta = maak("div", "foto-meta");
+    meta.append(
+      maak("strong", "", f.prompt_nl),
+      maak("small", "zacht", `${f.breedte}×${f.hoogte} · ${f.stappen} stappen · ${f.duur_s}s`)
+    );
+    const acties = maak("div", "foto-acties");
+    const dl = maak("a", "wijs", "Download");
+    dl.href = f.url + "&download=1"; dl.setAttribute("download", "");
+    const weg = maak("button", "knop", "Verwijder");
+    weg.type = "button";
+    weg.onclick = async () => {
+      weg.disabled = true;
+      try {
+        const r = await fetch("/api/foto-verwijder", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({id: f.id})});
+        const res = await r.json();
+        toonFotos(res);
+        if (res.fout) meld("foto-maak-uitslag", res.fout, true);
+      } catch { weg.disabled = false; meld("foto-maak-uitslag", "Verwijderen lukte niet.", true); }
+    };
+    acties.append(dl, weg);
+    meta.append(acties);
+    tegel.append(link, meta);
+    return tegel;
+  }));
+}
+async function laadFotos() {
+  try {
+    const r = await fetch("/api/fotos");
+    toonFotos(await r.json());
+  } catch { if ($("foto-stand")) $("foto-stand").textContent = "Kon de foto-generator status niet laden."; }
+}
+$("foto-groep")?.addEventListener("toggle", () => {
+  if ($("foto-groep").open && !fotoGeladen) { fotoGeladen = true; laadFotos(); }
+});
+$("foto-modus")?.addEventListener("change", bijwerkFotoModusVak);
+$("foto-inst-form")?.addEventListener("submit", async e => {
+  e.preventDefault();
+  meld("foto-inst-uitslag", "Instellingen opslaan…");
+  try {
+    const r = await fetch("/api/foto-instellen", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        modus: $("foto-modus").value,
+        binair: $("foto-binair").value.trim(),
+        model: $("foto-model").value.trim(),
+        worker_url: $("foto-worker-url").value.trim(),
+        formaat: $("foto-formaat").value,
+        stappen: Number($("foto-stappen").value) || 8,
+        cfg: Number($("foto-cfg").value) || 7.0,
+        draden: Number($("foto-draden").value) || 4,
+        prompt_hulp: $("foto-prompt-hulp").checked,
+      }),
+    });
+    const d = await r.json();
+    toonFotos(d);
+    meld("foto-inst-uitslag", d.fout || "Foto-generator instellingen opgeslagen.", !!d.fout);
+  } catch { meld("foto-inst-uitslag", "Geen verbinding met de assistent.", true); }
+});
+$("foto-maak-form")?.addEventListener("submit", async e => {
+  e.preventDefault();
+  const prompt = $("foto-prompt").value.trim();
+  if (!prompt) return;
+  const knop = $("foto-maak-knop");
+  if (knop) knop.disabled = true;
+  meld("foto-maak-uitslag", "Werkgeheugen vrijmaken en lokaal tekenen… dit duurt even op de telefoon.");
+  try {
+    const r = await fetch("/api/foto-maak", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        prompt,
+        stijl: $("foto-stijl").value,
+        formaat: $("foto-maak-fmt").value,
+        stappen: Number($("foto-maak-stappen").value) || 0,
+      }),
+    });
+    const d = await r.json();
+    toonFotos(d);
+    if (d.fout) meld("foto-maak-uitslag", d.fout, true);
+    else {
+      $("foto-prompt").value = "";
+      const f = d.foto || {};
+      meld("foto-maak-uitslag", `Klaar in ${f.duur_s || 0}s (${f.breedte || 0}×${f.hoogte || 0}). Staat hieronder in je galerij.`);
+    }
+  } catch { meld("foto-maak-uitslag", "Afbeelding maken lukte niet.", true); }
+  finally { if (knop) knop.disabled = false; }
+});
 let hdlGeladen = false;
 async function laadHandleiding(zoek = "") {
   const lijst = $("hdl-lijst");
@@ -26294,21 +27363,28 @@ async function laadHandleiding(zoek = "") {
     const d = await r.json();
     const items = d.hoofdstukken || [];
     if (!items.length) {
-      lijst.replaceChildren(maak("p", {className: "zacht", textContent: "Geen hoofdstuk gevonden voor die zoekterm."}));
+      lijst.replaceChildren(maak("p", "zacht", "Geen hoofdstuk gevonden voor die zoekterm."));
       return;
     }
     lijst.replaceChildren(...items.map(h => {
-      const vak = maak("div", {className: "kaart", style: "margin:0.5rem 0;padding:0.75rem"});
+      const vak = maak("div", "kaart");
+      vak.style.cssText = "margin:0.5rem 0;padding:0.75rem";
+      const uitleg = maak("p", "", h.uitleg);
+      uitleg.style.cssText = "white-space:pre-line;margin:0.35rem 0 0";
       vak.append(
-        maak("div", {className: "zacht", textContent: h.categorie}),
-        maak("strong", {textContent: h.titel}),
-        maak("p", {style: "white-space:pre-line;margin:0.35rem 0 0", textContent: h.uitleg})
+        maak("div", "zacht", h.categorie),
+        maak("strong", "", h.titel),
+        uitleg
       );
-      if (h.status) vak.append(maak("p", {className: "zacht", style: "margin:0.35rem 0 0", textContent: h.status}));
+      if (h.status) {
+        const st = maak("p", "zacht", h.status);
+        st.style.cssText = "margin:0.35rem 0 0";
+        vak.append(st);
+      }
       return vak;
     }));
   } catch {
-    lijst.replaceChildren(maak("p", {className: "zacht", textContent: "Handleiding laden lukte niet."}));
+    lijst.replaceChildren(maak("p", "zacht", "Handleiding laden lukte niet."));
   }
 }
 $("hdl-groep")?.addEventListener("toggle", () => {
@@ -26472,6 +27548,10 @@ def start():
     print("Spraak: " + ("via de cloud, met de telefoon als vangnet" if spraak_via_cloud() else
                         "geïnstalleerd, start vanzelf als je de microfoon gebruikt" if lees_spraak()
                         else "niet geïnstalleerd (opdracht: assistent spraak)"))
+    fg = toon_foto_kort()
+    print("Foto-generator: " + (f"klaar via lokale beeldserver ({fg['worker_url']})" if fg["klaar"] and fg["modus"] == "worker" else
+                                f"klaar lokaal ({fg['model_naam'] or 'sd-cli'})" if fg["klaar"]
+                                else "niet geïnstalleerd (opdracht: assistent beeld)"))
     print("Wachtwoord: " + ("ingesteld" if lees_toegang() is not None else "nog niet, open de pagina en kies er een"))
     print("\nLaat Termux open. Stoppen: CTRL + C\n", flush=True)
     try:
@@ -26481,9 +27561,50 @@ def start():
     finally:
         server.server_close()
         zet_instelling("model_bezig", "")  # gewoon gestopt, niet uitgevallen
+        zet_instelling("foto_bezig_crash", "")
+        stop_foto_proces()
         if ollama_proces:
             ollama_proces.terminate()
         stop_spraak_proces()
+
+
+def installeer_beeld():
+    """Opdracht 'assistent beeld [sd15|turbo]': installeert stable-diffusion.cpp en een compact lokaal beeldmodel in Termux."""
+    keuze = (sys.argv[2] if len(sys.argv) > 2 else "sd15").strip().lower()
+    if keuze not in ("sd15", "turbo"):
+        sys.exit("Kies uit: sd15 (compact ~1,1 GB) of turbo (SDXL-Turbo ~2,1 GB, 4 stappen).")
+    script = MAP.parent / "gereedschap" / "haal_beeldmodel.sh"
+    if script.is_file():
+        res = subprocess.run(["bash", str(script), keuze, str(BEELD_MAP)], check=False)
+        sys.exit(res.returncode)
+    BEELD_MAP.mkdir(parents=True, exist_ok=True)
+    print(f"Installeer stable-diffusion.cpp en model '{keuze}' in {BEELD_MAP}…")
+    if shutil.which("termux-wake-lock"):
+        subprocess.run(["termux-wake-lock"], check=False)
+    if not all(shutil.which(p) for p in ("cmake", "clang", "make", "git")):
+        if not shutil.which("pkg"):
+            sys.exit("Installeer eerst cmake, clang, make en git.")
+        voer_uit(["pkg", "install", "-y", "-o", "Dpkg::Options::=--force-confold", "cmake", "clang", "make", "git"])
+    binair = BEELD_MAP / "sd-cli"
+    if not binair.is_file():
+        bron = BEELD_MAP / "src-sd-cpp"
+        shutil.rmtree(bron, ignore_errors=True)
+        voer_uit(["git", "clone", "--depth", "1", "--recursive", "https://github.com/leejet/stable-diffusion.cpp.git", str(bron)])
+        voer_uit(["cmake", "-S", str(bron), "-B", str(bron / "build"), "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_SHARED_LIBS=OFF", "-DSD_BUILD_EXAMPLES=ON"])
+        voer_uit(["cmake", "--build", str(bron / "build"), "--config", "Release", "-j", "4"])
+        gevonden = next((bron / "build" / "bin" / n for n in ("sd-cli", "sd") if (bron / "build" / "bin" / n).is_file()), None)
+        if not gevonden:
+            sys.exit("Kon gecompileerde sd-cli niet vinden.")
+        shutil.copy2(gevonden, binair)
+        os.chmod(binair, 0o755)
+        shutil.rmtree(bron, ignore_errors=True)
+    if keuze == "turbo":
+        doel, url = BEELD_MAP / "sdxl-turbo-q4_0.gguf", "https://huggingface.co/gpustack/sdxl-turbo-GGUF/resolve/main/sdxl-turbo-q4_0.gguf"
+    else:
+        doel, url = BEELD_MAP / "sd-v1-5-q4_k.gguf", "https://huggingface.co/second-state/stable-diffusion-v1-5-GGUF/resolve/main/stable-diffusion-v1-5-pruned-emaonly-Q4_K.gguf"
+    if not doel.is_file():
+        download(url, doel, naam=f"beeldmodel ({keuze})")
+    print(f"\nKlaar! Lara herkent je lokale foto-generator nu automatisch ({binair.name} + {doel.name}).")
 
 
 if __name__ == "__main__":
@@ -26491,6 +27612,8 @@ if __name__ == "__main__":
         stel_sleutel_in()
     elif sys.argv[1:2] == ["spraak"]:
         installeer_spraak()
+    elif sys.argv[1:2] == ["beeld"]:
+        installeer_beeld()
     elif sys.argv[1:2] == ["wachtwoord"]:
         stel_wachtwoord_in()
     else:
