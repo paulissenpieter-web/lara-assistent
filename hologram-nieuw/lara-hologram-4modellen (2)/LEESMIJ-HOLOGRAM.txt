@@ -1,0 +1,61 @@
+lara-assistent · Hologram-overzicht voor inwerking in de app
+============================================================
+
+Export: 4 actieve modellen (MODEL_SPEC)
+Aantal WebP-afbeeldingen: 39
+
+Inhoud van dit ZIP-bestand:
+- holo-assets/*.webp : transparante portretten (640x857, RGBA WebP)
+- hologram-test.html : interactieve preview met alle model-, outfit-, kapsel- en haarkleurkoppelingen
+- LEESMIJ-HOLOGRAM.txt : deze uitleg
+
+Belangrijke afspraken voor de app:
+- Alle bestandsnamen voldoen aan ^[a-z]+\.webp$ (alleen kleine ASCII-letters, compatibel met HoloBeeld.java).
+- Actieve modellen in hologram-test.html: Lara, Elena, Nina en Zara.
+- Zara bevat naast de oudere versies ook v2 (zaraslank.webp), v3 (zaraslankdrie.webp),
+  v4 basis met vollere boezem (zaravierbasis.webp) en 3 nieuwe locs-stijlen ter vervanging van messy bun:
+  * zarahalfop.webp     (half-opgestoken locs)
+  * zarahoogstaart.webp (hoge locs-paardenstaart)
+  * zarazijstaart.webp  (lage zijstaart)
+- Knipper- en mondpatches staan alleen exact uitgelijnd op: jeans, laratshirt, klzwart, klkoper.
+
+Bestandenlijst:
+- holo-assets/elenaonesie.webp
+- holo-assets/elenastaart.webp
+- holo-assets/elenatshirt.webp
+- holo-assets/felenablazer.webp
+- holo-assets/flarablazer.webp
+- holo-assets/flarablouse.webp
+- holo-assets/flaracoltrui.webp
+- holo-assets/fninablazer.webp
+- holo-assets/jeans.webp
+- holo-assets/klkoper.webp
+- holo-assets/klzwart.webp
+- holo-assets/laraonesie.webp
+- holo-assets/laratshirt.webp
+- holo-assets/ninaonesie.webp
+- holo-assets/ninastaart.webp
+- holo-assets/ninatshirt.webp
+- holo-assets/pelenabun.webp
+- holo-assets/pelenacoltrui.webp
+- holo-assets/pelenakoper.webp
+- holo-assets/pelenaspijker.webp
+- holo-assets/plarabun.webp
+- holo-assets/pninabun.webp
+- holo-assets/pninacoltrui.webp
+- holo-assets/pninaspijker.webp
+- holo-assets/pninazwart.webp
+- holo-assets/pzarablazer.webp
+- holo-assets/pzaracoltrui.webp
+- holo-assets/pzarajumpsuit.webp
+- holo-assets/pzaralocsbun.webp
+- holo-assets/pzaralocsmessy.webp
+- holo-assets/pzaraonesie.webp
+- holo-assets/pzaraspijker.webp
+- holo-assets/pzaratshirt.webp
+- holo-assets/zarahalfop.webp
+- holo-assets/zarahoogstaart.webp
+- holo-assets/zaraslank.webp
+- holo-assets/zaraslankdrie.webp
+- holo-assets/zaravierbasis.webp
+- holo-assets/zarazijstaart.webp
